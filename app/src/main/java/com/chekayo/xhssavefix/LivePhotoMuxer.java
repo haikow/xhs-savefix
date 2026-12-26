@@ -1,0 +1,607 @@
+package com.chekayo.xhssavefix;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+
+/**
+ * 实况照片（Live Photo）无水印合成与保存工具。
+ *
+ * 参考说明：功能思路参考了 Xyner Nova「小红书 Live 照片去水印保存并保留动态播放」的特性设计
+ * （Xyner Nova 为闭源项目，仅公开 APK 发布页 ALittle-Cool/Xyner-Nova-Public，未拷贝其任何代码）。
+ * 本实现完全独立编写，通过调用小红书内置的各厂商实况照片 SDK（vivo/iQOO、Xiaomi/Redmi/POCO、
+ * OPPO/OnePlus/Realme、Huawei、Honor、Meizu、Nubia/ZTE）合成系统相册原生可播放实况图，
+ * 并在不支持厂商 SDK 的设备上自动回退至标准 Google Motion Photo V2 / MicroVideo V1 XMP 格式。
+ */
+public final class LivePhotoMuxer {
+
+    private static final String TAG = "[xhs-savefix] ";
+    private static final int MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+
+    private LivePhotoMuxer() {}
+
+    static boolean isJpeg(byte[] b) {
+        return b != null && b.length >= 3
+                && (b[0] & 0xFF) == 0xFF
+                && (b[1] & 0xFF) == 0xD8
+                && (b[2] & 0xFF) == 0xFF;
+    }
+
+    /**
+     * 确保封面字节为 JPEG（各厂商实况编码器普遍要求 JPEG 封面）。
+     * 原本就是 JPEG 时直接返回原数组，零重编码损耗。
+     */
+    static byte[] ensureJpegBytes(byte[] rawBytes) throws IOException {
+        if (isJpeg(rawBytes)) {
+            return rawBytes;
+        }
+        if (rawBytes == null || rawBytes.length == 0) {
+            throw new IOException("empty cover image bytes");
+        }
+        Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+        if (bmp == null) {
+            throw new IOException("failed to decode non-JPEG cover image");
+        }
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 98, baos)) {
+                throw new IOException("failed to compress cover bitmap to JPEG");
+            }
+            return baos.toByteArray();
+        } finally {
+            try { bmp.recycle(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static File downloadVideoToFile(List<String> urls, File dst) throws Exception {
+        if (urls == null || urls.isEmpty()) {
+            throw new IOException("no live photo video URLs");
+        }
+        Exception lastErr = null;
+        for (String urlStr : urls) {
+            if (urlStr == null) continue;
+            String u = urlStr.trim();
+            if (!u.startsWith("http://") && !u.startsWith("https://")) continue;
+            HttpURLConnection conn = null;
+            FileOutputStream fos = null;
+            InputStream is = null;
+            try {
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(20000);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    lastErr = new IOException("HTTP " + code + " for " + u);
+                    continue;
+                }
+                File parent = dst.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                is = conn.getInputStream();
+                fos = new FileOutputStream(dst);
+                byte[] buf = new byte[16384];
+                int total = 0;
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_VIDEO_BYTES) {
+                        throw new IOException("live video too large (>50MB)");
+                    }
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+                fos.close();
+                fos = null;
+                is.close();
+                is = null;
+                if (total < 1024) {
+                    lastErr = new IOException("live video too small (" + total + "B)");
+                    safeDelete(dst);
+                    continue;
+                }
+                return dst;
+            } catch (Exception e) {
+                lastErr = e;
+                safeDelete(dst);
+            } finally {
+                if (is != null) {
+                    try { is.close(); } catch (Throwable ignored) {}
+                }
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("all live video URLs failed");
+    }
+
+    private static final class StreamCandidate {
+        final int defaultStream;
+        final long pixels;
+        final int bitrate;
+        final String masterUrl;
+        final List<String> backupUrls;
+
+        StreamCandidate(int defaultStream, long pixels, int bitrate,
+                        String masterUrl, List<String> backupUrls) {
+            this.defaultStream = defaultStream;
+            this.pixels = pixels;
+            this.bitrate = bitrate;
+            this.masterUrl = masterUrl;
+            this.backupUrls = backupUrls;
+        }
+    }
+
+    private static void addHttpUrl(Set<String> out, String u) {
+        if (u == null) return;
+        String s = u.trim();
+        if (s.startsWith("http://") || s.startsWith("https://")) {
+            out.add(s);
+        }
+    }
+
+    /**
+     * 从 ImageBean 提取无水印实况视频直链（优先 h264 -> h265 -> h266，排除 fmp4）。
+     */
+    static List<String> extractLiveVideoUrls(Object imageBean) {
+        Set<String> ordered = new LinkedHashSet<>();
+        if (imageBean == null) return new ArrayList<>();
+
+        // 1) livePhoto (VideoInfoV2) -> media JSON
+        try {
+            Object livePhoto = XposedHelpers.getObjectField(imageBean, "livePhoto");
+            if (livePhoto != null) {
+                Object mediaObj = null;
+                try {
+                    mediaObj = XposedHelpers.getObjectField(livePhoto, "media");
+                } catch (Throwable ignored) {}
+                if (mediaObj != null) {
+                    parseMediaJsonUrls(String.valueOf(mediaObj), ordered);
+                }
+                if (ordered.isEmpty()) {
+                    try {
+                        Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
+                        if (vi != null) {
+                            Object u = XposedHelpers.callMethod(vi, "c0");
+                            if (u instanceof String) addHttpUrl(ordered, (String) u);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 2) livePhotoUrl 字符串字段兜底
+        try {
+            Object lpu = XposedHelpers.getObjectField(imageBean, "livePhotoUrl");
+            if (lpu instanceof String) addHttpUrl(ordered, (String) lpu);
+        } catch (Throwable ignored) {}
+
+        // 3) videoInfoFromLivePhoto 兜底
+        try {
+            Object vi = XposedHelpers.getObjectField(imageBean, "videoInfoFromLivePhoto");
+            if (vi != null) {
+                try {
+                    Object u = XposedHelpers.getObjectField(vi, "url");
+                    if (u instanceof String) addHttpUrl(ordered, (String) u);
+                } catch (Throwable ignored) {}
+                try {
+                    Object u = XposedHelpers.callMethod(vi, "c0");
+                    if (u instanceof String) addHttpUrl(ordered, (String) u);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        return new ArrayList<>(ordered);
+    }
+
+    private static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
+        if (jsonStr == null || jsonStr.isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(jsonStr);
+            JSONObject stream = root.optJSONObject("stream");
+            if (stream == null) return;
+            String[] codecs = {"h264", "h265", "h266"};
+            for (String codec : codecs) {
+                JSONArray arr = stream.optJSONArray(codec);
+                if (arr == null || arr.length() == 0) continue;
+                List<StreamCandidate> nonFmp4 = new ArrayList<>();
+                List<StreamCandidate> all = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null) continue;
+                    String format = item.optString("format", "");
+                    int defStream = item.optInt("default_stream", 0);
+                    int w = item.optInt("width", 0);
+                    int h = item.optInt("height", 0);
+                    long pixels = (long) Math.max(0, w) * (long) Math.max(0, h);
+                    int br = item.optInt("video_bitrate", 0);
+                    if (br <= 0) br = item.optInt("avg_bitrate", 0);
+                    String master = item.optString("master_url", "");
+                    List<String> backups = new ArrayList<>();
+                    JSONArray bArr = item.optJSONArray("backup_urls");
+                    if (bArr != null) {
+                        for (int j = 0; j < bArr.length(); j++) {
+                            String bu = bArr.optString(j, "");
+                            if (!bu.isEmpty()) backups.add(bu);
+                        }
+                    }
+                    StreamCandidate sc = new StreamCandidate(defStream, pixels, br, master, backups);
+                    all.add(sc);
+                    if (!"fmp4".equalsIgnoreCase(format)) {
+                        nonFmp4.add(sc);
+                    }
+                }
+                List<StreamCandidate> chosen = nonFmp4.isEmpty() ? all : nonFmp4;
+                Collections.sort(chosen, new Comparator<StreamCandidate>() {
+                    @Override
+                    public int compare(StreamCandidate a, StreamCandidate b) {
+                        if (a.defaultStream != b.defaultStream) {
+                            return b.defaultStream - a.defaultStream;
+                        }
+                        if (a.pixels != b.pixels) {
+                            return a.pixels > b.pixels ? -1 : 1;
+                        }
+                        return Integer.compare(b.bitrate, a.bitrate);
+                    }
+                });
+                for (StreamCandidate sc : chosen) {
+                    addHttpUrl(out, sc.masterUrl);
+                    for (String bu : sc.backupUrls) {
+                        addHttpUrl(out, bu);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "parseMediaJsonUrls err: " + t);
+        }
+    }
+
+    /**
+     * 合成并保存实况照片到系统相册。
+     * Tier 1: 小红书内置厂商 SDK（vivo/iQOO、小米、华为及 MiniToolLivePhotoSaveService 全厂商覆盖）
+     * Tier 2: 标准 Google Motion Photo V2 + MicroVideo V1 XMP（纯 Java）
+     * Tier 3: 封面图与视频分别写入相册兜底
+     */
+    static boolean saveLivePhoto(Activity act, ClassLoader appCl,
+                                 File jpegCoverFile, File mp4VideoFile, String baseName) {
+        if (act == null || jpegCoverFile == null || mp4VideoFile == null
+                || !jpegCoverFile.isFile() || jpegCoverFile.length() == 0
+                || !mp4VideoFile.isFile() || mp4VideoFile.length() == 0) {
+            return false;
+        }
+        String safeBase = (baseName == null || baseName.isEmpty())
+                ? ("XHS_LIVE_" + System.currentTimeMillis())
+                : baseName.replaceAll("[^A-Za-z0-9._-]", "_");
+
+        String mfr = ((Build.MANUFACTURER == null ? "" : Build.MANUFACTURER)
+                + " " + (Build.BRAND == null ? "" : Build.BRAND)).toLowerCase(Locale.ROOT);
+
+        // Tier 1a: vivo / iQOO
+        if (mfr.contains("vivo") || mfr.contains("iqoo")) {
+            if (trySaveVivo(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+                return true;
+            }
+        }
+        // Tier 1b: Xiaomi / Redmi / POCO
+        if (mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco")) {
+            if (trySaveXiaomi(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+                return true;
+            }
+        }
+        // Tier 1c: Huawei
+        if (mfr.contains("huawei")) {
+            if (trySaveHuawei(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+                return true;
+            }
+        }
+        // Tier 1d: MiniToolLivePhotoSaveService (OPPO/OnePlus/Realme/Honor/Meizu/Nubia/ZTE 及兜底)
+        if (trySaveMiniToolService(act, appCl, jpegCoverFile, mp4VideoFile)) {
+            return true;
+        }
+
+        // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP
+        try {
+            byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
+            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
+            byte[] combined = buildMotionPhotoBytes(jpegBytes, mp4Bytes);
+            String fileName = "MVIMG_" + safeBase + ".jpg";
+            XhsSaveFix.saveBytesToGallery(act, combined, fileName, "image/jpeg");
+            XposedBridge.log(TAG + "livephoto muxed via standard MotionPhoto XMP: " + fileName);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "MotionPhoto XMP fallback err: " + t);
+        }
+
+        // Tier 3: 封面与视频分别入相册兜底
+        try {
+            byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
+            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
+            XhsSaveFix.saveBytesToGallery(act, jpegBytes, safeBase + ".jpg", "image/jpeg");
+            XhsSaveFix.saveBytesToGallery(act, mp4Bytes, safeBase + ".mp4", "video/mp4");
+            XposedBridge.log(TAG + "livephoto saved separately (cover+mp4): " + safeBase);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "livephoto separate save err: " + t);
+            return false;
+        }
+    }
+
+    private static boolean trySaveVivo(Activity act, ClassLoader appCl,
+                                       File jpegCoverFile, File mp4VideoFile, String baseName) {
+        FileInputStream imgIn = null;
+        FileInputStream vidIn = null;
+        try {
+            Class<?> factoryCls = appCl.loadClass("com.vivo.external_livephoto.VivoLivePhotoFactory");
+            Object vlp = factoryCls.getMethod("create", Context.class).invoke(null, act);
+            if (vlp == null) return false;
+            Object supported = vlp.getClass().getMethod("isDeviceSupportLivePhoto").invoke(vlp);
+            if (!Boolean.TRUE.equals(supported)) return false;
+
+            File dcim = new File("/storage/emulated/0/DCIM/");
+            if (!dcim.exists()) dcim.mkdirs();
+
+            imgIn = new FileInputStream(jpegCoverFile);
+            vidIn = new FileInputStream(mp4VideoFile);
+            Method encode = vlp.getClass().getMethod("encode",
+                    String.class, String.class, InputStream.class, InputStream.class);
+            Object rc = encode.invoke(vlp, "/storage/emulated/0/DCIM/", baseName, imgIn, vidIn);
+            if (rc instanceof Integer && ((Integer) rc).intValue() == 0) {
+                XposedBridge.log(TAG + "livephoto muxed via VivoLivePhoto: " + baseName);
+                return true;
+            }
+            XposedBridge.log(TAG + "VivoLivePhoto encode returned: " + rc);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "VivoLivePhoto err: " + t);
+        } finally {
+            if (imgIn != null) {
+                try { imgIn.close(); } catch (Throwable ignored) {}
+            }
+            if (vidIn != null) {
+                try { vidIn.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean trySaveXiaomi(Activity act, ClassLoader appCl,
+                                         File jpegCoverFile, File mp4VideoFile, String baseName) {
+        try {
+            Class<?> cls = appCl.loadClass("com.xiaomi.livephoto.MiLivePhotoTools");
+            Object supported = cls.getMethod("isDeviceSupportLivePhoto").invoke(null);
+            if (!Boolean.TRUE.equals(supported)) return false;
+            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (!dcim.exists()) dcim.mkdirs();
+            File outFile = new File(dcim, baseName + ".jpg");
+            Method mux = cls.getMethod("muxLivephoto",
+                    Context.class, String.class, String.class, long.class, String.class);
+            Object ok = mux.invoke(null, act.getApplicationContext(),
+                    jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath(),
+                    Long.valueOf(0L), outFile.getAbsolutePath());
+            if (Boolean.TRUE.equals(ok) && outFile.isFile() && outFile.length() > 0) {
+                scanMediaFile(act, outFile);
+                XposedBridge.log(TAG + "livephoto muxed via MiLivePhotoTools: " + outFile.getName());
+                return true;
+            }
+            safeDelete(outFile);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "MiLivePhotoTools err: " + t);
+        }
+        return false;
+    }
+
+    private static boolean trySaveHuawei(Activity act, ClassLoader appCl,
+                                         File jpegCoverFile, File mp4VideoFile, String baseName) {
+        FileOutputStream fos = null;
+        try {
+            Class<?> cls = appCl.loadClass("com.huawei.camerakit.livephotosdk.LivePhotoUtils");
+            Object supported = cls.getMethod("isDeviceSupportLivePhoto", Context.class).invoke(null, act);
+            if (!Boolean.TRUE.equals(supported)) return false;
+            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (!dcim.exists()) dcim.mkdirs();
+            File outFile = new File(dcim, baseName + ".jpg");
+            fos = new FileOutputStream(outFile);
+            Method save = cls.getMethod("saveLivePhoto",
+                    Context.class, FileOutputStream.class, String.class, String.class);
+            save.invoke(null, act, fos,
+                    jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath());
+            fos.flush();
+            fos.close();
+            fos = null;
+            if (outFile.isFile() && outFile.length() > 0) {
+                scanMediaFile(act, outFile);
+                XposedBridge.log(TAG + "livephoto muxed via Huawei LivePhotoUtils: " + outFile.getName());
+                return true;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "Huawei LivePhotoUtils err: " + t);
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean trySaveMiniToolService(Activity act, ClassLoader appCl,
+                                                  File jpegCoverFile, File mp4VideoFile) {
+        try {
+            Class<?> svcCls = appCl.loadClass(
+                    "com.xingin.mp.apps.mini_tool.media.livephoto.MiniToolLivePhotoSaveService");
+            Object svc = svcCls.getDeclaredConstructor().newInstance();
+            Class<?> fn1Cls = appCl.loadClass("kotlin.jvm.functions.Function1");
+            Object unitInst = null;
+            try {
+                unitInst = appCl.loadClass("kotlin.Unit").getField("INSTANCE").get(null);
+            } catch (Throwable ignored) {}
+            final Object UNIT = unitInst;
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final boolean[] ok = {false};
+            Object cb = Proxy.newProxyInstance(appCl, new Class<?>[]{fn1Cls}, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("invoke".equals(name)) {
+                        String res = (args != null && args.length > 0 && args[0] != null)
+                                ? String.valueOf(args[0]) : "";
+                        ok[0] = "SUCCESS".equals(res);
+                        latch.countDown();
+                        return UNIT;
+                    }
+                    if ("toString".equals(name)) return "xhs-savefix-live-cb";
+                    if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                    if ("equals".equals(name)) return proxy == (args != null && args.length > 0 ? args[0] : null);
+                    return null;
+                }
+            });
+            Method save = svcCls.getMethod("save", Activity.class, File.class, File.class, fn1Cls);
+            save.invoke(svc, act, jpegCoverFile, mp4VideoFile, cb);
+            latch.await(25, TimeUnit.SECONDS);
+            if (ok[0]) {
+                XposedBridge.log(TAG + "livephoto muxed via MiniToolLivePhotoSaveService");
+                return true;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "MiniToolLivePhotoSaveService err: " + t);
+        }
+        return false;
+    }
+
+    /**
+     * 构造符合 Google Motion Photo V2 + MicroVideo V1 规范的 JPEG+MP4 字节流。
+     */
+    static byte[] buildMotionPhotoBytes(byte[] jpegBytes, byte[] mp4Bytes) throws IOException {
+        if (!isJpeg(jpegBytes)) {
+            throw new IOException("cover is not a valid JPEG");
+        }
+        int mp4Len = mp4Bytes.length;
+        String xmp =
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">\n"
+                + "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+                + "    <rdf:Description rdf:about=\"\"\n"
+                + "        xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\"\n"
+                + "        xmlns:Camera=\"http://ns.google.com/photos/1.0/camera/\"\n"
+                + "        xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
+                + "        xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
+                + "        GCamera:MicroVideo=\"1\"\n"
+                + "        GCamera:MicroVideoVersion=\"1\"\n"
+                + "        GCamera:MicroVideoOffset=\"" + mp4Len + "\"\n"
+                + "        GCamera:MicroVideoPresentationTimestampUs=\"-1\"\n"
+                + "        Camera:MotionPhoto=\"1\"\n"
+                + "        Camera:MotionPhotoVersion=\"1\"\n"
+                + "        Camera:MotionPhotoPresentationTimestampUs=\"-1\">\n"
+                + "      <Container:Directory>\n"
+                + "        <rdf:Seq>\n"
+                + "          <rdf:li rdf:parseType=\"Resource\">\n"
+                + "            <Container:Item\n"
+                + "                Item:Mime=\"image/jpeg\"\n"
+                + "                Item:Semantic=\"Primary\"\n"
+                + "                Item:Length=\"0\"\n"
+                + "                Item:Padding=\"0\"/>\n"
+                + "          </rdf:li>\n"
+                + "          <rdf:li rdf:parseType=\"Resource\">\n"
+                + "            <Container:Item\n"
+                + "                Item:Mime=\"video/mp4\"\n"
+                + "                Item:Semantic=\"MotionPhoto\"\n"
+                + "                Item:Length=\"" + mp4Len + "\"\n"
+                + "                Item:Padding=\"0\"/>\n"
+                + "          </rdf:li>\n"
+                + "        </rdf:Seq>\n"
+                + "      </Container:Directory>\n"
+                + "    </rdf:Description>\n"
+                + "  </rdf:RDF>\n"
+                + "</x:xmpmeta>";
+
+        byte[] header = "http://ns.adobe.com/xap/1.0/\0".getBytes(StandardCharsets.US_ASCII);
+        byte[] xmpBytes = xmp.getBytes(StandardCharsets.UTF_8);
+        int payloadLen = header.length + xmpBytes.length;
+        int app1Len = payloadLen + 2;
+        if (app1Len > 0xFFFF) {
+            throw new IOException("XMP APP1 segment too large: " + app1Len);
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream(jpegBytes.length + mp4Len + app1Len + 4);
+        // SOI
+        out.write(0xFF);
+        out.write(0xD8);
+        // APP1 XMP
+        out.write(0xFF);
+        out.write(0xE1);
+        out.write((app1Len >> 8) & 0xFF);
+        out.write(app1Len & 0xFF);
+        out.write(header);
+        out.write(xmpBytes);
+        // Remaining JPEG
+        out.write(jpegBytes, 2, jpegBytes.length - 2);
+        // Appended MP4
+        out.write(mp4Bytes);
+        return out.toByteArray();
+    }
+
+    static byte[] readAllBytes(File f) throws IOException {
+        FileInputStream fis = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(f.length(), 1024 * 1024));
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            return bo.toByteArray();
+        } finally {
+            try { fis.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void scanMediaFile(Context ctx, File file) {
+        try {
+            ctx.sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(file)));
+        } catch (Throwable ignored) {}
+    }
+
+    static void safeDelete(File f) {
+        if (f != null) {
+            try {
+                if (f.exists()) f.delete();
+            } catch (Throwable ignored) {}
+        }
+    }
+}

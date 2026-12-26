@@ -89,6 +89,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         hookNoWatermark(lpparam);
         hookVideoDownloadBranch(lpparam);
         hookRawCdnImageSave(lpparam);
+        hookLivePhotoSave(lpparam);
         hookBatchSaveLongPress(lpparam);
         UpdatePrompt.install(lpparam);
         hookHarvest(lpparam);
@@ -841,6 +842,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     // ---------- 1.6 CDN 原图直下(跳过客户端解码+Canvas+JPEG重编码,可在 SaveFix 面板切换回原生压缩 JPG) ----------
 
     private static final ThreadLocal<Boolean> BYPASS_RAW_CDN = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> BYPASS_LIVE_ASK = new ThreadLocal<>();
+    private static final ThreadLocal<String> LIVE_UNWATERMARKED_VIDEO_URL = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> LIVE_COVER_USE_RAW = new ThreadLocal<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> sLiveVideoUrlByFileId =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> sPendingLiveCoverRaw =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private static final int MAX_RAW_IMAGE_BYTES = 50 * 1024 * 1024;
     private interface AskConsumer {
         void accept(boolean useRaw);
@@ -895,6 +903,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static void startRawCdnDownload(final android.app.Activity act, final String token,
                                             final java.lang.reflect.Member method, final Object thisObj,
                                             final Object[] origArgs) {
+        startRawCdnDownload(act, token, method, thisObj, origArgs, true, false);
+    }
+
+    private static void startRawCdnDownload(final android.app.Activity act, final String token,
+                                            final java.lang.reflect.Member method, final Object thisObj,
+                                            final Object[] origArgs, final boolean saveToGallery,
+                                            final boolean requireJpeg) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -902,27 +917,42 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     byte[][] outBytes = new byte[1][];
                     String[] outMeta = new String[2]; // [0]=contentType, [1]=usedUrl
                     downloadRawCdnImage(token, outBytes, outMeta);
-                    final byte[] bytes = outBytes[0];
+                    byte[] bytes = outBytes[0];
                     final String contentType = outMeta[0];
                     final String usedUrl = outMeta[1];
 
-                    String[] fmt = detectImageFormat(bytes, contentType);
-                    final String ext = fmt[0];
-                    final String mime = fmt[1];
+                    final String ext;
+                    final String mime;
+                    if (requireJpeg) {
+                        bytes = LivePhotoMuxer.ensureJpegBytes(bytes);
+                        ext = ".jpg";
+                        mime = "image/jpeg";
+                    } else {
+                        String[] fmt = detectImageFormat(bytes, contentType);
+                        ext = fmt[0];
+                        mime = fmt[1];
+                    }
+                    final byte[] finalBytes = bytes;
 
                     String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
                     if (safeId.length() > 80) safeId = safeId.substring(0, 80);
-                    final String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
+                    final String prefix = saveToGallery ? "XHS_RAW_" : "XHS_RAW_LIVE_";
+                    final String displayName = prefix + System.currentTimeMillis() + "_" + safeId + ext;
 
                     final File cacheFile = new File(act.getCacheDir(), displayName);
                     FileOutputStream cfos = new FileOutputStream(cacheFile);
-                    cfos.write(bytes);
+                    cfos.write(finalBytes);
                     cfos.flush();
                     cfos.close();
 
-                    saveBytesToGallery(act, bytes, displayName, mime);
-                    XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
-                        + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
+                    if (saveToGallery) {
+                        saveBytesToGallery(act, finalBytes, displayName, mime);
+                        XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
+                            + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
+                    } else {
+                        XposedBridge.log("[xhs-savefix] raw-cdn cached (live cover): " + displayName
+                            + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
+                    }
 
                     act.runOnUiThread(new Runnable() {
                         @Override
@@ -930,10 +960,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             try {
                                 if (origArgs[6] != null) {
                                     XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
-                                } else {
+                                } else if (saveToGallery) {
                                     android.widget.Toast.makeText(act,
                                         "已保存原图 (" + ext.substring(1).toUpperCase()
-                                            + " " + (bytes.length / 1024) + "KB)",
+                                            + " " + (finalBytes.length / 1024) + "KB)",
                                         android.widget.Toast.LENGTH_SHORT).show();
                                 }
                             } catch (Throwable cbErr) {
@@ -956,6 +986,147 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         t.start();
     }
 
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel) {
+        if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            onChoose.accept(true);
+            return;
+        }
+        int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
+        android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
+            act,
+            BatchImagePicker.dp(act, 16),
+            BatchImagePicker.dp(act, 18),
+            BatchImagePicker.dp(act, 12));
+
+        android.widget.TextView titleTv = new android.widget.TextView(act);
+        titleTv.setText(titleText);
+        titleTv.setTextSize(16f);
+        titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleTv.setTextColor(0xFF222222);
+        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
+        root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.TextView desc = new android.widget.TextView(act);
+        desc.setText(descText);
+        desc.setTextSize(13.5f);
+        desc.setTextColor(0xFF555555);
+        desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
+        root.addView(desc, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final android.widget.CheckBox cbRemember = new android.widget.CheckBox(act);
+        cbRemember.setText("记住为默认（可在 设置 → SaveFix 随时修改）");
+        cbRemember.setTextSize(13f);
+        cbRemember.setTextColor(0xFF444444);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            cbRemember.setButtonTintList(
+                android.content.res.ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
+        }
+        android.widget.LinearLayout.LayoutParams cbLp = new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbLp.topMargin = BatchImagePicker.dp(act, 12);
+        root.addView(cbRemember, cbLp);
+
+        android.widget.LinearLayout btnBox = new android.widget.LinearLayout(act);
+        btnBox.setOrientation(android.widget.LinearLayout.VERTICAL);
+        btnBox.setPadding(0, BatchImagePicker.dp(act, 14), 0, 0);
+
+        android.widget.LinearLayout actionRow = new android.widget.LinearLayout(act);
+        actionRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+
+        android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
+            act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
+        btnRaw.setText("CDN 原图");
+        android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
+            0, BatchImagePicker.dp(act, 42), 1f);
+        rawLp.rightMargin = BatchImagePicker.dp(act, 8);
+        actionRow.addView(btnRaw, rawLp);
+
+        android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
+            act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
+        btnCmp.setText("原生压缩 JPG");
+        android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
+            0, BatchImagePicker.dp(act, 42), 1f);
+        actionRow.addView(btnCmp, cmpLp);
+        btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.TextView btnCancel = BatchImagePicker.makeCancelBtn(act);
+        btnBox.addView(btnCancel, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
+            .setView(root)
+            .create();
+        final boolean[] handled = {false};
+
+        btnRaw.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                if (handled[0]) return;
+                handled[0] = true;
+                if (cbRemember.isChecked()) {
+                    UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_RAW);
+                }
+                dialog.dismiss();
+                onChoose.accept(true);
+            }
+        });
+        btnCmp.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                if (handled[0]) return;
+                handled[0] = true;
+                if (cbRemember.isChecked()) {
+                    UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_COMPRESSED);
+                }
+                dialog.dismiss();
+                onChoose.accept(false);
+            }
+        });
+        btnCancel.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                if (handled[0]) return;
+                handled[0] = true;
+                dialog.dismiss();
+                if (onCancel != null) onCancel.run();
+            }
+        });
+        dialog.setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
+            @Override
+            public void onCancel(android.content.DialogInterface d) {
+                if (handled[0]) return;
+                handled[0] = true;
+                if (onCancel != null) onCancel.run();
+            }
+        });
+        dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(android.content.DialogInterface d) {
+                if (handled[0]) return;
+                handled[0] = true;
+                if (onCancel != null) onCancel.run();
+            }
+        });
+
+        dialog.show();
+        BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+    }
+
     private void hookRawCdnImageSave(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             XposedHelpers.findAndHookMethod("wu8.i", lpparam.classLoader, "i",
@@ -970,18 +1141,41 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         if (args == null || args.length < 11) return;
                         if (!(args[0] instanceof android.app.Activity)) return;
                         final android.app.Activity act = (android.app.Activity) args[0];
-                        // z2==false 代表调用方不直接入相册(如 Live Photo 合成/临时分享),走原生流程
-                        if (!Boolean.TRUE.equals(args[8])) return;
+                        final String fileId = args[1] instanceof String ? (String) args[1] : null;
+                        final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
                         // 有滤镜参数时走原生流程保留滤镜
                         if (args[4] instanceof String && !((String) args[4]).isEmpty()) return;
+
+                        // 实况照片封面下载(z2==false): 按用户选择走 CDN 原图或原生压缩封面,均不直接单独入相册
+                        Boolean liveCoverRaw = LIVE_COVER_USE_RAW.get();
+                        if (liveCoverRaw == null && !Boolean.TRUE.equals(args[8])) {
+                            if (fileId != null && !fileId.isEmpty()) {
+                                liveCoverRaw = sPendingLiveCoverRaw.remove(fileId);
+                            }
+                            if (liveCoverRaw == null && imageUrl != null && !imageUrl.isEmpty()) {
+                                liveCoverRaw = sPendingLiveCoverRaw.remove(imageUrl);
+                            }
+                        } else if (liveCoverRaw != null) {
+                            if (fileId != null && !fileId.isEmpty()) sPendingLiveCoverRaw.remove(fileId);
+                            if (imageUrl != null && !imageUrl.isEmpty()) sPendingLiveCoverRaw.remove(imageUrl);
+                        }
+                        if (liveCoverRaw != null) {
+                            if (!liveCoverRaw.booleanValue()) return;
+                            final String liveToken = extractCdnToken(fileId, imageUrl);
+                            if (liveToken == null || liveToken.isEmpty()) return;
+                            param.setResult(null);
+                            startRawCdnDownload(act, liveToken, param.method, param.thisObject, args.clone(), false, true);
+                            return;
+                        }
+
+                        // z2==false 且非实况保存路径(如临时分享),走原生流程
+                        if (!Boolean.TRUE.equals(args[8])) return;
 
                         final String mode = UpdatePrompt.getSaveMode(act);
                         if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode)) {
                             XposedBridge.log("[xhs-savefix] raw-cdn skipped (mode=compressed)");
                             return;
                         }
-                        final String fileId = args[1] instanceof String ? (String) args[1] : null;
-                        final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
                         final String token = extractCdnToken(fileId, imageUrl);
                         if (token == null || token.isEmpty()) return;
 
@@ -1040,140 +1234,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             @Override
                             public void run() {
                                 try {
-                                    if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
-                                        resolveAskWaiters(true);
-                                        return;
-                                    }
-                                    int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
-                                    android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
+                                    showClarityChoiceDialog(
                                         act,
-                                        BatchImagePicker.dp(act, 16),
-                                        BatchImagePicker.dp(act, 18),
-                                        BatchImagePicker.dp(act, 12));
-
-                                    android.widget.TextView titleTv = new android.widget.TextView(act);
-                                    titleTv.setText("选择图片保存清晰度");
-                                    titleTv.setTextSize(16f);
-                                    titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-                                    titleTv.setTextColor(0xFF222222);
-                                    titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
-                                    root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                                    android.widget.TextView desc = new android.widget.TextView(act);
-                                    desc.setText("CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）");
-                                    desc.setTextSize(13.5f);
-                                    desc.setTextColor(0xFF555555);
-                                    desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
-                                    root.addView(desc, new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                                    final android.widget.CheckBox cbRemember = new android.widget.CheckBox(act);
-                                    cbRemember.setText("记住为默认（可在 设置 → SaveFix 随时修改）");
-                                    cbRemember.setTextSize(13f);
-                                    cbRemember.setTextColor(0xFF444444);
-                                    if (android.os.Build.VERSION.SDK_INT >= 21) {
-                                        cbRemember.setButtonTintList(
-                                            android.content.res.ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
-                                    }
-                                    android.widget.LinearLayout.LayoutParams cbLp = new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-                                    cbLp.topMargin = BatchImagePicker.dp(act, 12);
-                                    root.addView(cbRemember, cbLp);
-
-                                    android.widget.LinearLayout btnBox = new android.widget.LinearLayout(act);
-                                    btnBox.setOrientation(android.widget.LinearLayout.VERTICAL);
-                                    btnBox.setPadding(0, BatchImagePicker.dp(act, 14), 0, 0);
-
-                                    android.widget.LinearLayout actionRow = new android.widget.LinearLayout(act);
-                                    actionRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-
-                                    android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
-                                        act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
-                                    btnRaw.setText("CDN 原图");
-                                    android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
-                                        0, BatchImagePicker.dp(act, 42), 1f);
-                                    rawLp.rightMargin = BatchImagePicker.dp(act, 8);
-                                    actionRow.addView(btnRaw, rawLp);
-
-                                    android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
-                                        act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
-                                    btnCmp.setText("原生压缩 JPG");
-                                    android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
-                                        0, BatchImagePicker.dp(act, 42), 1f);
-                                    actionRow.addView(btnCmp, cmpLp);
-                                    btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                                    android.widget.TextView btnCancel = BatchImagePicker.makeCancelBtn(act);
-                                    btnBox.addView(btnCancel, new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-                                    root.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                                    final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
-                                        .setView(root)
-                                        .create();
-                                    final boolean[] handled = {false};
-
-                                    btnRaw.setOnClickListener(new android.view.View.OnClickListener() {
-                                        @Override
-                                        public void onClick(android.view.View v) {
-                                            if (handled[0]) return;
-                                            handled[0] = true;
-                                            if (cbRemember.isChecked()) {
-                                                UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_RAW);
+                                        "选择图片保存清晰度",
+                                        "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
+                                        new AskConsumer() {
+                                            @Override
+                                            public void accept(boolean useRaw) {
+                                                resolveAskWaiters(useRaw);
                                             }
-                                            dialog.dismiss();
-                                            resolveAskWaiters(true);
-                                        }
-                                    });
-                                    btnCmp.setOnClickListener(new android.view.View.OnClickListener() {
-                                        @Override
-                                        public void onClick(android.view.View v) {
-                                            if (handled[0]) return;
-                                            handled[0] = true;
-                                            if (cbRemember.isChecked()) {
-                                                UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_COMPRESSED);
+                                        },
+                                        new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                cancelAskWaiters();
                                             }
-                                            dialog.dismiss();
-                                            resolveAskWaiters(false);
-                                        }
-                                    });
-                                    btnCancel.setOnClickListener(new android.view.View.OnClickListener() {
-                                        @Override
-                                        public void onClick(android.view.View v) {
-                                            if (handled[0]) return;
-                                            handled[0] = true;
-                                            dialog.dismiss();
-                                            cancelAskWaiters();
-                                        }
-                                    });
-                                    dialog.setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
-                                        @Override
-                                        public void onCancel(android.content.DialogInterface d) {
-                                            if (handled[0]) return;
-                                            handled[0] = true;
-                                            cancelAskWaiters();
-                                        }
-                                    });
-                                    dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
-                                        @Override
-                                        public void onDismiss(android.content.DialogInterface d) {
-                                            if (handled[0]) return;
-                                            handled[0] = true;
-                                            cancelAskWaiters();
-                                        }
-                                    });
-
-                                    dialog.show();
-                                    BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+                                        });
                                 } catch (Throwable e) {
                                     XposedBridge.log("[xhs-savefix] ask dialog err: " + e);
                                     resolveAskWaiters(true);
@@ -1185,6 +1261,155 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hooked wu8.i.i (raw CDN image save)");
         } catch (Throwable t) {
             XposedBridge.log("[xhs-savefix] hook wu8.i.i failed (non-fatal): " + t);
+        }
+    }
+
+    // ---------- 1.7 实况照片（Live Photo）无水印动态保存 ----------
+    // 功能思路参考 Xyner Nova「小红书 Live 照片去水印保存并保留动态播放」设计
+
+    private static void cacheLiveVideoUrl(String liveFileId, String liveVideoUrl) {
+        if (liveFileId == null || liveFileId.isEmpty() || liveVideoUrl == null || liveVideoUrl.isEmpty()) return;
+        if (sLiveVideoUrlByFileId.size() > 200) {
+            sLiveVideoUrlByFileId.clear();
+        }
+        sLiveVideoUrlByFileId.put(liveFileId, liveVideoUrl);
+    }
+
+    private void hookLivePhotoSave(final XC_LoadPackage.LoadPackageParam lpparam) {
+        final ClassLoader cl = lpparam.classLoader;
+
+        // 1) b2a.j.f(fileId, isBatch): 绕过带水印实况视频接口,直接返回原始无水印视频流 URL
+        try {
+            XposedHelpers.findAndHookMethod("b2a.j", cl, "f",
+                String.class, boolean.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String unwatermarked = LIVE_UNWATERMARKED_VIDEO_URL.get();
+                            if ((unwatermarked == null || unwatermarked.isEmpty())
+                                    && param.args != null && param.args.length > 0
+                                    && param.args[0] instanceof String) {
+                                unwatermarked = sLiveVideoUrlByFileId.get((String) param.args[0]);
+                            }
+                            if (unwatermarked != null && !unwatermarked.isEmpty()) {
+                                Class<?> obsCls = cl.loadClass("io.reactivex.Observable");
+                                java.lang.reflect.Method just = obsCls.getMethod("just", Object.class);
+                                Object obs = just.invoke(null, unwatermarked);
+                                param.setResult(obs);
+                                XposedBridge.log("[xhs-savefix] live-photo video bypassed watermark API -> direct stream");
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] b2a.j.f override err: " + t);
+                        }
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked b2a.j.f (live-photo unwatermarked video)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook b2a.j.f failed (non-fatal): " + t);
+        }
+
+        // 2) b2a.j.b(mVar, iVar, saveStaticImage): 拦截单张实况照片保存,弹出统一清晰度选择框
+        try {
+            XposedHelpers.findAndHookMethod("b2a.j", cl, "b",
+                "v7a.m", "hu9.i", boolean.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(final MethodHookParam param) {
+                        if (param.args == null || param.args.length < 3) return;
+                        Object iVar = param.args[1];
+                        if (iVar == null) return;
+                        final String liveVideoUrl = safeStrField(iVar, "g");
+                        if (liveVideoUrl == null || liveVideoUrl.isEmpty()) return;
+
+                        final String liveFileId = safeStrField(iVar, "f");
+                        cacheLiveVideoUrl(liveFileId, liveVideoUrl);
+
+                        if (Boolean.TRUE.equals(BYPASS_LIVE_ASK.get())) return;
+
+                        Object actObj = null;
+                        try {
+                            actObj = XposedHelpers.getObjectField(param.thisObject, "a");
+                        } catch (Throwable ignored) {}
+                        if (!(actObj instanceof android.app.Activity)) return;
+                        final android.app.Activity act = (android.app.Activity) actObj;
+
+                        final String imgFileId = safeStrField(iVar, "a");
+                        final String imgUrl = safeStrField(iVar, "c");
+                        final String mode = UpdatePrompt.getSaveMode(act);
+
+                        if (UpdatePrompt.SAVE_MODE_ASK.equals(mode)) {
+                            param.setResult(null);
+                            final Object thisObj = param.thisObject;
+                            final java.lang.reflect.Member method = param.method;
+                            final Object[] origArgs = param.args.clone();
+
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        showClarityChoiceDialog(
+                                            act,
+                                            "选择实况照片保存清晰度",
+                                            "CDN 原图：无压缩封面原图 + 无水印实况视频\n原生压缩：小红书压缩封面 + 无水印实况视频",
+                                            new AskConsumer() {
+                                                @Override
+                                                public void accept(boolean useRaw) {
+                                                    if (useRaw) {
+                                                        if (imgFileId != null && !imgFileId.isEmpty()) {
+                                                            sPendingLiveCoverRaw.put(imgFileId, Boolean.TRUE);
+                                                        }
+                                                        if (imgUrl != null && !imgUrl.isEmpty()) {
+                                                            sPendingLiveCoverRaw.put(imgUrl, Boolean.TRUE);
+                                                        }
+                                                    }
+                                                    BYPASS_LIVE_ASK.set(Boolean.TRUE);
+                                                    LIVE_UNWATERMARKED_VIDEO_URL.set(liveVideoUrl);
+                                                    LIVE_COVER_USE_RAW.set(Boolean.valueOf(useRaw));
+                                                    try {
+                                                        XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
+                                                    } catch (Throwable t) {
+                                                        XposedBridge.log("[xhs-savefix] live-photo invoke err: " + t);
+                                                    } finally {
+                                                        BYPASS_LIVE_ASK.remove();
+                                                        LIVE_UNWATERMARKED_VIDEO_URL.remove();
+                                                        LIVE_COVER_USE_RAW.remove();
+                                                    }
+                                                }
+                                            },
+                                            null);
+                                    } catch (Throwable e) {
+                                        XposedBridge.log("[xhs-savefix] live-photo ask dialog err: " + e);
+                                    }
+                                }
+                            });
+                            return;
+                        }
+
+                        boolean useRaw = UpdatePrompt.SAVE_MODE_RAW.equals(mode);
+                        if (useRaw) {
+                            if (imgFileId != null && !imgFileId.isEmpty()) {
+                                sPendingLiveCoverRaw.put(imgFileId, Boolean.TRUE);
+                            }
+                            if (imgUrl != null && !imgUrl.isEmpty()) {
+                                sPendingLiveCoverRaw.put(imgUrl, Boolean.TRUE);
+                            }
+                        }
+                        LIVE_UNWATERMARKED_VIDEO_URL.set(liveVideoUrl);
+                        LIVE_COVER_USE_RAW.set(Boolean.valueOf(useRaw));
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!Boolean.TRUE.equals(BYPASS_LIVE_ASK.get())) {
+                            LIVE_UNWATERMARKED_VIDEO_URL.remove();
+                            LIVE_COVER_USE_RAW.remove();
+                        }
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked b2a.j.b (live-photo clarity dialog)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook b2a.j.b failed (non-fatal): " + t);
         }
     }
 
@@ -1541,6 +1766,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             Object list = XposedHelpers.getObjectField(nf, "imageList");
                             if (list instanceof List && !((List<?>) list).isEmpty()) {
                                 sCurrentNoteFeed = new java.lang.ref.WeakReference<>(nf);
+                                try {
+                                    for (Object bean : (List<?>) list) {
+                                        if (bean == null) continue;
+                                        String lfid = safeStrField(bean, "livePhotoVideoFileId");
+                                        if (lfid == null || lfid.isEmpty()) continue;
+                                        List<String> lurls = LivePhotoMuxer.extractLiveVideoUrls(bean);
+                                        if (!lurls.isEmpty()) {
+                                            cacheLiveVideoUrl(lfid, lurls.get(0));
+                                        }
+                                    }
+                                } catch (Throwable ignored) {}
                             }
                         } catch (Throwable ignored) {}
                     }
