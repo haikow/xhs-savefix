@@ -1,0 +1,871 @@
+package com.chekayo.xhssavefix;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.DialogInterface;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+
+/**
+ * 批量保存选择器（长按「保存图片」按钮弹出）：
+ * - 3 列缩略图网格，默认全选，点击切换勾选
+ * - 右上角一键「全选 / 取消全选」
+ * - 底部直接选择「CDN 原图」或「原生压缩 JPG」执行批量保存
+ */
+public final class BatchImagePicker {
+
+    private static final String TAG = "[xhs-savefix] ";
+    private static final int COLS = 3;
+    static final int COLOR_XHS_RED = 0xFFFF2442;
+    static final int COLOR_DARK_BTN = 0xFF333333;
+
+    static final class ImgItem {
+        final int index; // 1-based
+        final String fileId;
+        final String url;
+        final String thumbUrl;
+        final String cdnToken;
+        final int width;
+        final int height;
+        boolean selected = true;
+
+        ImgItem(int index, String fileId, String url, String thumbUrl,
+                String cdnToken, int width, int height) {
+            this.index = index;
+            this.fileId = fileId;
+            this.url = url;
+            this.thumbUrl = thumbUrl;
+            this.cdnToken = cdnToken;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    private BatchImagePicker() {}
+
+    static Activity findActivity(Context ctx) {
+        Context c = ctx;
+        int depth = 0;
+        while (c instanceof ContextWrapper && depth < 12) {
+            if (c instanceof Activity) return (Activity) c;
+            c = ((ContextWrapper) c).getBaseContext();
+            depth++;
+        }
+        return null;
+    }
+
+    private static String strField(Object obj, String name) {
+        if (obj == null) return null;
+        try {
+            Object v = XposedHelpers.getObjectField(obj, name);
+            if (v instanceof String) {
+                String s = ((String) v).trim();
+                return s.isEmpty() ? null : s;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int intField(Object obj, String name) {
+        if (obj == null) return 0;
+        try {
+            Object v = XposedHelpers.getObjectField(obj, name);
+            if (v instanceof Number) return ((Number) v).intValue();
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.isEmpty()) return v;
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<ImgItem> extractImages(Object noteFeed) {
+        List<ImgItem> out = new ArrayList<>();
+        if (noteFeed == null) return out;
+        Object rawList = null;
+        try {
+            rawList = XposedHelpers.getObjectField(noteFeed, "imageList");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "extractImages getObjectField failed: " + t);
+            return out;
+        }
+        if (!(rawList instanceof List)) return out;
+        List<Object> list = (List<Object>) rawList;
+        int idx = 1;
+        for (Object bean : list) {
+            if (bean == null) continue;
+            String fid = firstNonEmpty(
+                    strField(bean, "fileId"),
+                    strField(bean, "fileid"),
+                    strField(bean, "traceId"));
+            String url = strField(bean, "url");
+            String urlLarge = strField(bean, "url_size_large");
+            String urlSmall = strField(bean, "url_size_small");
+            String original = strField(bean, "original");
+            String image = strField(bean, "image");
+
+            String fullUrl = firstNonEmpty(url, urlLarge, original, image);
+            String token = XhsSaveFix.extractCdnToken(fid, fullUrl);
+            if (token == null) {
+                token = XhsSaveFix.extractCdnToken(null, urlSmall);
+            }
+            if ((fullUrl == null || fullUrl.isEmpty()) && token != null) {
+                fullUrl = "https://sns-img-bd.xhscdn.com/" + token;
+            }
+            String thumbUrl = firstNonEmpty(urlSmall, url);
+            if ((thumbUrl == null || thumbUrl.isEmpty()) && token != null) {
+                thumbUrl = "https://sns-img-bd.xhscdn.com/" + token + "?imageView2/2/w/360/format/jpg";
+            }
+            if ((token == null || token.isEmpty()) && (fullUrl == null || fullUrl.isEmpty())) {
+                continue;
+            }
+            int w = intField(bean, "width");
+            int h = intField(bean, "height");
+            out.add(new ImgItem(idx++, fid == null ? "" : fid,
+                    fullUrl == null ? "" : fullUrl,
+                    thumbUrl == null ? "" : thumbUrl,
+                    token, w, h));
+        }
+        return out;
+    }
+
+    public static void show(final Activity act, final ClassLoader appCl, final Object noteFeed) {
+        if (act == null || act.isFinishing()
+                || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
+        final List<ImgItem> items = extractImages(noteFeed);
+        if (items.isEmpty()) {
+            Toast.makeText(act, "当前帖子没有可保存的图片", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        DisplayMetrics dm = act.getResources().getDisplayMetrics();
+        final int screenW = dm.widthPixels;
+        final int screenH = dm.heightPixels;
+        final int dialogW = (int) (screenW * 0.92f);
+        final int padH = dp(act, 14);
+        final int gap = dp(act, 6);
+        final int cellSize = Math.max(dp(act, 72),
+                (dialogW - padH * 2 - gap * (COLS - 1) - dp(act, 8)) / COLS);
+
+        final LinearLayout root = makeCardRoot(act, padH, dp(act, 16), dp(act, 12));
+
+        // --- Header ---
+        LinearLayout header = new LinearLayout(act);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, 0, 0, dp(act, 10));
+
+        final TextView titleTv = new TextView(act);
+        titleTv.setTextSize(16f);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        titleTv.setTextColor(0xFF222222);
+        header.addView(titleTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView toggleAllBtn = new TextView(act);
+        toggleAllBtn.setTextSize(12.5f);
+        toggleAllBtn.setTextColor(COLOR_XHS_RED);
+        toggleAllBtn.setPadding(dp(act, 10), dp(act, 5), dp(act, 10), dp(act, 5));
+        GradientDrawable toggleBg = new GradientDrawable();
+        toggleBg.setColor(0x1AFF2442);
+        toggleBg.setCornerRadius(dp(act, 14));
+        toggleAllBtn.setBackground(toggleBg);
+        toggleAllBtn.setClickable(true);
+        header.addView(toggleAllBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // --- Scrollable 3-column grid ---
+        final ScrollView scroll = new ScrollView(act);
+        scroll.setVerticalScrollBarEnabled(true);
+        final LinearLayout grid = new LinearLayout(act);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(grid, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        int scrollHeight = items.size() > 6
+                ? Math.min((int) (screenH * 0.52f), cellSize * 3 + gap * 3)
+                : ViewGroup.LayoutParams.WRAP_CONTENT;
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight));
+
+        // --- Bottom buttons ---
+        LinearLayout btnBox = new LinearLayout(act);
+        btnBox.setOrientation(LinearLayout.VERTICAL);
+        btnBox.setPadding(0, dp(act, 12), 0, 0);
+
+        LinearLayout actionRow = new LinearLayout(act);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        final TextView btnRaw = makeActionBtn(act, COLOR_XHS_RED, Color.WHITE, true);
+        LinearLayout.LayoutParams rawLp = new LinearLayout.LayoutParams(
+                0, dp(act, 42), 1f);
+        rawLp.rightMargin = dp(act, 8);
+        actionRow.addView(btnRaw, rawLp);
+
+        final TextView btnCmp = makeActionBtn(act, COLOR_DARK_BTN, Color.WHITE, true);
+        LinearLayout.LayoutParams cmpLp = new LinearLayout.LayoutParams(
+                0, dp(act, 42), 1f);
+        actionRow.addView(btnCmp, cmpLp);
+        btnBox.addView(actionRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView btnCancel = makeCancelBtn(act);
+        btnBox.addView(btnCancel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(btnBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // --- Thumbnail pool ---
+        final ExecutorService pool = Executors.newFixedThreadPool(4, new ThreadFactory() {
+            private final AtomicInteger seq = new AtomicInteger(1);
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "xhs-savefix-thumb-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        final boolean[] closed = {false};
+
+        final int n = items.size();
+        final View[] dimViews = new View[n];
+        final View[] borderViews = new View[n];
+        final TextView[] checkBadges = new TextView[n];
+
+        final Runnable refreshUi = new Runnable() {
+            @Override
+            public void run() {
+                int sel = 0;
+                for (int i = 0; i < n; i++) {
+                    boolean s = items.get(i).selected;
+                    if (s) sel++;
+                    dimViews[i].setVisibility(s ? View.GONE : View.VISIBLE);
+                    borderViews[i].setVisibility(s ? View.VISIBLE : View.GONE);
+                    styleCheckBadge(act, checkBadges[i], s);
+                }
+                titleTv.setText("批量保存图片（已选 " + sel + " / " + n + " 张）");
+                toggleAllBtn.setText(sel == n ? "取消全选" : "全选");
+                btnRaw.setText("CDN 原图 (" + sel + ")");
+                btnCmp.setText("原生压缩 JPG (" + sel + ")");
+                boolean hasSel = sel > 0;
+                btnRaw.setEnabled(hasSel);
+                btnCmp.setEnabled(hasSel);
+                btnRaw.setAlpha(hasSel ? 1f : 0.4f);
+                btnCmp.setAlpha(hasSel ? 1f : 0.4f);
+            }
+        };
+
+        // Populate 3-column rows
+        LinearLayout curRow = null;
+        for (int i = 0; i < n; i++) {
+            if (i % COLS == 0) {
+                curRow = new LinearLayout(act);
+                curRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) rlp.topMargin = gap;
+                grid.addView(curRow, rlp);
+            }
+            final int pos = i;
+            final ImgItem item = items.get(i);
+
+            FrameLayout cell = new FrameLayout(act);
+            cell.setClickable(true);
+            GradientDrawable cellBg = new GradientDrawable();
+            cellBg.setColor(0xFFEFEFEF);
+            cellBg.setCornerRadius(dp(act, 6));
+            cell.setBackground(cellBg);
+            if (Build.VERSION.SDK_INT >= 21) {
+                cell.setClipToOutline(true);
+            }
+
+            final ImageView iv = new ImageView(act);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setTag(Integer.valueOf(item.index));
+            cell.addView(iv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            View dim = new View(act);
+            dim.setBackgroundColor(0x66000000);
+            dimViews[i] = dim;
+            cell.addView(dim, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            View border = new View(act);
+            GradientDrawable bd = new GradientDrawable();
+            bd.setColor(Color.TRANSPARENT);
+            bd.setCornerRadius(dp(act, 6));
+            bd.setStroke(Math.max(2, dp(act, 2.5f)), COLOR_XHS_RED);
+            border.setBackground(bd);
+            borderViews[i] = border;
+            cell.addView(border, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            // Top-left index badge
+            TextView idxTv = new TextView(act);
+            idxTv.setText(String.valueOf(item.index));
+            idxTv.setTextSize(10.5f);
+            idxTv.setTextColor(Color.WHITE);
+            idxTv.setTypeface(null, Typeface.BOLD);
+            idxTv.setPadding(dp(act, 5), dp(act, 1), dp(act, 5), dp(act, 1));
+            GradientDrawable idxBg = new GradientDrawable();
+            idxBg.setColor(0x88000000);
+            idxBg.setCornerRadius(dp(act, 8));
+            idxTv.setBackground(idxBg);
+            FrameLayout.LayoutParams idxLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.START);
+            idxLp.leftMargin = dp(act, 5);
+            idxLp.topMargin = dp(act, 5);
+            cell.addView(idxTv, idxLp);
+
+            // Top-right check circle
+            TextView chkTv = new TextView(act);
+            chkTv.setTextSize(12f);
+            chkTv.setTextColor(Color.WHITE);
+            chkTv.setTypeface(null, Typeface.BOLD);
+            chkTv.setGravity(Gravity.CENTER);
+            checkBadges[i] = chkTv;
+            FrameLayout.LayoutParams chkLp = new FrameLayout.LayoutParams(
+                    dp(act, 22), dp(act, 22), Gravity.TOP | Gravity.END);
+            chkLp.rightMargin = dp(act, 5);
+            chkLp.topMargin = dp(act, 5);
+            cell.addView(chkTv, chkLp);
+
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    item.selected = !item.selected;
+                    refreshUi.run();
+                }
+            });
+
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, cellSize, 1f);
+            if (pos % COLS != COLS - 1) clp.rightMargin = gap;
+            curRow.addView(cell, clp);
+
+            // Async thumbnail fetch
+            pool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (closed[0]) return;
+                    final Bitmap bmp = fetchThumbnail(item);
+                    if (bmp == null || closed[0]) return;
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (closed[0]) {
+                                try { bmp.recycle(); } catch (Throwable ignored) {}
+                                return;
+                            }
+                            if (Integer.valueOf(item.index).equals(iv.getTag())) {
+                                iv.setImageBitmap(bmp);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        // Pad incomplete last row with empty spacers
+        int rem = n % COLS;
+        if (rem != 0 && curRow != null) {
+            for (int k = rem; k < COLS; k++) {
+                View spacer = new View(act);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, cellSize, 1f);
+                if (k != COLS - 1) slp.rightMargin = gap;
+                curRow.addView(spacer, slp);
+            }
+        }
+
+        refreshUi.run();
+
+        final AlertDialog dialog = new AlertDialog.Builder(act)
+                .setView(root)
+                .create();
+
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                closed[0] = true;
+                try { pool.shutdownNow(); } catch (Throwable ignored) {}
+            }
+        });
+
+        toggleAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                int sel = 0;
+                for (ImgItem it : items) if (it.selected) sel++;
+                boolean target = (sel < n);
+                for (ImgItem it : items) it.selected = target;
+                refreshUi.run();
+            }
+        });
+
+        btnRaw.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                List<ImgItem> chosen = collectSelected(items);
+                if (chosen.isEmpty()) return;
+                dialog.dismiss();
+                downloadBatchRaw(act, appCl, chosen);
+            }
+        });
+
+        btnCmp.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                List<ImgItem> chosen = collectSelected(items);
+                if (chosen.isEmpty()) return;
+                dialog.dismiss();
+                downloadBatchNative(act, appCl, chosen);
+            }
+        });
+
+        btnCancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+
+        dialog.show();
+        applyCardWindow(dialog, act, dialogW);
+    }
+
+    private static List<ImgItem> collectSelected(List<ImgItem> items) {
+        List<ImgItem> out = new ArrayList<>();
+        for (ImgItem it : items) {
+            if (it.selected) out.add(it);
+        }
+        return out;
+    }
+
+    private static void styleCheckBadge(Context ctx, TextView tv, boolean selected) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        if (selected) {
+            bg.setColor(COLOR_XHS_RED);
+            bg.setStroke(Math.max(1, dp(ctx, 1.5f)), Color.WHITE);
+            tv.setText("✓");
+        } else {
+            bg.setColor(0x66000000);
+            bg.setStroke(Math.max(1, dp(ctx, 1.5f)), 0xCCFFFFFF);
+            tv.setText("");
+        }
+        tv.setBackground(bg);
+    }
+
+    static LinearLayout makeCardRoot(Activity act, int padH, int padTop, int padBottom) {
+        LinearLayout root = new LinearLayout(act);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(padH, padTop, padH, padBottom);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(dp(act, 14));
+        root.setBackground(bg);
+        return root;
+    }
+
+    static TextView makeCancelBtn(Context ctx) {
+        TextView tv = new TextView(ctx);
+        tv.setText("取消");
+        tv.setTextSize(14f);
+        tv.setTextColor(0xFF666666);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(0, dp(ctx, 10), 0, dp(ctx, 2));
+        tv.setClickable(true);
+        return tv;
+    }
+
+    static void applyCardWindow(AlertDialog dialog, Activity act, int dialogW) {
+        try {
+            Window w = dialog.getWindow();
+            if (w != null) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.width = dialogW;
+                w.setAttributes(lp);
+                GradientDrawable wbg = new GradientDrawable();
+                wbg.setColor(Color.WHITE);
+                wbg.setCornerRadius(dp(act, 14));
+                w.setBackgroundDrawable(wbg);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static TextView makeActionBtn(Context ctx, int bgColor, int textColor, boolean bold) {
+        TextView tv = new TextView(ctx);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextSize(13.5f);
+        tv.setTextColor(textColor);
+        if (bold) tv.setTypeface(null, Typeface.BOLD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(ctx, 21));
+        tv.setBackground(bg);
+        tv.setClickable(true);
+        return tv;
+    }
+
+    private static Bitmap fetchThumbnail(ImgItem item) {
+        List<String> urls = new ArrayList<>();
+        if (item.thumbUrl != null && !item.thumbUrl.isEmpty()) urls.add(item.thumbUrl);
+        if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
+            String raw = "https://sns-img-bd.xhscdn.com/" + item.cdnToken;
+            if (!urls.contains(raw)) urls.add(raw);
+        }
+        for (String u : urls) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                if (conn.getResponseCode() != 200) continue;
+                InputStream is = conn.getInputStream();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                int total = 0;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > 8 * 1024 * 1024) break;
+                    bo.write(buf, 0, n);
+                }
+                is.close();
+                byte[] data = bo.toByteArray();
+                if (data.length < 64) continue;
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+                int sample = 1;
+                int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+                while (maxDim / sample > 320) sample *= 2;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+                if (bmp != null) return bmp;
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static AlertDialog showProgress(Activity act, String title, int total, TextView[] statusOut) {
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(act, 22), dp(act, 18), dp(act, 22), dp(act, 18));
+
+        ProgressBar pb = new ProgressBar(act);
+        LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(dp(act, 32), dp(act, 32));
+        pblp.rightMargin = dp(act, 14);
+        box.addView(pb, pblp);
+
+        TextView tv = new TextView(act);
+        tv.setText("0 / " + total);
+        tv.setTextSize(15f);
+        tv.setTextColor(0xFF222222);
+        statusOut[0] = tv;
+        box.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog d = new AlertDialog.Builder(act)
+                .setTitle(title)
+                .setView(box)
+                .setCancelable(false)
+                .create();
+        try { d.show(); } catch (Throwable ignored) {}
+        return d;
+    }
+
+    private static void safeDismiss(AlertDialog d) {
+        if (d == null) return;
+        try {
+            if (d.isShowing()) d.dismiss();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void downloadBatchRaw(final Activity act, final ClassLoader appCl,
+                                         final List<ImgItem> selected) {
+        final int total = selected.size();
+        final TextView[] statusTv = new TextView[1];
+        final AlertDialog prog = showProgress(act, "正在保存 CDN 原图", total, statusTv);
+
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0;
+                for (int i = 0; i < total; i++) {
+                    final ImgItem item = selected.get(i);
+                    final int done = i + 1;
+                    boolean saved = false;
+                    if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
+                        try {
+                            XhsSaveFix.downloadAndSaveRawCdn(act, item.cdnToken);
+                            saved = true;
+                        } catch (Throwable err) {
+                            XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
+                        }
+                    }
+                    if (!saved) {
+                        saved = invokeNativeSyncFallback(act, appCl, item);
+                    }
+                    if (saved) ok++;
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (statusTv[0] != null) statusTv[0].setText(done + " / " + total);
+                        }
+                    });
+                }
+                final int finalOk = ok;
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        safeDismiss(prog);
+                        Toast.makeText(act,
+                                "批量保存完成：成功 " + finalOk + " / " + total + " 张（CDN 原图）",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "xhs-savefix-batchraw");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean invokeNativeSyncFallback(final Activity act, final ClassLoader appCl,
+                                                    final ImgItem item) {
+        final Object lock = new Object();
+        final boolean[] done = {false};
+        final boolean[] ok = {false};
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                boolean started = callNativeSaveOne(act, appCl, item, new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (lock) { ok[0] = true; done[0] = true; lock.notifyAll(); }
+                    }
+                }, new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (lock) { ok[0] = false; done[0] = true; lock.notifyAll(); }
+                    }
+                });
+                if (!started) {
+                    synchronized (lock) { done[0] = true; lock.notifyAll(); }
+                }
+            }
+        });
+        synchronized (lock) {
+            long end = System.currentTimeMillis() + 20000L;
+            while (!done[0]) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) break;
+                try { lock.wait(left); } catch (InterruptedException ignored) { break; }
+            }
+        }
+        return ok[0];
+    }
+
+    private static void downloadBatchNative(final Activity act, final ClassLoader appCl,
+                                            final List<ImgItem> selected) {
+        final int total = selected.size();
+        final TextView[] statusTv = new TextView[1];
+        final AlertDialog prog = showProgress(act, "正在保存原生压缩 JPG", total, statusTv);
+        final int[] ok = {0};
+        runNextNative(act, appCl, selected, 0, ok, prog, statusTv);
+    }
+
+    private static void runNextNative(final Activity act, final ClassLoader appCl,
+                                      final List<ImgItem> selected, final int idx,
+                                      final int[] ok, final AlertDialog prog,
+                                      final TextView[] statusTv) {
+        final int total = selected.size();
+        if (idx >= total) {
+            act.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    safeDismiss(prog);
+                    Toast.makeText(act,
+                            "批量保存完成：成功 " + ok[0] + " / " + total + " 张（原生压缩 JPG）",
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+            return;
+        }
+        final ImgItem item = selected.get(idx);
+        final boolean[] advanced = {false};
+        final Runnable onOk = new Runnable() {
+            @Override
+            public void run() {
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (advanced[0]) return;
+                        advanced[0] = true;
+                        ok[0]++;
+                        if (statusTv[0] != null) statusTv[0].setText((idx + 1) + " / " + total);
+                        runNextNative(act, appCl, selected, idx + 1, ok, prog, statusTv);
+                    }
+                });
+            }
+        };
+        final Runnable onErr = new Runnable() {
+            @Override
+            public void run() {
+                act.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (advanced[0]) return;
+                        advanced[0] = true;
+                        if (statusTv[0] != null) statusTv[0].setText((idx + 1) + " / " + total);
+                        runNextNative(act, appCl, selected, idx + 1, ok, prog, statusTv);
+                    }
+                });
+            }
+        };
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                boolean started = callNativeSaveOne(act, appCl, item, onOk, onErr);
+                if (!started) onErr.run();
+            }
+        });
+    }
+
+    private static boolean callNativeSaveOne(final Activity act, final ClassLoader appCl,
+                                             final ImgItem item, final Runnable onOk,
+                                             final Runnable onErr) {
+        try {
+            Class<?> helperCls = appCl.loadClass("wu8.i");
+            Field af = helperCls.getDeclaredField("a");
+            af.setAccessible(true);
+            final Object helper = af.get(null);
+
+            final Class<?> fn1Cls = appCl.loadClass("kotlin.jvm.functions.Function1");
+            Object unitInst = null;
+            try {
+                Class<?> unitCls = appCl.loadClass("kotlin.Unit");
+                unitInst = unitCls.getField("INSTANCE").get(null);
+            } catch (Throwable ignored) {}
+            final Object UNIT = unitInst;
+
+            final Object okProxy = Proxy.newProxyInstance(appCl, new Class<?>[]{fn1Cls},
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            if ("invoke".equals(method.getName())) {
+                                onOk.run();
+                                return UNIT;
+                            }
+                            if ("toString".equals(method.getName())) return "xhs-savefix-ok";
+                            if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                            if ("equals".equals(method.getName())) return proxy == args[0];
+                            return null;
+                        }
+                    });
+            final Object errProxy = Proxy.newProxyInstance(appCl, new Class<?>[]{fn1Cls},
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            if ("invoke".equals(method.getName())) {
+                                onErr.run();
+                                return UNIT;
+                            }
+                            if ("toString".equals(method.getName())) return "xhs-savefix-err";
+                            if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                            if ("equals".equals(method.getName())) return proxy == args[0];
+                            return null;
+                        }
+                    });
+
+            final Method m = helperCls.getMethod("i",
+                    Activity.class, String.class, String.class, String.class, String.class,
+                    boolean.class, fn1Cls, fn1Cls, boolean.class, boolean.class, boolean.class);
+            XhsSaveFix.runWithBypassRawCdn(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        m.invoke(helper, act,
+                                item.fileId == null ? "" : item.fileId,
+                                "",
+                                item.url == null ? "" : item.url,
+                                "",
+                                Boolean.TRUE,
+                                okProxy,
+                                errProxy,
+                                Boolean.TRUE,
+                                Boolean.FALSE,
+                                Boolean.TRUE);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "wu8.i.i invoke err: " + t);
+                        onErr.run();
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "callNativeSaveOne err: " + t);
+            return false;
+        }
+    }
+
+    static int dp(Context ctx, float v) {
+        return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
+    }
+}
