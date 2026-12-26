@@ -720,9 +720,12 @@ public final class BatchImagePicker {
                             videoFile = new File(act.getCacheDir(), "xhs_live_vid_" + ts + "_" + item.index + ".mp4");
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_RAW_LIVE_" + ts + "_" + item.index;
-                            if (LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName)) {
+                            int res = LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName);
+                            if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
                                 saved = true;
                                 liveOk++;
+                            } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
+                                saved = true;
                             }
                         } catch (Throwable err) {
                             XposedBridge.log(TAG + "batch-raw live item " + item.index + " failed (" + err + "), fallback static raw");
@@ -865,22 +868,25 @@ public final class BatchImagePicker {
                     @Override
                     public void run() {
                         File videoFile = null;
-                        boolean muxed = false;
+                        int res = LivePhotoMuxer.SAVE_FAILED;
                         try {
                             long ts = System.currentTimeMillis();
                             videoFile = new File(act.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + item.index + ".mp4");
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_LIVE_" + ts + "_" + item.index;
-                            muxed = LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName);
+                            res = LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName);
                         } catch (Throwable err) {
                             XposedBridge.log(TAG + "batch-native live item " + item.index + " mux failed (" + err + "), save cover");
                         } finally {
                             LivePhotoMuxer.safeDelete(videoFile);
                         }
-                        if (muxed) {
+                        if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
                             LivePhotoMuxer.safeDelete(coverFile);
                             ok[0]++;
                             liveOk[0]++;
+                        } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
+                            LivePhotoMuxer.safeDelete(coverFile);
+                            ok[0]++;
                         } else {
                             try {
                                 byte[] covBytes = LivePhotoMuxer.ensureJpegBytes(LivePhotoMuxer.readAllBytes(coverFile));

@@ -1567,15 +1567,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return new String[]{".jpg", "image/jpeg"};
     }
 
-    static void saveBytesToGallery(android.content.Context ctx, byte[] bytes, String displayName, String mime) throws Exception {
+    static android.net.Uri saveBytesToGallery(android.content.Context ctx, byte[] bytes, String displayName, String mime) throws Exception {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             android.content.ContentResolver resolver = ctx.getContentResolver();
             android.content.ContentValues values = new android.content.ContentValues();
-            values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, displayName);
-            values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime);
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
             values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DCIM);
             values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
-            android.net.Uri uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            boolean isVideo = mime != null && mime.toLowerCase(java.util.Locale.ROOT).startsWith("video/");
+            android.net.Uri collection = isVideo
+                ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            android.net.Uri uri = resolver.insert(collection, values);
             if (uri == null) throw new java.io.IOException("MediaStore insert returned null");
             try {
                 java.io.OutputStream os = resolver.openOutputStream(uri);
@@ -1586,6 +1590,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 values.clear();
                 values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
                 resolver.update(uri, values, null, null);
+                return uri;
             } catch (Exception e) {
                 try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
                 throw e;
@@ -1598,9 +1603,26 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             fos.write(bytes);
             fos.flush();
             fos.close();
+            android.net.Uri uri = android.net.Uri.fromFile(dst);
             ctx.sendBroadcast(new android.content.Intent(
-                android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, android.net.Uri.fromFile(dst)));
+                android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
+            return uri;
         }
+    }
+
+    static void deleteGalleryUri(android.content.Context ctx, android.net.Uri uri) {
+        if (ctx == null || uri == null) return;
+        try {
+            if ("file".equals(uri.getScheme())) {
+                String p = uri.getPath();
+                if (p != null) {
+                    File f = new File(p);
+                    if (f.exists()) f.delete();
+                }
+            } else {
+                ctx.getContentResolver().delete(uri, null, null);
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ---------- 1.8 长按「保存图片」按钮弹出缩略图批量保存选择器 ----------

@@ -294,18 +294,24 @@ public final class LivePhotoMuxer {
         }
     }
 
+    static final int SAVE_FAILED = 0;
+    static final int SAVE_COVER_ONLY = 1;
+    static final int SAVE_LIVE_OK = 2;
+
     /**
      * 合成并保存实况照片到系统相册。
      * Tier 1: 小红书内置厂商 SDK（vivo/iQOO、小米、华为及 MiniToolLivePhotoSaveService 全厂商覆盖）
      * Tier 2: 标准 Google Motion Photo V2 + MicroVideo V1 XMP（纯 Java）
      * Tier 3: 封面图与视频分别写入相册兜底
+     *
+     * @return SAVE_LIVE_OK（完整实况或封面+视频均已入相册）、SAVE_COVER_ONLY（仅封面已入相册，避免调用方重复保存）、SAVE_FAILED
      */
-    static boolean saveLivePhoto(Activity act, ClassLoader appCl,
-                                 File jpegCoverFile, File mp4VideoFile, String baseName) {
+    static int saveLivePhoto(Activity act, ClassLoader appCl,
+                             File jpegCoverFile, File mp4VideoFile, String baseName) {
         if (act == null || jpegCoverFile == null || mp4VideoFile == null
                 || !jpegCoverFile.isFile() || jpegCoverFile.length() == 0
                 || !mp4VideoFile.isFile() || mp4VideoFile.length() == 0) {
-            return false;
+            return SAVE_FAILED;
         }
         String safeBase = (baseName == null || baseName.isEmpty())
                 ? ("XHS_LIVE_" + System.currentTimeMillis())
@@ -317,24 +323,24 @@ public final class LivePhotoMuxer {
         // Tier 1a: vivo / iQOO
         if (mfr.contains("vivo") || mfr.contains("iqoo")) {
             if (trySaveVivo(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
-                return true;
+                return SAVE_LIVE_OK;
             }
         }
         // Tier 1b: Xiaomi / Redmi / POCO
         if (mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco")) {
             if (trySaveXiaomi(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
-                return true;
+                return SAVE_LIVE_OK;
             }
         }
         // Tier 1c: Huawei
         if (mfr.contains("huawei")) {
             if (trySaveHuawei(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
-                return true;
+                return SAVE_LIVE_OK;
             }
         }
         // Tier 1d: MiniToolLivePhotoSaveService (OPPO/OnePlus/Realme/Honor/Meizu/Nubia/ZTE 及兜底)
         if (trySaveMiniToolService(act, appCl, jpegCoverFile, mp4VideoFile)) {
-            return true;
+            return SAVE_LIVE_OK;
         }
 
         // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP
@@ -345,23 +351,38 @@ public final class LivePhotoMuxer {
             String fileName = "MVIMG_" + safeBase + ".jpg";
             XhsSaveFix.saveBytesToGallery(act, combined, fileName, "image/jpeg");
             XposedBridge.log(TAG + "livephoto muxed via standard MotionPhoto XMP: " + fileName);
-            return true;
+            return SAVE_LIVE_OK;
         } catch (Throwable t) {
             XposedBridge.log(TAG + "MotionPhoto XMP fallback err: " + t);
         }
 
-        // Tier 3: 封面与视频分别入相册兜底
+        // Tier 3: 封面与视频分别入相册兜底（独立捕获，避免封面已入相册却返回失败导致重复保存）
+        Uri coverUri = null;
+        Uri videoUri = null;
         try {
             byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
-            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            XhsSaveFix.saveBytesToGallery(act, jpegBytes, safeBase + ".jpg", "image/jpeg");
-            XhsSaveFix.saveBytesToGallery(act, mp4Bytes, safeBase + ".mp4", "video/mp4");
-            XposedBridge.log(TAG + "livephoto saved separately (cover+mp4): " + safeBase);
-            return true;
+            coverUri = XhsSaveFix.saveBytesToGallery(act, jpegBytes, safeBase + ".jpg", "image/jpeg");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "livephoto separate save err: " + t);
-            return false;
+            XposedBridge.log(TAG + "livephoto separate cover save err: " + t);
         }
+        try {
+            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
+            videoUri = XhsSaveFix.saveBytesToGallery(act, mp4Bytes, safeBase + ".mp4", "video/mp4");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "livephoto separate video save err: " + t);
+        }
+        if (coverUri != null && videoUri != null) {
+            XposedBridge.log(TAG + "livephoto saved separately (cover+mp4): " + safeBase);
+            return SAVE_LIVE_OK;
+        }
+        if (coverUri != null) {
+            XposedBridge.log(TAG + "livephoto saved cover only (mp4 write failed): " + safeBase);
+            return SAVE_COVER_ONLY;
+        }
+        if (videoUri != null) {
+            XhsSaveFix.deleteGalleryUri(act, videoUri);
+        }
+        return SAVE_FAILED;
     }
 
     private static boolean trySaveVivo(Activity act, ClassLoader appCl,

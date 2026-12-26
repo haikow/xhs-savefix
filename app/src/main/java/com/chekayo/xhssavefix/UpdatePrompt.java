@@ -56,10 +56,8 @@ public final class UpdatePrompt {
     private static final int MODE_RAW_ID = 0x7ACC0011;
     private static final int MODE_COMPRESSED_ID = 0x7ACC0012;
     private static final int MODE_ASK_ID = 0x7ACC0013;
-    private static final File SAVE_MODE_OVERRIDE_COMPRESSED = new File("/sdcard/xhs-savefix-compressed");
 
     static String getSaveMode(android.content.Context ctx) {
-        if (SAVE_MODE_OVERRIDE_COMPRESSED.exists()) return SAVE_MODE_COMPRESSED;
         if (ctx == null) return SAVE_MODE_ASK;
         try {
             File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
