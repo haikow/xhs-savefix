@@ -108,8 +108,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook b() failed: " + t);
         }
 
-        // 新门(issue #2):服务端权限数组 FunctionSwitch[type/enable/reason]。
-        // enable getter a(),type getter c()。仅对图片/视频下载类型强制 enable=true,
+        // 新门(issue #2):服务端权限数组 FunctionSwitch[type/enable/reason(/toast)]。
+        // enable getter 恒为 a();type getter 在 9.56.0 因新增 toast 字段由 c() 变为 d(),
+        // 直接读未混淆字段 "type" 以兼容各版本。仅对图片/视频下载类型强制 enable=true,
         // 不动 edit/privacy 等作者自己的管理开关。
         try {
             XposedHelpers.findAndHookMethod(FUNCTION_SWITCH, lpparam.classLoader, "a",
@@ -118,7 +119,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             if (Boolean.TRUE.equals(param.getResult())) return;
-                            Object type = XposedHelpers.callMethod(param.thisObject, "c");
+                            Object type = XposedHelpers.getObjectField(param.thisObject, "type");
                             if ("image_download".equals(type) || "video_download".equals(type)) {
                                 param.setResult(Boolean.TRUE);
                             }
@@ -133,7 +134,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
 
         // 兼容旧字段:shareInfo.function_entries 的 Operate.disable getter a(),
-        // type getter g()。e3b/a 会把 disable/disableToast 塞进「保存图片」菜单项。
+        // type getter 在 9.56.0 由 g() 变为 h()(g() 现返回 tag);直接读未混淆字段 "type" 以兼容各版本。
         try {
             XposedHelpers.findAndHookMethod("com.xingin.entities.ShareInfoDetail$Operate",
                 lpparam.classLoader, "a", new XC_MethodHook() {
@@ -141,7 +142,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             if (!Boolean.TRUE.equals(param.getResult())) return;
-                            Object type = XposedHelpers.callMethod(param.thisObject, "g");
+                            Object type = XposedHelpers.getObjectField(param.thisObject, "type");
                             if ("image_download".equals(type) || "video_download".equals(type)) {
                                 param.setResult(Boolean.FALSE);
                             }
@@ -173,19 +174,33 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook c() failed: " + t);
         }
 
-        // AI生成标签:disable_ai -> ImageBean.u() 恒 true。仅 AIGC 帖的图带此字段,
-        // 非 AI 帖无影响;EXIF 里的 AIGC 元数据仍会写入,只去掉视觉标签。
+        // AI生成标签:disable_ai -> 9.33.x/9.54.x 为 ImageBean.u(),9.56.0 偏移为 w()
+        // (9.56.0 的 u() 返回 CoProduceNoteInfo)。校验返回类型为 boolean.class 后再 hook,
+        // 避免版本错位时返回 Boolean 触发 ClassCastException。
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.ImageBean", lpparam.classLoader, "u",
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.TRUE);
+            Class<?> imgCls = XposedHelpers.findClass("com.xingin.entities.ImageBean", lpparam.classLoader);
+            boolean hookedAi = false;
+            for (String mName : new String[]{"w", "u"}) {
+                try {
+                    Method m = imgCls.getDeclaredMethod(mName);
+                    if (m.getReturnType() == boolean.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (!Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.TRUE);
+                            }
+                        });
+                        XposedBridge.log("[xhs-savefix] hooked ImageBean." + mName + "() (disable_ai) -> true");
+                        hookedAi = true;
+                        break;
                     }
-                });
-            XposedBridge.log("[xhs-savefix] hooked ImageBean.u() (disable_ai) -> true");
+                } catch (NoSuchMethodException ignored) {}
+            }
+            if (!hookedAi) {
+                XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: no boolean getter in {w,u}");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook ImageBean.u() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: " + t);
         }
 
         // 兜底(9.33.x 的 jm7.j.b)已移除:合成器条件是 !disableAi && 标签!=null,
@@ -569,10 +584,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
 
-    /** Retrofit 服务注册表单例。9.33.x=kr9.c,9.54.x=i0b.c(逆向确认,za9/e0 等调用点);
+    /** Retrofit 服务注册表单例。9.33.x=kr9.c,9.54.x=i0b.c,9.56.0=q8b.c;
      *  静态字段名随混淆轮换(f236068a/a),一律用"静态自类型字段"扫描兜底。 */
     private static Object serviceRegistry(ClassLoader cl) throws Throwable {
-        for (String name : new String[]{"i0b.c", "kr9.c"}) {
+        for (String name : new String[]{"q8b.c", "i0b.c", "kr9.c"}) {
             try {
                 Class<?> kls = cl.loadClass(name);
                 for (Class<?> c = kls; c != null; c = c.getSuperclass()) {
@@ -586,7 +601,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 }
             } catch (Throwable ignored) {}
         }
-        throw new IllegalStateException("comment service registry not found (i0b.c/kr9.c)");
+        throw new IllegalStateException("comment service registry not found (q8b.c/i0b.c/kr9.c)");
     }
 
     /** getSubCommentsV3 兼容调用:9.33.x 11 参,9.54.x 末尾新增 @t("container")(宿主
@@ -790,11 +805,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     // (混淆类/方法名,绑定 9.33.4;失败只影响视频保存,不影响其他功能)
     private void hookVideoDownloadBranch(XC_LoadPackage.LoadPackageParam lpparam) {
         // 9.33.x=wh8.o1(s2()/Z(), 参数 jra.a/wj6.f/sv9.w0/y06.o);
-        // 9.54.x=gl9.q1(y2()/f0(), 参数 m1c.a/tj7.f/c5b.z0/jp6.o),逆向 out8/gl9/q1.java:149。
-        // 分支结构不变:if(z) 用 NoteFeed 视频自身 url else 用响应模型 download_url。
+        // 9.54.x=gl9.q1(y2()/f0(), 参数 m1c.a/tj7.f/c5b.z0/jp6.o),逆向 out8/gl9/q1.java:149;
+        // 9.56.0=ts9.r1(z2()/c0(), 参数 k9c.a/an7.f/kdb.c1/zq6.o)。
+        // 分支结构不变:if(z) 用 NoteFeed 视频自身 url else 用响应模型 download_url(fVar.b())。
         String[][] targets = {
-            {"wh8.o1", "jra.a", "wj6.f", "sv9.w0", "y06.o", "s2", "Z"},
+            {"ts9.r1", "k9c.a", "an7.f", "kdb.c1", "zq6.o", "z2", "c0"},
             {"gl9.q1", "m1c.a", "tj7.f", "c5b.z0", "jp6.o", "y2", "f0"},
+            {"wh8.o1", "jra.a", "wj6.f", "sv9.w0", "y06.o", "s2", "Z"},
         };
         for (String[] tg : targets) {
             try {
