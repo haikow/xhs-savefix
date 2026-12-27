@@ -5,6 +5,20 @@ PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD="$PROJ/build"
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# 校验 AndroidManifest.xml 与 UpdatePrompt.java 版本号一致,防止发版漏改
+MANIFEST="$PROJ/app/src/main/AndroidManifest.xml"
+UPDATE_PROMPT="$PROJ/app/src/main/java/com/chekayo/xhssavefix/UpdatePrompt.java"
+MANIFEST_VN="$(sed -n '/android:versionName="/{s/.*android:versionName="\([^"]*\)".*/\1/p;q;}' "$MANIFEST")"
+MANIFEST_VC="$(sed -n '/android:versionCode="/{s/.*android:versionCode="\([0-9][0-9]*\)".*/\1/p;q;}' "$MANIFEST")"
+PROMPT_VN="$(sed -n '/MODULE_VERSION[[:space:]]*=[[:space:]]*"/{s/.*MODULE_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;q;}' "$UPDATE_PROMPT")"
+PROMPT_VC="$(sed -n '/MODULE_VERSION_CODE[[:space:]]*=[[:space:]]*[0-9]/{s/.*MODULE_VERSION_CODE[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p;q;}' "$UPDATE_PROMPT")"
+[[ -n "$MANIFEST_VN" && -n "$MANIFEST_VC" ]] || die "failed to parse version from $MANIFEST"
+[[ -n "$PROMPT_VN" && -n "$PROMPT_VC" ]] || die "failed to parse MODULE_VERSION from $UPDATE_PROMPT"
+if [[ "$MANIFEST_VN" != "$PROMPT_VN" || "$MANIFEST_VC" != "$PROMPT_VC" ]]; then
+  die "version mismatch: AndroidManifest.xml ($MANIFEST_VN / $MANIFEST_VC) != UpdatePrompt.java ($PROMPT_VN / $PROMPT_VC)"
+fi
+echo "Version = $MANIFEST_VN (versionCode $MANIFEST_VC)"
+
 # JDK
 JDKHOME="${JAVA_HOME:-}"
 if [[ -z "$JDKHOME" || ! -x "$JDKHOME/bin/javac" ]]; then
