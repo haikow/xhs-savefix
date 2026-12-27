@@ -1422,7 +1422,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    static String downloadAndSaveRawCdn(android.app.Activity act, String token) throws Exception {
+    static String downloadAndSaveRawCdn(android.content.Context ctx, String token) throws Exception {
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
         downloadRawCdnImage(token, outBytes, outMeta);
@@ -1435,7 +1435,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
         if (safeId.length() > 80) safeId = safeId.substring(0, 80);
         String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
-        saveBytesToGallery(act, bytes, displayName, mime);
+        saveBytesToGallery(ctx, bytes, displayName, mime);
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
             + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
         return displayName;

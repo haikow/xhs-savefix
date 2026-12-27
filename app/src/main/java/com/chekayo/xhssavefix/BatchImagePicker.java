@@ -20,7 +20,6 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -650,46 +649,11 @@ public final class BatchImagePicker {
         return null;
     }
 
-    private static AlertDialog showProgress(Activity act, String title, int total, TextView[] statusOut) {
-        LinearLayout box = new LinearLayout(act);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(act, 22), dp(act, 18), dp(act, 22), dp(act, 18));
-
-        ProgressBar pb = new ProgressBar(act);
-        LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(dp(act, 32), dp(act, 32));
-        pblp.rightMargin = dp(act, 14);
-        box.addView(pb, pblp);
-
-        TextView tv = new TextView(act);
-        tv.setText("0 / " + total);
-        tv.setTextSize(15f);
-        tv.setTextColor(0xFF222222);
-        statusOut[0] = tv;
-        box.addView(tv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        AlertDialog d = new AlertDialog.Builder(act)
-                .setTitle(title)
-                .setView(box)
-                .setCancelable(false)
-                .create();
-        try { d.show(); } catch (Throwable ignored) {}
-        return d;
-    }
-
-    private static void safeDismiss(AlertDialog d) {
-        if (d == null) return;
-        try {
-            if (d.isShowing()) d.dismiss();
-        } catch (Throwable ignored) {}
-    }
-
     private static void downloadBatchRaw(final Activity act, final ClassLoader appCl,
                                          final List<ImgItem> selected) {
         final int total = selected.size();
-        final TextView[] statusTv = new TextView[1];
-        final AlertDialog prog = showProgress(act, "正在保存 CDN 原图", total, statusTv);
+        final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
+        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "CDN 原图", total);
 
         Thread t = new Thread(new Runnable() {
             @Override
@@ -709,7 +673,7 @@ public final class BatchImagePicker {
                             XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta);
                             byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(outBytes[0]);
                             long ts = System.currentTimeMillis();
-                            coverFile = new File(act.getCacheDir(), "xhs_live_cov_" + ts + "_" + item.index + ".jpg");
+                            coverFile = new File(appCtx.getCacheDir(), "xhs_live_cov_" + ts + "_" + item.index + ".jpg");
                             FileOutputStream cfos = new FileOutputStream(coverFile);
                             try {
                                 cfos.write(jpegBytes);
@@ -717,10 +681,12 @@ public final class BatchImagePicker {
                             } finally {
                                 cfos.close();
                             }
-                            videoFile = new File(act.getCacheDir(), "xhs_live_vid_" + ts + "_" + item.index + ".mp4");
+                            videoFile = new File(appCtx.getCacheDir(), "xhs_live_vid_" + ts + "_" + item.index + ".mp4");
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_RAW_LIVE_" + ts + "_" + item.index;
-                            int res = LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName);
+                            int res = LivePhotoMuxer.saveLivePhoto(
+                                    appCtx, BatchSaveProgress.getCurrentActivityOr(act),
+                                    appCl, coverFile, videoFile, baseName);
                             if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
                                 saved = true;
                                 liveOk++;
@@ -730,7 +696,7 @@ public final class BatchImagePicker {
                         } catch (Throwable err) {
                             XposedBridge.log(TAG + "batch-raw live item " + item.index + " failed (" + err + "), fallback static raw");
                             try {
-                                XhsSaveFix.downloadAndSaveRawCdn(act, item.cdnToken);
+                                XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
                                 saved = true;
                             } catch (Throwable err2) {
                                 XposedBridge.log(TAG + "batch-raw live cover fallback failed: " + err2);
@@ -741,35 +707,22 @@ public final class BatchImagePicker {
                         }
                     } else if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
                         try {
-                            XhsSaveFix.downloadAndSaveRawCdn(act, item.cdnToken);
+                            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
                             saved = true;
                         } catch (Throwable err) {
                             XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
                         }
                     }
                     if (!saved) {
-                        saved = invokeNativeSyncFallback(act, appCl, item);
+                        Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
+                        if (liveAct != null) {
+                            saved = invokeNativeSyncFallback(liveAct, appCl, item);
+                        }
                     }
                     if (saved) ok++;
-                    act.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (statusTv[0] != null) statusTv[0].setText(done + " / " + total);
-                        }
-                    });
+                    prog.step(done, ok);
                 }
-                final int finalOk = ok;
-                final int finalLiveOk = liveOk;
-                act.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        safeDismiss(prog);
-                        String msg = finalLiveOk > 0
-                                ? ("批量保存完成：成功 " + finalOk + " / " + total + " 张（含 " + finalLiveOk + " 张实况，CDN 原图）")
-                                : ("批量保存完成：成功 " + finalOk + " / " + total + " 张（CDN 原图）");
-                        Toast.makeText(act, msg, Toast.LENGTH_LONG).show();
-                    }
-                });
+                prog.finish(ok, liveOk);
             }
         }, "xhs-savefix-batchraw");
         t.setDaemon(true);
@@ -778,10 +731,11 @@ public final class BatchImagePicker {
 
     private static boolean invokeNativeSyncFallback(final Activity act, final ClassLoader appCl,
                                                     final ImgItem item) {
+        if (act == null) return false;
         final Object lock = new Object();
         final boolean[] done = {false};
         final boolean[] ok = {false};
-        act.runOnUiThread(new Runnable() {
+        BatchSaveProgress.runOnMain(new Runnable() {
             @Override
             public void run() {
                 boolean started = callNativeSaveOne(act, appCl, item, true, new FileCallback() {
@@ -814,29 +768,20 @@ public final class BatchImagePicker {
     private static void downloadBatchNative(final Activity act, final ClassLoader appCl,
                                             final List<ImgItem> selected) {
         final int total = selected.size();
-        final TextView[] statusTv = new TextView[1];
-        final AlertDialog prog = showProgress(act, "正在保存原生压缩 JPG", total, statusTv);
+        final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
+        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩 JPG", total);
         final int[] ok = {0};
         final int[] liveOk = {0};
-        runNextNative(act, appCl, selected, 0, ok, liveOk, prog, statusTv);
+        runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, prog);
     }
 
-    private static void runNextNative(final Activity act, final ClassLoader appCl,
-                                      final List<ImgItem> selected, final int idx,
-                                      final int[] ok, final int[] liveOk,
-                                      final AlertDialog prog, final TextView[] statusTv) {
+    private static void runNextNative(final Context appCtx, final Activity seedAct,
+                                      final ClassLoader appCl, final List<ImgItem> selected,
+                                      final int idx, final int[] ok, final int[] liveOk,
+                                      final BatchSaveProgress.Session prog) {
         final int total = selected.size();
         if (idx >= total) {
-            act.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    safeDismiss(prog);
-                    String msg = liveOk[0] > 0
-                            ? ("批量保存完成：成功 " + ok[0] + " / " + total + " 张（含 " + liveOk[0] + " 张实况，原生压缩 JPG）")
-                            : ("批量保存完成：成功 " + ok[0] + " / " + total + " 张（原生压缩 JPG）");
-                    Toast.makeText(act, msg, Toast.LENGTH_LONG).show();
-                }
-            });
+            prog.finish(ok[0], liveOk[0]);
             return;
         }
         final ImgItem item = selected.get(idx);
@@ -845,13 +790,13 @@ public final class BatchImagePicker {
         final Runnable advance = new Runnable() {
             @Override
             public void run() {
-                act.runOnUiThread(new Runnable() {
+                BatchSaveProgress.runOnMain(new Runnable() {
                     @Override
                     public void run() {
                         if (advanced[0]) return;
                         advanced[0] = true;
-                        if (statusTv[0] != null) statusTv[0].setText((idx + 1) + " / " + total);
-                        runNextNative(act, appCl, selected, idx + 1, ok, liveOk, prog, statusTv);
+                        prog.step(idx + 1, ok[0]);
+                        runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, prog);
                     }
                 });
             }
@@ -871,10 +816,12 @@ public final class BatchImagePicker {
                         int res = LivePhotoMuxer.SAVE_FAILED;
                         try {
                             long ts = System.currentTimeMillis();
-                            videoFile = new File(act.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + item.index + ".mp4");
+                            videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + item.index + ".mp4");
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_LIVE_" + ts + "_" + item.index;
-                            res = LivePhotoMuxer.saveLivePhoto(act, appCl, coverFile, videoFile, baseName);
+                            res = LivePhotoMuxer.saveLivePhoto(
+                                    appCtx, BatchSaveProgress.getCurrentActivityOr(seedAct),
+                                    appCl, coverFile, videoFile, baseName);
                         } catch (Throwable err) {
                             XposedBridge.log(TAG + "batch-native live item " + item.index + " mux failed (" + err + "), save cover");
                         } finally {
@@ -891,7 +838,7 @@ public final class BatchImagePicker {
                             try {
                                 byte[] covBytes = LivePhotoMuxer.ensureJpegBytes(LivePhotoMuxer.readAllBytes(coverFile));
                                 String name = "XHS_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + ".jpg";
-                                XhsSaveFix.saveBytesToGallery(act, covBytes, name, "image/jpeg");
+                                XhsSaveFix.saveBytesToGallery(appCtx, covBytes, name, "image/jpeg");
                                 ok[0]++;
                             } catch (Throwable e2) {
                                 XposedBridge.log(TAG + "batch-native cover fallback err: " + e2);
@@ -912,10 +859,32 @@ public final class BatchImagePicker {
                 advance.run();
             }
         };
-        act.runOnUiThread(new Runnable() {
+        BatchSaveProgress.runOnMain(new Runnable() {
             @Override
             public void run() {
-                boolean started = callNativeSaveOne(act, appCl, item, !isLive, onOk, onErr);
+                Activity liveAct = BatchSaveProgress.getCurrentActivityOr(seedAct);
+                if (liveAct == null) {
+                    if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
+                        Thread fb = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
+                                    ok[0]++;
+                                } catch (Throwable e) {
+                                    XposedBridge.log(TAG + "batch-native no-activity fallback err: " + e);
+                                }
+                                advance.run();
+                            }
+                        }, "xhs-savefix-nfb");
+                        fb.setDaemon(true);
+                        fb.start();
+                    } else {
+                        onErr.run();
+                    }
+                    return;
+                }
+                boolean started = callNativeSaveOne(liveAct, appCl, item, !isLive, onOk, onErr);
                 if (!started) onErr.run();
             }
         });

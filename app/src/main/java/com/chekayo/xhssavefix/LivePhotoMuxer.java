@@ -308,11 +308,18 @@ public final class LivePhotoMuxer {
      */
     static int saveLivePhoto(Activity act, ClassLoader appCl,
                              File jpegCoverFile, File mp4VideoFile, String baseName) {
-        if (act == null || jpegCoverFile == null || mp4VideoFile == null
+        return saveLivePhoto(act, act, appCl, jpegCoverFile, mp4VideoFile, baseName);
+    }
+
+    static int saveLivePhoto(Context ctx, Activity optAct, ClassLoader appCl,
+                             File jpegCoverFile, File mp4VideoFile, String baseName) {
+        if (ctx == null || jpegCoverFile == null || mp4VideoFile == null
                 || !jpegCoverFile.isFile() || jpegCoverFile.length() == 0
                 || !mp4VideoFile.isFile() || mp4VideoFile.length() == 0) {
             return SAVE_FAILED;
         }
+        Context appCtx = ctx.getApplicationContext();
+        if (appCtx == null) appCtx = ctx;
         String safeBase = (baseName == null || baseName.isEmpty())
                 ? ("XHS_LIVE_" + System.currentTimeMillis())
                 : baseName.replaceAll("[^A-Za-z0-9._-]", "_");
@@ -322,25 +329,28 @@ public final class LivePhotoMuxer {
 
         // Tier 1a: vivo / iQOO
         if (mfr.contains("vivo") || mfr.contains("iqoo")) {
-            if (trySaveVivo(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+            if (trySaveVivo(appCtx, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
                 return SAVE_LIVE_OK;
             }
         }
         // Tier 1b: Xiaomi / Redmi / POCO
         if (mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco")) {
-            if (trySaveXiaomi(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+            if (trySaveXiaomi(appCtx, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
                 return SAVE_LIVE_OK;
             }
         }
         // Tier 1c: Huawei
         if (mfr.contains("huawei")) {
-            if (trySaveHuawei(act, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
+            if (trySaveHuawei(appCtx, appCl, jpegCoverFile, mp4VideoFile, safeBase)) {
                 return SAVE_LIVE_OK;
             }
         }
         // Tier 1d: MiniToolLivePhotoSaveService (OPPO/OnePlus/Realme/Honor/Meizu/Nubia/ZTE 及兜底)
-        if (trySaveMiniToolService(act, appCl, jpegCoverFile, mp4VideoFile)) {
-            return SAVE_LIVE_OK;
+        if (optAct != null && !optAct.isFinishing()
+                && !(Build.VERSION.SDK_INT >= 17 && optAct.isDestroyed())) {
+            if (trySaveMiniToolService(optAct, appCl, jpegCoverFile, mp4VideoFile)) {
+                return SAVE_LIVE_OK;
+            }
         }
 
         // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP
@@ -349,7 +359,7 @@ public final class LivePhotoMuxer {
             byte[] mp4Bytes = readAllBytes(mp4VideoFile);
             byte[] combined = buildMotionPhotoBytes(jpegBytes, mp4Bytes);
             String fileName = "MVIMG_" + safeBase + ".jpg";
-            XhsSaveFix.saveBytesToGallery(act, combined, fileName, "image/jpeg");
+            XhsSaveFix.saveBytesToGallery(appCtx, combined, fileName, "image/jpeg");
             XposedBridge.log(TAG + "livephoto muxed via standard MotionPhoto XMP: " + fileName);
             return SAVE_LIVE_OK;
         } catch (Throwable t) {
@@ -361,13 +371,13 @@ public final class LivePhotoMuxer {
         Uri videoUri = null;
         try {
             byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
-            coverUri = XhsSaveFix.saveBytesToGallery(act, jpegBytes, safeBase + ".jpg", "image/jpeg");
+            coverUri = XhsSaveFix.saveBytesToGallery(appCtx, jpegBytes, safeBase + ".jpg", "image/jpeg");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "livephoto separate cover save err: " + t);
         }
         try {
             byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            videoUri = XhsSaveFix.saveBytesToGallery(act, mp4Bytes, safeBase + ".mp4", "video/mp4");
+            videoUri = XhsSaveFix.saveBytesToGallery(appCtx, mp4Bytes, safeBase + ".mp4", "video/mp4");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "livephoto separate video save err: " + t);
         }
@@ -380,18 +390,18 @@ public final class LivePhotoMuxer {
             return SAVE_COVER_ONLY;
         }
         if (videoUri != null) {
-            XhsSaveFix.deleteGalleryUri(act, videoUri);
+            XhsSaveFix.deleteGalleryUri(appCtx, videoUri);
         }
         return SAVE_FAILED;
     }
 
-    private static boolean trySaveVivo(Activity act, ClassLoader appCl,
+    private static boolean trySaveVivo(Context ctx, ClassLoader appCl,
                                        File jpegCoverFile, File mp4VideoFile, String baseName) {
         FileInputStream imgIn = null;
         FileInputStream vidIn = null;
         try {
             Class<?> factoryCls = appCl.loadClass("com.vivo.external_livephoto.VivoLivePhotoFactory");
-            Object vlp = factoryCls.getMethod("create", Context.class).invoke(null, act);
+            Object vlp = factoryCls.getMethod("create", Context.class).invoke(null, ctx);
             if (vlp == null) return false;
             Object supported = vlp.getClass().getMethod("isDeviceSupportLivePhoto").invoke(vlp);
             if (!Boolean.TRUE.equals(supported)) return false;
@@ -422,7 +432,7 @@ public final class LivePhotoMuxer {
         return false;
     }
 
-    private static boolean trySaveXiaomi(Activity act, ClassLoader appCl,
+    private static boolean trySaveXiaomi(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
         try {
             Class<?> cls = appCl.loadClass("com.xiaomi.livephoto.MiLivePhotoTools");
@@ -433,11 +443,11 @@ public final class LivePhotoMuxer {
             File outFile = new File(dcim, baseName + ".jpg");
             Method mux = cls.getMethod("muxLivephoto",
                     Context.class, String.class, String.class, long.class, String.class);
-            Object ok = mux.invoke(null, act.getApplicationContext(),
+            Object ok = mux.invoke(null, ctx.getApplicationContext(),
                     jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath(),
                     Long.valueOf(0L), outFile.getAbsolutePath());
             if (Boolean.TRUE.equals(ok) && outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(act, outFile);
+                scanMediaFile(ctx, outFile);
                 XposedBridge.log(TAG + "livephoto muxed via MiLivePhotoTools: " + outFile.getName());
                 return true;
             }
@@ -448,12 +458,12 @@ public final class LivePhotoMuxer {
         return false;
     }
 
-    private static boolean trySaveHuawei(Activity act, ClassLoader appCl,
+    private static boolean trySaveHuawei(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
         FileOutputStream fos = null;
         try {
             Class<?> cls = appCl.loadClass("com.huawei.camerakit.livephotosdk.LivePhotoUtils");
-            Object supported = cls.getMethod("isDeviceSupportLivePhoto", Context.class).invoke(null, act);
+            Object supported = cls.getMethod("isDeviceSupportLivePhoto", Context.class).invoke(null, ctx);
             if (!Boolean.TRUE.equals(supported)) return false;
             File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
             if (!dcim.exists()) dcim.mkdirs();
@@ -461,13 +471,13 @@ public final class LivePhotoMuxer {
             fos = new FileOutputStream(outFile);
             Method save = cls.getMethod("saveLivePhoto",
                     Context.class, FileOutputStream.class, String.class, String.class);
-            save.invoke(null, act, fos,
+            save.invoke(null, ctx, fos,
                     jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath());
             fos.flush();
             fos.close();
             fos = null;
             if (outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(act, outFile);
+                scanMediaFile(ctx, outFile);
                 XposedBridge.log(TAG + "livephoto muxed via Huawei LivePhotoUtils: " + outFile.getName());
                 return true;
             }
