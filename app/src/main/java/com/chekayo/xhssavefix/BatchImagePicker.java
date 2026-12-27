@@ -148,6 +148,7 @@ public final class BatchImagePicker {
             if (bean == null) continue;
             String fid = firstNonEmpty(
                     strField(bean, "fileId"),
+                    strField(bean, "largeImageFileId"),
                     strField(bean, "fileid"),
                     strField(bean, "traceId"));
             String url = strField(bean, "url");
@@ -187,8 +188,15 @@ public final class BatchImagePicker {
                 || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             return;
         }
-        final List<ImgItem> items = extractImages(noteFeed);
-        if (items.isEmpty()) {
+        showItems(act, appCl, extractImages(noteFeed));
+    }
+
+    static void showItems(final Activity act, final ClassLoader appCl, final List<ImgItem> items) {
+        if (act == null || act.isFinishing()
+                || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
+        if (items == null || items.isEmpty()) {
             Toast.makeText(act, "当前帖子没有可保存的图片", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -649,8 +657,8 @@ public final class BatchImagePicker {
         return null;
     }
 
-    private static void downloadBatchRaw(final Activity act, final ClassLoader appCl,
-                                         final List<ImgItem> selected) {
+    static void downloadBatchRaw(final Activity act, final ClassLoader appCl,
+                                 final List<ImgItem> selected) {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
         final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "CDN 原图", total);
@@ -765,8 +773,8 @@ public final class BatchImagePicker {
         return ok[0];
     }
 
-    private static void downloadBatchNative(final Activity act, final ClassLoader appCl,
-                                            final List<ImgItem> selected) {
+    static void downloadBatchNative(final Activity act, final ClassLoader appCl,
+                                    final List<ImgItem> selected) {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
         final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩 JPG", total);
