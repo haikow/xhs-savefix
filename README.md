@@ -36,8 +36,8 @@
    - **Telegram 官方群（红🍠种地）**：https://t.me/xhssavefix （「更新看这」话题置顶直下 + 问题反馈交流）
    - **LSPosed 管理器**内检查更新（推荐）：模块已上架 [Xposed-Modules-Repo](https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix)
    - GitHub Releases：https://github.com/haikow/xhs-savefix/releases/latest
-   - **jsDelivr 镜像**（国内直连）：[cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk) ｜ [fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk)
-   - 更新数据 `version.json`（程序化检查用）：[jsDelivr @main](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json) ｜ [GitHub](https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json)
+   - **jsDelivr 镜像**（国内直连）：[fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk) ｜ [cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk)
+   - 更新数据 `version.json`（程序化检查用）：[jsDelivr main](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json) ｜ [GitHub](https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json)
 2. 在 **LSPosed** 中启用 **XHS SaveFix** 模块，作用域勾选 **小红书 `com.xingin.xhs`**。
 3. **每次更新模块后必须强制停止小红书再重新打开**，否则新代码不生效（进程里还是旧 hook）。
 4. 打开受限笔记 → 长按图片/视频 → 保存到相册。
@@ -57,7 +57,19 @@ ANDROID_HOME=~/Android/Sdk ./build.sh
 # 产物: xhs-savefix.apk
 ```
 
-纯 Java，无 native 依赖。核心代码就一个文件：[`app/src/main/java/com/chekayo/xhssavefix/XhsSaveFix.java`](app/src/main/java/com/chekayo/xhssavefix/XhsSaveFix.java)。
+纯 Java，无 native 依赖。核心源码位于 [`app/src/main/java/com/chekayo/xhssavefix/`](app/src/main/java/com/chekayo/xhssavefix/)（主入口 [`XhsSaveFix.java`](app/src/main/java/com/chekayo/xhssavefix/XhsSaveFix.java)）。
+
+## 贡献者
+
+感谢所有为本项目提交适配、新特性与修复的贡献者：
+
+- **[@haikow](https://github.com/haikow)**：项目发起与维护（解除保存限制、去水印、视频保存、楼中楼展开采集与在线更新）
+- **[@wuhutakeoffyoo](https://github.com/wuhutakeoffyoo)**：小红书 `9.56.0` 混淆适配（[#5](https://github.com/haikow/xhs-savefix/pull/5)）、CDN 原图直下、清晰度三模式、长按批量保存、实况照片无水印动态合成与影集帖二级保存（[#6](https://github.com/haikow/xhs-savefix/pull/6)）
+- **[@asdukw](https://github.com/asdukw)**：运行时模块版本读取修复与构建期版本号一致性校验（[#7](https://github.com/haikow/xhs-savefix/pull/7)）
+
+<a href="https://github.com/haikow/xhs-savefix/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=haikow/xhs-savefix" alt="Contributors" />
+</a>
 
 ## 赞赏
 
