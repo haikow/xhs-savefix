@@ -1,0 +1,265 @@
+# 云端无人值守 PR 自动审核 + 分级自动合入 + 一键发版工作流：
+#
+# 触发通道（全程只运行 main 分支受信任脚本，外部 fork PR 永远拿不到任何 Secret）：
+#   1. workflow_run (pr-check 完成后): 自动跑 G0~G8 机械硬门禁 + .class 字节码常量池对比 + AI 深度审查，
+#      更新 PR 审查报告；符合 Tier A 小型安全修复时自动批准并挂入冷静期队列（默认 2 小时，可通过仓库变量 AUTOMERGE_DELAY_HOURS 调整，设为 0 则立即合入发版）。
+#   2. schedule (每小时巡检): 检查已过冷静期且无 /hold 的 Tier A PR，自动合入并自动升版、正式签名打包、双端发 Release（含贡献者名单）。
+#   3. issue_comment (/approve-release | /approve-merge | /hold | /unhold): 仅仓库 Owner 评论生效，手机端一句话完成合入与发版。
+#   4. workflow_dispatch: 支持手动指定任意 PR 编号进行在线审查演练（dry_run=true 可验证历史已合并 PR）。
+name: pr-automerge
+
+on:
+  workflow_run:
+    workflows: ["pr-check"]
+    types: [completed]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: '指定要审查的 PR 编号（留空则执行冷静期队列巡检）'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '演练模式（仅打印审查与合入判定报告，不评论、不改标签、不合入）'
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: pr-automerge-${{ github.event.workflow_run.id || github.event.issue.number || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------- 1. 自动审查（workflow_run 或 手动指定 PR） ----------------
+  auto-review:
+    name: 硬门禁 + 字节码 + AI 自动审查
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+      models: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 获取 PR 构建构件与元数据
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          INPUT_PR: ${{ inputs.pr_number }}
+        run: |
+          mkdir -p /tmp/pr_meta
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n pr-build-meta -D /tmp/pr_meta || true
+            if [ -f /tmp/pr_meta/info.json ]; then
+              PR_NUM="$(python3 -c 'import json;print(int(json.load(open("/tmp/pr_meta/info.json"))["pr"]))')"
+              BUILD_OK="$(python3 -c 'import json;print(str(json.load(open("/tmp/pr_meta/info.json")).get("build_ok",False)).lower())')"
+            else
+              echo "No pr-build-meta artifact found (may be push run), skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$RUN_CONCLUSION" != "success" ]; then
+              BUILD_OK="false"
+            fi
+          else
+            PR_NUM="${INPUT_PR// /}"
+            BUILD_OK="true"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "pr=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "build_ok=$BUILD_OK" >> "$GITHUB_OUTPUT"
+
+      - name: 运行 G0~G8 硬门禁 + 字节码常量池对比 + AI 深度审查
+        id: review
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+          PR_NUM: ${{ steps.meta.outputs.pr }}
+          BUILD_OK: ${{ steps.meta.outputs.build_ok }}
+          IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          BASE_CP=""
+          PR_CP=""
+          [ -f /tmp/pr_meta/base_cp.json ] && BASE_CP="/tmp/pr_meta/base_cp.json"
+          [ -f /tmp/pr_meta/pr_cp.json ] && PR_CP="/tmp/pr_meta/pr_cp.json"
+
+          python3 tools/ci/pr_gate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUM" \
+            --base-cp "$BASE_CP" \
+            --pr-cp "$PR_CP" \
+            --build-ok "$BUILD_OK" \
+            --out-json /tmp/gate.json
+
+          python3 tools/ci/ai_pr_review.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUM" \
+            --gate-json /tmp/gate.json \
+            --out-json /tmp/ai.json
+
+          cat /tmp/ai.json
+
+          EXTRA=()
+          [ "$IS_DRY_RUN" = "true" ] && EXTRA+=(--dry-run)
+          python3 tools/ci/automerge_orchestrator.py review \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUM" \
+            --gate-json /tmp/gate.json \
+            --ai-json /tmp/ai.json \
+            --delay-hours "$DELAY_HOURS" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${EXTRA[@]}"
+
+      - name: 零冷静期模式立即自动合入（仅当 AUTOMERGE_DELAY_HOURS=0 且 Tier A 全绿）
+        id: instant_merge
+        if: steps.meta.outputs.skip != 'true' && steps.review.outputs.merge_now == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+        run: |
+          python3 tools/ci/automerge_orchestrator.py sweep \
+            --repo "$GITHUB_REPOSITORY" \
+            --delay-hours "$DELAY_HOURS" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        if: steps.instant_merge.outputs.do_release == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 自动升版、正式签名打包并双端发版
+        if: steps.instant_merge.outputs.do_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          MARKET_PAT: ${{ secrets.MARKET_PAT }}
+          MERGED_PRS: ${{ steps.instant_merge.outputs.merged_prs }}
+        run: |
+          bash tools/ci/auto_release_merged.sh "" "$MERGED_PRS"
+
+      - name: Attest build provenance (SLSA)
+        if: steps.instant_merge.outputs.do_release == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'xhs-savefix-*.apk'
+
+  # ---------------- 2. 冷静期到期巡检 & 维护者评论指令处理 ----------------
+  merge-and-release:
+    name: 冷静期自动合入 / 维护者指令放行发版
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       github.event.comment.user.login == github.repository_owner &&
+       (startsWith(github.event.comment.body, '/approve-release') ||
+        startsWith(github.event.comment.body, '/approve-merge') ||
+        startsWith(github.event.comment.body, '/hold') ||
+        startsWith(github.event.comment.body, '/unhold')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 执行指令或巡检冷静期队列
+        id: act
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUM: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+          IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            python3 tools/ci/automerge_orchestrator.py command \
+              --repo "$GITHUB_REPOSITORY" \
+              --pr "$PR_NUM" \
+              --actor "$ACTOR" \
+              --comment "$COMMENT_BODY" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            EXTRA=()
+            [ "$IS_DRY_RUN" = "true" ] && EXTRA+=(--dry-run)
+            python3 tools/ci/automerge_orchestrator.py sweep \
+              --repo "$GITHUB_REPOSITORY" \
+              --delay-hours "$DELAY_HOURS" \
+              --github-output "$GITHUB_OUTPUT" \
+              "${EXTRA[@]}"
+          fi
+
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        if: steps.act.outputs.do_release == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Android SDK components
+        if: steps.act.outputs.do_release == 'true'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/build-tools/34.0.0
+            /usr/local/lib/android/sdk/platforms/android-34
+          key: sdk-bt34-plat34-v1
+
+      - name: 自动递增版本、正式签名打包并双端发布 Release
+        if: steps.act.outputs.do_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          MARKET_PAT: ${{ secrets.MARKET_PAT }}
+          TARGET_VERSION: ${{ steps.act.outputs.target_version }}
+          MERGED_PRS: ${{ steps.act.outputs.merged_prs }}
+        run: |
+          bash tools/ci/auto_release_merged.sh "$TARGET_VERSION" "$MERGED_PRS"
+
+      - name: Attest build provenance (SLSA)
+        if: steps.act.outputs.do_release == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'xhs-savefix-*.apk'

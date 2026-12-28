@@ -1,7 +1,7 @@
-# PR 与主干即时编译门禁（借鉴 FeishuKit pr-check.yml）：
-# - 校验 AndroidManifest.xml / UpdatePrompt.java / version.json 三处版本号严格一致
-# - 完整跑通 javac(stubs+module) -> d8 -> aapt2 -> zipalign -> apksigner sign & verify -> badging 校验
-# - 零 secrets 依赖；第三方 action 全部钉死 commit SHA；绝不使用 pull_request_target
+# PR 与主干即时编译门禁（零特权沙箱）：
+# - push main: 校验三处版本号一致 + 完整编译签名验证
+# - pull_request: 分别编译 base 与试合并后的 PR 代码，提取 .class 字节码常量池上传为只读构件，供 pr-automerge.yml 做深度安全审查
+# - 安全铁律: 零 secrets 依赖、只读权限、第三方 action 全部钉死 commit SHA、绝不使用 pull_request_target
 name: pr-check
 
 on:
@@ -9,6 +9,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -25,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
@@ -47,7 +49,8 @@ jobs:
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           "$SDKM" "build-tools;34.0.0" "platforms;android-34" >/dev/null
 
-      - name: Build & verify APK
+      - name: Build & verify (push main)
+        if: github.event_name != 'pull_request'
         run: |
           ./build.sh
           test -s xhs-savefix.apk
@@ -55,3 +58,58 @@ jobs:
           BADGING="$("$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging xhs-savefix.apk | head -n 5)"
           echo "$BADGING"
           echo "$BADGING" | grep -q "package: name='com.chekayo.xhssavefix'"
+
+      - name: Dual build (base vs merged PR) & extract bytecode constant pools
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p /tmp/pr_meta
+          python3 - "$PR_NUM" "$BASE_SHA" "$HEAD_SHA" <<'PY' > /tmp/pr_meta/info.json
+          import json, sys
+          print(json.dumps({
+              "pr": int(sys.argv[1]),
+              "base_sha": sys.argv[2],
+              "head_sha": sys.argv[3],
+              "build_ok": False,
+          }))
+          PY
+
+          # 1. 检出受信任的 base(main) 提取提取器脚本并编译基线常量池
+          git checkout -f "$BASE_SHA"
+          cp tools/ci/extract_cp.py /tmp/trusted_extract_cp.py
+          ./build.sh
+          python3 /tmp/trusted_extract_cp.py build/app /tmp/pr_meta/base_cp.json
+
+          # 2. 试合并 PR head 到 base 并编译校验 + 提取 PR 常量池
+          git config user.name "pr-check"
+          git config user.email "pr-check@users.noreply.github.com"
+          git merge --no-commit --no-ff "$HEAD_SHA"
+          ./build.sh
+          test -s xhs-savefix.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs xhs-savefix.apk
+          BADGING="$("$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging xhs-savefix.apk | head -n 5)"
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "package: name='com.chekayo.xhssavefix'"
+          python3 /tmp/trusted_extract_cp.py build/app /tmp/pr_meta/pr_cp.json
+
+          python3 - "$PR_NUM" "$BASE_SHA" "$HEAD_SHA" <<'PY' > /tmp/pr_meta/info.json
+          import json, sys
+          print(json.dumps({
+              "pr": int(sys.argv[1]),
+              "base_sha": sys.argv[2],
+              "head_sha": sys.argv[3],
+              "build_ok": True,
+          }))
+          PY
+
+      - name: Upload PR bytecode metadata artifact
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pr-build-meta
+          path: /tmp/pr_meta/*
+          if-no-files-found: ignore
+          retention-days: 7

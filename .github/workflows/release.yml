@@ -174,25 +174,13 @@ jobs:
           cp xhs-savefix.apk "dist/xhs-savefix-${VN}.apk"
           ls -lh "xhs-savefix-${VN}.apk" "dist/xhs-savefix-${VN}.apk"
 
-      - name: Generate release notes from version.json
+      - name: Generate release notes (with GitHub Contributors & PRs)
+        if: ${{ steps.init.outputs.mode != 'bump' }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          python3 - "$TAG" <<'EOF' > release_notes.md
-          import json, sys
-          tag = sys.argv[1]
-          v = json.load(open("version.json", encoding="utf-8"))
-          cl = v.get("changelog", "")
-          bullets = "\n".join("- " + seg.strip() for seg in cl.split("·") if seg.strip())
-          print("## 更新内容\n")
-          print(bullets + "\n")
-          print("## 安装说明\n")
-          print("1. 下载 APK 安装（签名与历史版本严格一致，可直接覆盖安装）")
-          print("2. 在 LSPosed 中启用模块并勾选作用域 `com.xingin.xhs`")
-          print("3. 强制停止小红书后重新打开生效\n")
-          print("---\n")
-          print(f"*模块版本 v{v['versionName']} (versionCode {v['versionCode']}) · tag `{tag}`*")
-          EOF
+          python3 tools/ci/gen_release_notes.py --tag "$TAG" --output release_notes.md
           cat release_notes.md
 
       - name: Commit version bump + dist APK & push tag to main
@@ -214,6 +202,15 @@ jobs:
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin HEAD:refs/heads/main
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin "refs/tags/${TAG}"
+
+      - name: Generate release notes after bump push (with GitHub Contributors & PRs)
+        if: ${{ steps.init.outputs.mode == 'bump' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 tools/ci/gen_release_notes.py --tag "$TAG" --output release_notes.md
+          cat release_notes.md
 
       - name: Publish GitHub Release (main repo)
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}
