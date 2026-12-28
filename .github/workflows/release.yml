@@ -256,6 +256,22 @@ jobs:
           GH_TOKEN="$MARKET_PAT" bash tools/ci/market_sync.sh \
             "$TAG" "$VN" "xhs-savefix-${VN}.apk" release_notes.md "$SUMMARY"
 
+      - name: Publish to Telegram group topic (optional TG_BOT_TOKEN + TG_CHAT_ID)
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "Notice: TG_BOT_TOKEN / TG_CHAT_ID not configured yet, skipping Telegram release post."
+            exit 0
+          fi
+          bash tools/ci/gen_tg_notes.sh "$TAG" > tg_announce.html
+          bash tools/ci/tg_publish.sh "xhs-savefix-${VN}.apk" tg_announce.html
+
       - name: Attest build provenance (SLSA)
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

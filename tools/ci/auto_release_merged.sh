@@ -89,6 +89,11 @@ if [[ -n "${MARKET_PAT:-}" ]]; then
     "$TAG" "$VN" "xhs-savefix-${VN}.apk" release_notes.md "$SUMMARY"
 fi
 
+if [[ -n "${TG_BOT_TOKEN:-}" && -n "${TG_CHAT_ID:-}" ]]; then
+  bash tools/ci/gen_tg_notes.sh "$TAG" > tg_announce.html
+  bash tools/ci/tg_publish.sh "xhs-savefix-${VN}.apk" tg_announce.html
+fi
+
 REL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 if [[ -n "$MERGED_PRS" ]]; then
   IFS=',' read -ra PR_ARR <<< "$MERGED_PRS"

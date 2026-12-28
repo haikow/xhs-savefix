@@ -62,6 +62,15 @@ def fetch_github_generated_notes(repo: str, tag: str, prev_tag: str) -> str:
     return ""
 
 
+def sanitize_non_user_mentions(text: str) -> str:
+    """防止更新说明中的 @main / @master / @SerializedName 等技术词汇被 GitHub 误识别为贡献者账号。"""
+    # 仅处理不在反引号内的 @word
+    parts = text.split("`")
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?<![A-Za-z0-9_/])@([A-Za-z0-9_-]+)", r"`@\1`", parts[i])
+    return "`".join(parts)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
@@ -73,7 +82,7 @@ def main() -> int:
 
     root = pathlib.Path(args.root).resolve()
     ver = json.loads((root / "version.json").read_text(encoding="utf-8"))
-    cl = ver.get("changelog", "")
+    cl = sanitize_non_user_mentions(ver.get("changelog", ""))
     bullets = "\n".join("- " + seg.strip() for seg in cl.split("·") if seg.strip())
 
     prev_tag = args.prev_tag.strip() or find_previous_tag(root, args.tag)
