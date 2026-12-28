@@ -54,6 +54,7 @@ public final class BatchImagePicker {
 
     private static final String TAG = "[xhs-savefix] ";
     private static final int COLS = 3;
+    private static final AtomicInteger TEMP_FILE_SEQ = new AtomicInteger(1);
     static final int COLOR_XHS_RED = 0xFFFF2442;
     static final int COLOR_DARK_BTN = 0xFF333333;
 
@@ -657,6 +658,55 @@ public final class BatchImagePicker {
         return null;
     }
 
+    private static int saveRawLiveOrStatic(Context appCtx, Activity optAct, ClassLoader appCl, ImgItem item) {
+        if (item == null || item.cdnToken == null || item.cdnToken.isEmpty()) return 0;
+        if (item.isLivePhoto()) {
+            File coverFile = null;
+            File videoFile = null;
+            try {
+                byte[][] outBytes = new byte[1][];
+                String[] outMeta = new String[2];
+                XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta);
+                byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(outBytes[0]);
+                long ts = System.currentTimeMillis();
+                int seq = TEMP_FILE_SEQ.getAndIncrement();
+                coverFile = new File(appCtx.getCacheDir(), "xhs_live_cov_" + ts + "_" + seq + "_" + item.index + ".jpg");
+                FileOutputStream cfos = new FileOutputStream(coverFile);
+                try {
+                    cfos.write(jpegBytes);
+                    cfos.flush();
+                } finally {
+                    cfos.close();
+                }
+                videoFile = new File(appCtx.getCacheDir(), "xhs_live_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
+                LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
+                String baseName = "XHS_RAW_LIVE_" + ts + "_" + item.index;
+                int res = LivePhotoMuxer.saveLivePhoto(appCtx, optAct, appCl, coverFile, videoFile, baseName);
+                if (res == LivePhotoMuxer.SAVE_LIVE_OK) return 2;
+                if (res == LivePhotoMuxer.SAVE_COVER_ONLY) return 1;
+            } catch (Throwable err) {
+                XposedBridge.log(TAG + "raw live item " + item.index + " failed (" + err + "), fallback static raw");
+                try {
+                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
+                    return 1;
+                } catch (Throwable err2) {
+                    XposedBridge.log(TAG + "raw live cover fallback failed: " + err2);
+                }
+            } finally {
+                LivePhotoMuxer.safeDelete(coverFile);
+                LivePhotoMuxer.safeDelete(videoFile);
+            }
+            return 0;
+        }
+        try {
+            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
+            return 1;
+        } catch (Throwable err) {
+            XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
+            return 0;
+        }
+    }
+
     static void downloadBatchRaw(final Activity act, final ClassLoader appCl,
                                  final List<ImgItem> selected) {
         final int total = selected.size();
@@ -671,56 +721,9 @@ public final class BatchImagePicker {
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
                     final int done = i + 1;
-                    boolean saved = false;
-                    if (item.isLivePhoto() && item.cdnToken != null && !item.cdnToken.isEmpty()) {
-                        File coverFile = null;
-                        File videoFile = null;
-                        try {
-                            byte[][] outBytes = new byte[1][];
-                            String[] outMeta = new String[2];
-                            XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta);
-                            byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(outBytes[0]);
-                            long ts = System.currentTimeMillis();
-                            coverFile = new File(appCtx.getCacheDir(), "xhs_live_cov_" + ts + "_" + item.index + ".jpg");
-                            FileOutputStream cfos = new FileOutputStream(coverFile);
-                            try {
-                                cfos.write(jpegBytes);
-                                cfos.flush();
-                            } finally {
-                                cfos.close();
-                            }
-                            videoFile = new File(appCtx.getCacheDir(), "xhs_live_vid_" + ts + "_" + item.index + ".mp4");
-                            LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
-                            String baseName = "XHS_RAW_LIVE_" + ts + "_" + item.index;
-                            int res = LivePhotoMuxer.saveLivePhoto(
-                                    appCtx, BatchSaveProgress.getCurrentActivityOr(act),
-                                    appCl, coverFile, videoFile, baseName);
-                            if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
-                                saved = true;
-                                liveOk++;
-                            } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
-                                saved = true;
-                            }
-                        } catch (Throwable err) {
-                            XposedBridge.log(TAG + "batch-raw live item " + item.index + " failed (" + err + "), fallback static raw");
-                            try {
-                                XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
-                                saved = true;
-                            } catch (Throwable err2) {
-                                XposedBridge.log(TAG + "batch-raw live cover fallback failed: " + err2);
-                            }
-                        } finally {
-                            LivePhotoMuxer.safeDelete(coverFile);
-                            LivePhotoMuxer.safeDelete(videoFile);
-                        }
-                    } else if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
-                        try {
-                            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
-                            saved = true;
-                        } catch (Throwable err) {
-                            XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
-                        }
-                    }
+                    int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act), appCl, item);
+                    boolean saved = r > 0;
+                    if (r == 2) liveOk++;
                     if (!saved) {
                         Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
                         if (liveAct != null) {
@@ -824,7 +827,8 @@ public final class BatchImagePicker {
                         int res = LivePhotoMuxer.SAVE_FAILED;
                         try {
                             long ts = System.currentTimeMillis();
-                            videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + item.index + ".mp4");
+                            int seq = TEMP_FILE_SEQ.getAndIncrement();
+                            videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_LIVE_" + ts + "_" + item.index;
                             res = LivePhotoMuxer.saveLivePhoto(
@@ -876,12 +880,9 @@ public final class BatchImagePicker {
                         Thread fb = new Thread(new Runnable() {
                             @Override
                             public void run() {
-                                try {
-                                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
-                                    ok[0]++;
-                                } catch (Throwable e) {
-                                    XposedBridge.log(TAG + "batch-native no-activity fallback err: " + e);
-                                }
+                                int r = saveRawLiveOrStatic(appCtx, null, appCl, item);
+                                if (r > 0) ok[0]++;
+                                if (r == 2) liveOk[0]++;
                                 advance.run();
                             }
                         }, "xhs-savefix-nfb");

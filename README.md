@@ -13,15 +13,20 @@
 
 **去水印**：保存时的水印是客户端 `jm7.j.a()` 合成的，受两个服务端字段控制——作者水印看 `MediaSaveConfig.c()`（`disable_watermark`，**true 才是不画**，旧版模块把它强制 `false` 恰恰会把水印画上），「AI生成」标签看 `ImageBean.u()`（`disable_ai`）。模块把 `c()` 恒 `true`、`u()` 恒 `true`，另兜底 hook `jm7.j.b()`（AI 标签位图构造）返回 `null`。
 
-**视频保存**：视频还有第三道门——点保存时客户端会请求服务端 `/api/sns/v10/note/video/save`，作者关闭时服务端直接返回 `disable:true` 且不给下载地址。模块平时缓存浏览过的视频播放直链，拦到该接口被拒时改写响应注入直链，让客户端正常下载落盘（详见逆向文档 8.4）。
+**视频保存**：视频还有第三道门——点保存时客户端会请求服务端 `/api/sns/v10/note/video/save`，作者关闭时服务端直接返回 `disable:true` 且不给下载地址。模块平时缓存浏览过的视频播放直链，拦到该接口被拒时改写响应注入直链，让客户端正常下载落盘（详见逆向文档 8.4）。针对以视频形式展示的**图集视频 / 影集帖**，点击保存时支持二级选择「保存为图片 / 保存为视频」。
 
-**更新提示**：打开小红书主页时自动检查更新（jsDelivr/fastly/ghproxy 镜像链拉取 `version.json`），有新版本会在顶部弹横幅，点击直达下载，✕ 可忽略该版本；「设置」页右下角有红色「SaveFix ⚙」悬浮入口，随时检查更新 / 查看 changelog。
+**图片原图直下、批量保存与实况照片（Live Photo）**：
+- **CDN 原图直下 & 三模式切换**：支持跳过客户端解码 + JPEG 二次压缩，直接拉取原始分辨率与格式（JPG / PNG / WebP / GIF / HEIC / AVIF）写入相册；支持「每次弹窗询问 / 默认 CDN 原图 / 默认原生压缩」三种模式（设置页 `SaveFix ⚙` 随时切换，立即生效无需重启）。
+- **长按批量保存**：长按面板或分享面板的「保存图片」按钮，弹出 3 列缩略图选择器，支持后台非阻塞批量保存（带应用内顶部迷你悬浮进度条与系统通知栏进度）。
+- **实况照片去水印保留动态**：绕过带水印/禁存实况接口直取无水印原始流，优先复用宿主内置各厂商实况 SDK（vivo/iQOO、小米/Redmi/POCO、华为、OPPO/一加/真我/荣耀/魅族等），非国产机型自动回退 Google Motion Photo XMP 动态照片格式。
+
+**更新提示**：打开小红书主页时自动检查更新（jsDelivr/fastly/ghproxy 镜像链拉取 `version.json`），有新版本会在顶部弹横幅，点击直达下载，✕ 可忽略该版本；「设置」页右下角有红色「SaveFix ⚙」悬浮入口，随时切换保存模式 / 检查更新 / 查看 changelog。
 
 完整逆向过程见 **[逆向分析与思路.md](逆向分析与思路.md)**。
 
 ## 适用
 
-- 小红书 `com.xingin.xhs`，已在 **v9.33.4** 验证。
+- 小红书 `com.xingin.xhs`，已在 **v9.33.4 / v9.54.1 / v9.56.0** 验证。
 - 需要 Android + Root + **LSPosed**（或兼容的 Xposed 框架）。
 - 小红书带反 Frida（`libmsaoaidsec.so`），外部 Frida 注入会被掐断；但 LSPosed 模块在 App 进程内、以 App 身份运行，过反调试。
 
@@ -30,7 +35,7 @@
 1. 下载安装（任选其一）：
    - **LSPosed 管理器**内检查更新（推荐）：模块已上架 [Xposed-Modules-Repo](https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix)
    - GitHub Releases：https://github.com/haikow/xhs-savefix/releases/latest
-   - **jsDelivr 镜像**（国内直连）：[cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@2-1.1.0/dist/xhs-savefix-1.1.0.apk) ｜ [fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@2-1.1.0/dist/xhs-savefix-1.1.0.apk)
+   - **jsDelivr 镜像**（国内直连）：[cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk) ｜ [fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk)
    - 更新数据 `version.json`（程序化检查用）：[jsDelivr @main](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json) ｜ [GitHub](https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json)
 2. 在 **LSPosed** 中启用 **XHS SaveFix** 模块，作用域勾选 **小红书 `com.xingin.xhs`**。
 3. **每次更新模块后必须强制停止小红书再重新打开**，否则新代码不生效（进程里还是旧 hook）。

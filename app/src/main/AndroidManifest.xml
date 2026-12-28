@@ -8,7 +8,7 @@
         android:allowBackup="false"
         android:label="XHS SaveFix">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="小红书增强 (com.xingin.xhs): 解除保存限制+去水印+视频保存 (+ 响应采集 okhttp interceptor)" />
+        <meta-data android:name="xposeddescription" android:value="小红书增强 (com.xingin.xhs): 解除保存限制+去水印+CDN原图+批量/实况/视频保存 (+ 响应采集)" />
         <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:resource="@array/xposedscope" />
     </application>

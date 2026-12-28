@@ -1444,21 +1444,28 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 if (finalItems.size() > 1) {
                                     BatchImagePicker.showItems(act, appCl, finalItems);
                                 } else if (finalItems.size() == 1) {
-                                    showClarityChoiceDialog(
-                                        act,
-                                        "选择图片保存清晰度",
-                                        "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
-                                        new AskConsumer() {
-                                            @Override
-                                            public void accept(boolean useRaw) {
-                                                if (useRaw) {
-                                                    BatchImagePicker.downloadBatchRaw(act, appCl, finalItems);
-                                                } else {
-                                                    BatchImagePicker.downloadBatchNative(act, appCl, finalItems);
+                                    String mode = UpdatePrompt.getSaveMode(act);
+                                    if (UpdatePrompt.SAVE_MODE_RAW.equals(mode)) {
+                                        BatchImagePicker.downloadBatchRaw(act, appCl, finalItems);
+                                    } else if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode)) {
+                                        BatchImagePicker.downloadBatchNative(act, appCl, finalItems);
+                                    } else {
+                                        showClarityChoiceDialog(
+                                            act,
+                                            "选择图片保存清晰度",
+                                            "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
+                                            new AskConsumer() {
+                                                @Override
+                                                public void accept(boolean useRaw) {
+                                                    if (useRaw) {
+                                                        BatchImagePicker.downloadBatchRaw(act, appCl, finalItems);
+                                                    } else {
+                                                        BatchImagePicker.downloadBatchNative(act, appCl, finalItems);
+                                                    }
                                                 }
-                                            }
-                                        },
-                                        null);
+                                            },
+                                            null);
+                                    }
                                 } else {
                                     android.widget.Toast.makeText(act,
                                         "未获取到原始图片，改为保存视频",
@@ -2151,7 +2158,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             Object nf = param.thisObject;
-                            if (nf == null) return;
+                            if (nf == null || nf == getCurrentNoteFeed()) return;
                             Object list = XposedHelpers.getObjectField(nf, "imageList");
                             if (list instanceof List && !((List<?>) list).isEmpty()) {
                                 sCurrentNoteFeed = new java.lang.ref.WeakReference<>(nf);
@@ -2159,7 +2166,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     for (Object bean : (List<?>) list) {
                                         if (bean == null) continue;
                                         String lfid = safeStrField(bean, "livePhotoVideoFileId");
-                                        if (lfid == null || lfid.isEmpty()) continue;
+                                        if (lfid == null || lfid.isEmpty() || sLiveVideoUrlByFileId.containsKey(lfid)) continue;
                                         List<String> lurls = LivePhotoMuxer.extractLiveVideoUrls(bean);
                                         if (!lurls.isEmpty()) {
                                             cacheLiveVideoUrl(lfid, lurls.get(0));

@@ -1,0 +1,57 @@
+# PR 与主干即时编译门禁（借鉴 FeishuKit pr-check.yml）：
+# - 校验 AndroidManifest.xml / UpdatePrompt.java / version.json 三处版本号严格一致
+# - 完整跑通 javac(stubs+module) -> d8 -> aapt2 -> zipalign -> apksigner sign & verify -> badging 校验
+# - 零 secrets 依赖；第三方 action 全部钉死 commit SHA；绝不使用 pull_request_target
+name: pr-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 版本一致性 + APK 完整编译验签
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Android SDK components
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/build-tools/34.0.0
+            /usr/local/lib/android/sdk/platforms/android-34
+          key: sdk-bt34-plat34-v1
+
+      - name: Install Android SDK build-tools & platform
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "build-tools;34.0.0" "platforms;android-34" >/dev/null
+
+      - name: Build & verify APK
+        run: |
+          ./build.sh
+          test -s xhs-savefix.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs xhs-savefix.apk
+          BADGING="$("$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging xhs-savefix.apk | head -n 5)"
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "package: name='com.chekayo.xhssavefix'"

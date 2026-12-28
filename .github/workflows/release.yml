@@ -1,97 +1,268 @@
+# 统一构建与发版工作流（借鉴 haikow/com.chekayo.feishuantirecall publish.yml）：
+#   方式 A（网页 / 手机浏览器一键发版）：
+#     Actions -> Release -> Run workflow（填更新说明/新版本号，或留空自动递增末位并汇总提交）
+#     -> 云端自动同步更新 3 处版本号 -> 正式密钥签名编译 + SHA-256 指纹强锁 -> 自动落盘 dist/ 镜像包并回写 main + 打 tag -> 发布 Release（+ 可选同步 LSPosed 市场）
+#   方式 B（本地打 tag <vc>-<vn> 推送，如 8-1.3.0）：
+#     云端强校验 tag 与仓库三处版本号一致 -> 正式密钥签名编译 + SHA-256 指纹强锁 -> 发布 Release（+ 可选同步 LSPosed 市场）+ SLSA 构建溯源证明
 name: Release
 
-# 打 tag(<versionCode>-<versionName>,如 7-1.2.4)即自动构建并发布到 Releases。
-# 参考: 上游 ShirakiriHiira/xhs-savefix release.yml + haikow/com.chekayo.feishuantirecall publish.yml。
-# 签名用仓库内置 debug.keystore(公开调试签名,与本地构建同 key,LSPosed 覆盖安装无障碍),
-# 因此不需要任何 secrets;若未来换正式 key,再加 KEYSTORE_B64/KEYSTORE_PASSWORD/KEYSTORE_ALIAS secrets。
-# Release 标题与正文自动取自 version.json 的 summary/changelog 字段(发版前先 bump version.json)。
 on:
   push:
     tags:
-      - 'v*'
-      - '[0-9]*'
+      - '[0-9]*-*'
+  workflow_dispatch:
+    inputs:
+      new_version:
+        description: '新版本号 (如 1.3.1；留空则自动将当前版本号末位 +1)'
+        required: false
+        default: ''
+        type: string
+      summary:
+        description: '简短版本标题摘要 (留空则自动取首条更新说明)'
+        required: false
+        default: ''
+        type: string
+      changelog:
+        description: '更新说明 (多条用 ｜ 或 · 分隔；留空则自动汇总上次发版以来的提交)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '演练模式 (勾选=仅编译验签不改分支不发版；不勾选=正式自动升版并发布)'
+        required: false
+        default: false
+        type: boolean
+      existing_tag:
+        description: '重发已有 tag (仅补发历史 tag 时填，如 8-1.3.0；正常发新版请留空)'
+        required: false
+        default: ''
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
 
-# 同一 tag 并发触发不排队,后一次直接取消前一次
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Build & Release APK
+    name: Build, Verify & Release APK
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: 确定发版模式与检出引用
+        id: init
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_EXISTING_TAG: ${{ inputs.existing_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            MODE="tag"
+            CHECKOUT_REF="$REF_NAME"
+          elif [ -n "${INPUT_EXISTING_TAG// /}" ]; then
+            MODE="tag"
+            CHECKOUT_REF="${INPUT_EXISTING_TAG// /}"
+          else
+            if [ "$INPUT_DRY_RUN" != "true" ] && [ "$REF_FULL" != "refs/heads/main" ]; then
+              echo "ERROR: 正式网页一键升版必须在 main 分支上运行（当前 ref=$REF_FULL）" >&2
+              exit 1
+            fi
+            MODE="bump"
+            CHECKOUT_REF="$REF_FULL"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+          echo "MODE=$MODE CHECKOUT_REF=$CHECKOUT_REF"
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.init.outputs.checkout_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 自动递增版本号或强校验已有 Tag 一致性
+        id: meta
+        env:
+          MODE: ${{ steps.init.outputs.mode }}
+          CHECKOUT_REF: ${{ steps.init.outputs.checkout_ref }}
+          INPUT_NEW_VERSION: ${{ inputs.new_version }}
+          INPUT_SUMMARY: ${{ inputs.summary }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          if [ "$MODE" = "bump" ]; then
+            python3 tools/ci/bump_version.py \
+              --version "$INPUT_NEW_VERSION" \
+              --summary "$INPUT_SUMMARY" \
+              --changelog "$INPUT_CHANGELOG" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            TAG="$CHECKOUT_REF"
+            VC="${TAG%%-*}"
+            VN="${TAG#*-}"
+            python3 - "$TAG" "$VC" "$VN" <<'PY'
+          import json, sys
+          tag, vc, vn = sys.argv[1:4]
+          data = json.load(open("version.json", encoding="utf-8"))
+          if str(data.get("versionCode")) != vc or str(data.get("versionName")) != vn:
+              sys.stderr.write(
+                  f"ERROR: 标签 {tag} 与 version.json ({data.get('versionCode')}/{data.get('versionName')}) 不一致！\n"
+                  "网页发新版请直接使用 Actions -> Release -> Run workflow 一键自动升版，勿手建空 tag。\n"
+              )
+              sys.exit(1)
+          PY
+            SUMMARY="$(python3 -c "import json;d=json.load(open('version.json',encoding='utf-8'));print(d.get('summary') or d.get('changelog','').split('·')[1].strip())")"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "vc=$VC" >> "$GITHUB_OUTPUT"
+            echo "vn=$VN" >> "$GITHUB_OUTPUT"
+            echo "summary=$SUMMARY" >> "$GITHUB_OUTPUT"
+            echo "TAG=$TAG VC=$VC VN=$VN"
+          fi
+
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Cache Android SDK components
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
-          # v3 默认 packages 含已下架的 `tools`,会以退出码 1 失败,显式覆盖
-          packages: 'platform-tools'
+          path: |
+            /usr/local/lib/android/sdk/build-tools/34.0.0
+            /usr/local/lib/android/sdk/platforms/android-34
+          key: sdk-bt34-plat34-v1
 
-      - name: Install build-tools and platform
+      - name: Install Android SDK build-tools & platform
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "build-tools;34.0.0" "platforms;android-34"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "build-tools;34.0.0" "platforms;android-34" >/dev/null
 
-      - name: Build APK
-        run: ./build.sh
-
-      - name: Verify APK
-        run: |
-          ls -la xhs-savefix.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs xhs-savefix.apk
-
-      # tag 形如 <vc>-<vn>(7-1.2.4) → 资产命名对齐 dist/:xhs-savefix-<vn>.apk
-      - name: Rename release asset
-        run: cp xhs-savefix.apk "xhs-savefix-${GITHUB_REF_NAME#*-}.apk"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: xhs-savefix-apk
-          path: xhs-savefix-*.apk
-
-      # Release 标题/正文来自 version.json(与模块内"检查更新"同一数据源,不再两张皮)
-      - name: Extract release notes from version.json
+      - name: Decode signing key (fail-closed)
         env:
-          TAG: ${{ github.ref_name }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          python3 - <<'EOF' > release_notes.md
-          import json
+          if [ -z "$KS_B64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret 未配置，拒绝使用随机临时签名发版（会破坏用户覆盖安装）！" >&2
+            exit 1
+          fi
+          printf '%s' "$KS_B64" | base64 -d > /tmp/release.keystore
+          chmod 600 /tmp/release.keystore
+          echo "KEYSTORE=/tmp/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build & verify APK signature fingerprint (fail-closed)
+        env:
+          EXPECT_SIG: aab633bae748f061abbfbd052b02085c4f9d1eb7cb309a7297349b62a733ca29
+          VN: ${{ steps.meta.outputs.vn }}
+        run: |
+          ./build.sh
+          CERT_INFO="$("$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs xhs-savefix.apk)"
+          echo "$CERT_INFO"
+          if ! echo "$CERT_INFO" | grep -qi "$EXPECT_SIG"; then
+            echo "ERROR: APK 签名证书指纹与历史正式指纹 ($EXPECT_SIG) 不匹配，拒绝发版！" >&2
+            exit 1
+          fi
+          cp xhs-savefix.apk "xhs-savefix-${VN}.apk"
+          mkdir -p dist
+          cp xhs-savefix.apk "dist/xhs-savefix-${VN}.apk"
+          ls -lh "xhs-savefix-${VN}.apk" "dist/xhs-savefix-${VN}.apk"
+
+      - name: Generate release notes from version.json
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - "$TAG" <<'EOF' > release_notes.md
+          import json, sys
+          tag = sys.argv[1]
           v = json.load(open("version.json", encoding="utf-8"))
           cl = v.get("changelog", "")
           bullets = "\n".join("- " + seg.strip() for seg in cl.split("·") if seg.strip())
           print("## 更新内容\n")
           print(bullets + "\n")
           print("## 安装说明\n")
-          print("1. 下载 APK 安装(签名与历史版本一致,可直接覆盖)")
+          print("1. 下载 APK 安装（签名与历史版本严格一致，可直接覆盖安装）")
           print("2. 在 LSPosed 中启用模块并勾选作用域 `com.xingin.xhs`")
-          print("3. 强制停止小红书后重新打开生效")
+          print("3. 强制停止小红书后重新打开生效\n")
+          print("---\n")
+          print(f"*模块版本 v{v['versionName']} (versionCode {v['versionCode']}) · tag `{tag}`*")
           EOF
-          VN=$(python3 -c "import json;print(json.load(open('version.json'))['versionName'])")
-          VC=$(python3 -c "import json;print(json.load(open('version.json'))['versionCode'])")
-          SM=$(python3 -c "import json;print(json.load(open('version.json')).get('summary',''))")
-          printf '\n---\n\n*模块版本 v%s (versionCode %s) · tag `%s`*\n' "$VN" "$VC" "$TAG" >> release_notes.md
-          echo "VN=$VN" >> "$GITHUB_ENV"
-          echo "SM=$SM" >> "$GITHUB_ENV"
-          echo "--- release_notes.md 预览 ---"; cat release_notes.md
+          cat release_notes.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Commit version bump + dist APK & push tag to main
+        if: ${{ steps.init.outputs.mode == 'bump' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          VC: ${{ steps.meta.outputs.vc }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/AndroidManifest.xml \
+                  app/src/main/java/com/chekayo/xhssavefix/UpdatePrompt.java \
+                  version.json \
+                  "dist/xhs-savefix-${VN}.apk"
+          git commit -m "chore(release): v${VN} (versionCode ${VC})"
+          git tag "$TAG"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin HEAD:refs/heads/main
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin "refs/tags/${TAG}"
+
+      - name: Publish GitHub Release (main repo)
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          SUMMARY: ${{ steps.meta.outputs.summary }}
+        run: |
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              -t "v${VN} · ${SUMMARY}" \
+              -F release_notes.md
+          fi
+          uploaded=0
+          for i in 1 2 3 4 5; do
+            if gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "xhs-savefix-${VN}.apk"; then
+              uploaded=1
+              break
+            fi
+            sleep $((i * 2))
+          done
+          if [ "$uploaded" -ne 1 ]; then
+            echo "ERROR: APK upload failed after retries" >&2
+            exit 1
+          fi
+
+      - name: Sync Xposed-Modules-Repo market release (optional MARKET_PAT)
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          MARKET_PAT: ${{ secrets.MARKET_PAT }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VN: ${{ steps.meta.outputs.vn }}
+          SUMMARY: ${{ steps.meta.outputs.summary }}
+        run: |
+          if [ -z "$MARKET_PAT" ]; then
+            echo "Notice: MARKET_PAT secret not set, skipping Xposed-Modules-Repo sync in CI."
+            exit 0
+          fi
+          GH_TOKEN="$MARKET_PAT" bash tools/ci/market_sync.sh \
+            "$TAG" "$VN" "xhs-savefix-${VN}.apk" release_notes.md "$SUMMARY"
+
+      - name: Attest build provenance (SLSA)
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          files: xhs-savefix-*.apk
-          generate_release_notes: true
-          draft: false
-          name: "v${{ env.VN }} · ${{ env.SM }}"
-          body_path: release_notes.md
+          subject-path: 'xhs-savefix-*.apk'
+
+      - name: Dry-run summary
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          echo "DRY-RUN 完成：目标 tag=${{ steps.meta.outputs.tag }} 编译、正式签名指纹强校验与版本三方一致性校验已全部通过，未改写 main 且未对外发布 (dry_run=true)"
