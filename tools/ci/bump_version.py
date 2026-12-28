@@ -151,21 +151,23 @@ def main() -> int:
         raise RuntimeError("更新 UpdatePrompt.java MODULE_VERSION 失败")
     up_path.write_text(up_new, encoding="utf-8")
 
-    # 3. version.json
-    cdn_main = f"https://cdn.jsdelivr.net/gh/{REPO_SLUG}@{tag}/dist/xhs-savefix-{next_vn}.apk"
+    # 3. version.json（fastly / ghproxy 前置，避免国内直连 cdn.jsdelivr.net 超时）
+    ghproxy_rel = f"https://ghproxy.net/https://github.com/{REPO_SLUG}/releases/download/{tag}/xhs-savefix-{next_vn}.apk"
     cdn_fastly = f"https://fastly.jsdelivr.net/gh/{REPO_SLUG}@{tag}/dist/xhs-savefix-{next_vn}.apk"
+    cdn_main = f"https://cdn.jsdelivr.net/gh/{REPO_SLUG}@{tag}/dist/xhs-savefix-{next_vn}.apk"
     ver_data = {
         "versionCode": next_vc,
         "versionName": next_vn,
         "summary": summary,
         "changelog": changelog,
         "downloads": [
-            cdn_main,
             cdn_fastly,
+            ghproxy_rel,
+            cdn_main,
             f"https://github.com/{REPO_SLUG}/releases/latest",
             f"https://github.com/{MARKET_SLUG}/releases/latest",
         ],
-        "download": cdn_main,
+        "download": cdn_fastly,
     }
     (root / "version.json").write_text(
         json.dumps(ver_data, ensure_ascii=False, indent=2) + "\n",

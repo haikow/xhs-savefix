@@ -237,6 +237,9 @@ jobs:
             echo "ERROR: APK upload failed after retries" >&2
             exit 1
           fi
+          # 自动刷新 jsDelivr @main/version.json 缓存，让旧版客户端也能秒级收到新版本推送
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/version.json" || true
+          echo ""
 
       - name: Sync Xposed-Modules-Repo market release (optional MARKET_PAT)
         if: ${{ github.event_name == 'push' || !inputs.dry_run }}

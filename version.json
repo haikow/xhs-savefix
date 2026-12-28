@@ -1,13 +1,14 @@
 {
-  "versionCode": 8,
-  "versionName": "1.3.0",
-  "summary": "小红书 9.56.0 适配 + CDN 原图直下/批量保存/实况去水印 + 修复更新误报",
-  "changelog": "· 适配小红书 9.56.0（修复权限/去AI标签 getter 偏移及视频分支/评论服务注册表类名，向下兼容 9.54.x/9.33.x） · 新增 CDN 原图直下与三种保存清晰度模式（弹窗询问/默认原图/默认原生压缩，可在设置页 SaveFix ⚙ 随时切换） · 新增「保存图片」长按 3 列缩略图批量保存选择器，支持后台非阻塞保存（顶部胶囊悬浮进度条 + 通知栏进度） · 新增实况照片（Live Photo）无水印动态保存（直取无水印流 + 复用各厂商实况 SDK / Google Motion Photo XMP 回退，解决 #4） · 新增图集视频/影集帖二级保存选择（支持提取原图或按视频保存） · 修复 v1.2.4 误报有新版横幅（优先运行时读取安装版本 + 构建三方版本号强校验）",
+  "versionCode": 9,
+  "versionName": "1.3.1",
+  "summary": "修复应用内更新横幅被宿主覆盖与 jsDelivr 缓存滞后 + 多镜像下载源选择",
+  "changelog": "· 修复主页冷启动重建视图后更新横幅被清空且因 checkedThisRun 单次锁不再补挂的问题（提升横幅层级 Elevation + 页面恢复补挂） · 修复 cdn.jsdelivr.net @main 分支 24h 缓存导致收不到新版通知的问题（实时源前置 + 禁用 HTTP 缓存 + 发版自动 Purge CDN） · 点击更新支持弹出多下载源选择（国内 ghproxy / Fastly CDN / GitHub / LSPosed 仓库）",
   "downloads": [
-    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk",
-    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk",
+    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk",
+    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/9-1.3.1/xhs-savefix-1.3.1.apk",
+    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk",
     "https://github.com/haikow/xhs-savefix/releases/latest",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix/releases/latest"
   ],
-  "download": "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk"
+  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk"
 }

@@ -29,6 +29,7 @@ ALLOWED_URL_PREFIXES = (
     "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix",
     "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix",
     "https://ghproxy.net/https://raw.githubusercontent.com/haikow/xhs-savefix/",
+    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/",
     "https://gh-proxy.com/raw.githubusercontent.com/haikow/xhs-savefix/",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix",
     "http://ns.adobe.com/",

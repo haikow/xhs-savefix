@@ -81,6 +81,8 @@ for i in 1 2 3 4 5; do
   sleep $((i * 2))
 done
 [[ "$uploaded" -eq 1 ]] || { echo "ERROR: Release APK upload failed" >&2; exit 1; }
+curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/version.json" || true
+echo ""
 
 if [[ -n "${MARKET_PAT:-}" ]]; then
   GH_TOKEN="$MARKET_PAT" bash tools/ci/market_sync.sh \

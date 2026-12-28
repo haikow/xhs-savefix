@@ -44,11 +44,12 @@ public final class UpdatePrompt {
     private static final String SETTING_ACTIVITY = "com.xingin.matrix.setting.SettingActivityV2";
     private static final int BANNER_ID = 0x7ACC0002;
     private static final int PILL_ID = 0x7ACC0003;
-    private static final long CHECK_INTERVAL_MS = 6L * 3600 * 1000; // 面板内 6h 内复用缓存
+    private static final long CHECK_INTERVAL_MS = 2L * 3600 * 1000; // 2h 内复用内存结果并在页面重建时补挂横幅
+    private static final long RETRY_INTERVAL_MS = 10L * 60 * 1000;  // 全镜像失败时至少隔 10min 再自动重试
 
     /** 与 AndroidManifest versionName/versionCode 同步(PackageInfo 不可见时的回退基准) */
-    static final String MODULE_VERSION = "1.3.0";
-    static final int MODULE_VERSION_CODE = 8;
+    static final String MODULE_VERSION = "1.3.1";
+    static final int MODULE_VERSION_CODE = 9;
 
     static final String SAVE_MODE_RAW = "raw";
     static final String SAVE_MODE_COMPRESSED = "compressed";
@@ -96,19 +97,20 @@ public final class UpdatePrompt {
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
     private static final String REPO_URL_LSPREPO = "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix";
 
-    /** version.json 镜像链,和 FeishuKit 同款 */
+    /** version.json 镜像链：优先实时源(ghproxy/raw 无 24h 分支缓存)，再回退 fastly/cdn jsDelivr */
     private static final String[] MIRRORS = {
-            "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json",
-            "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json",
             "https://ghproxy.net/https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json",
             "https://gh-proxy.com/raw.githubusercontent.com/haikow/xhs-savefix/main/version.json",
             "https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json",
+            "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json",
+            "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json",
     };
 
     private static volatile boolean installed = false;
-    private static volatile boolean checkedThisRun = false;
+    private static volatile boolean checkingNow = false;
     private static volatile String latestJson = null;   // 最近一次拉到的 version.json 原文
     private static volatile long lastCheckAt = 0L;
+    private static volatile long lastAttemptAt = 0L;
 
     public static void install(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam lpparam) {
         if (installed) return;
@@ -117,8 +119,9 @@ public final class UpdatePrompt {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
-                    if (checkedThisRun) return;
-                    checkedThisRun = true;
+                    // 每次主页 onResume 都走缓存友好的 runCheck：
+                    // 1) 若冷启动后宿主重建了 content 视图导致横幅被清，立即零网络开销补挂横幅；
+                    // 2) 若进程常驻后台超过 2h，自动重新拉取新版通知。
                     runCheck((Activity) param.thisObject, null, false, true, null);
                 } catch (Throwable ignored) {
                 }
@@ -155,12 +158,14 @@ public final class UpdatePrompt {
         final String versionName;
         final String changelog;
         final String downloadUrl;
+        final java.util.List<String> downloads;
 
-        Result(int vc, String vn, String cl, String du) {
+        Result(int vc, String vn, String cl, String du, java.util.List<String> dls) {
             versionCode = vc;
             versionName = vn;
             changelog = cl;
             downloadUrl = du;
+            downloads = dls;
         }
     }
 
@@ -168,25 +173,43 @@ public final class UpdatePrompt {
         try {
             org.json.JSONObject o = new org.json.JSONObject(json);
             String du = "";
+            java.util.List<String> dls = new java.util.ArrayList<String>();
             org.json.JSONArray da = o.optJSONArray("downloads");
-            if (da != null && da.length() > 0) du = da.optString(0, "");
-            if (du.isEmpty()) du = o.optString("download", "");
+            if (da != null) {
+                for (int i = 0; i < da.length(); i++) {
+                    String item = da.optString(i, "").trim();
+                    if (!item.isEmpty() && !dls.contains(item)) dls.add(item);
+                }
+            }
+            if (!dls.isEmpty()) du = dls.get(0);
+            if (du.isEmpty()) {
+                du = o.optString("download", "").trim();
+                if (!du.isEmpty()) dls.add(du);
+            }
             return new Result(o.optInt("versionCode", 0), o.optString("versionName", ""),
-                    o.optString("changelog", ""), du);
+                    o.optString("changelog", ""), du, dls);
         } catch (Throwable t) {
             return null;
         }
     }
 
-    private static String fetch() {
-        for (String u : MIRRORS) {
+    private static String fetch(boolean sampleMultiple) {
+        String bestJson = null;
+        int bestVc = -1;
+        int okSamples = 0;
+        long minuteBucket = System.currentTimeMillis() / 60000L;
+        for (String base : MIRRORS) {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
-                c.setConnectTimeout(5000);
-                c.setReadTimeout(8000);
+                String u = base.contains("jsdelivr.net") ? base : (base + "?_t=" + minuteBucket);
+                c = (HttpURLConnection) new URL(u).openConnection();
+                c.setUseCaches(false);
+                c.setConnectTimeout(4500);
+                c.setReadTimeout(7000);
                 c.setRequestProperty("User-Agent", "xhs-savefix");
+                c.setRequestProperty("Cache-Control", "no-cache");
+                c.setRequestProperty("Pragma", "no-cache");
                 if (c.getResponseCode() != 200) {
-                    try { c.disconnect(); } catch (Throwable ignored) {}
                     continue;
                 }
                 InputStream is = c.getInputStream();
@@ -195,13 +218,27 @@ public final class UpdatePrompt {
                 int n;
                 while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
                 is.close();
-                try { c.disconnect(); } catch (Throwable ignored) {}
-                return new String(bo.toByteArray(), "UTF-8");
+                String text = new String(bo.toByteArray(), "UTF-8");
+                Result parsed = parse(text);
+                if (parsed == null || parsed.versionCode <= 0) continue;
+                okSamples++;
+                if (parsed.versionCode > bestVc) {
+                    bestVc = parsed.versionCode;
+                    bestJson = text;
+                }
+                // 自动检查命中首个有效实时源即止；手动强刷多采样 1 个镜像取最高 versionCode 防单点缓存滞后
+                if (!sampleMultiple || okSamples >= 2) {
+                    break;
+                }
             } catch (Throwable ignore) {
                 // 换下一个镜像
+            } finally {
+                if (c != null) {
+                    try { c.disconnect(); } catch (Throwable ignored) {}
+                }
             }
         }
-        return null;
+        return bestJson;
     }
 
     /** 后台检查更新。force=true 忽略缓存强拉;banner=true 有新版时弹主页横幅;cb 在 UI 线程回调结果(可能 null=失败)。 */
@@ -211,20 +248,33 @@ public final class UpdatePrompt {
 
     private static void runCheck(final Activity act, final TextView tv, final boolean force,
                                  final boolean banner, final CheckCallback cb) {
-        if (!force && latestJson != null
-                && System.currentTimeMillis() - lastCheckAt < CHECK_INTERVAL_MS) {
-            deliver(act, tv, parse(latestJson), banner, cb);
-            return;
+        long now = System.currentTimeMillis();
+        if (!force) {
+            if (latestJson != null && now - lastCheckAt < CHECK_INTERVAL_MS) {
+                deliver(act, tv, parse(latestJson), banner, cb);
+                return;
+            }
+            if (checkingNow || (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS)) {
+                if (latestJson != null) deliver(act, tv, parse(latestJson), banner, cb);
+                return;
+            }
         }
+        checkingNow = true;
+        lastAttemptAt = now;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                String json = fetch();
-                if (json != null) {
-                    latestJson = json;
-                    lastCheckAt = System.currentTimeMillis();
+                String json = null;
+                try {
+                    json = fetch(force);
+                    if (json != null) {
+                        latestJson = json;
+                        lastCheckAt = System.currentTimeMillis();
+                    }
+                } finally {
+                    checkingNow = false;
                 }
-                final Result r = json == null ? null : parse(json);
+                final Result r = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
                 if (act != null) {
                     act.runOnUiThread(new Runnable() {
                         @Override
@@ -291,17 +341,25 @@ public final class UpdatePrompt {
 
     // ---------- 主页横幅 ----------
 
-    private static void showBanner(Activity act, final Result r, LocalVersion local) {
+    private static void showBanner(final Activity act, final Result r, final LocalVersion local) {
         try {
-            ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
-            if (content == null || content.findViewById(BANNER_ID) != null) return;
+            final ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
+            if (content == null) return;
+            View existing = content.findViewById(BANNER_ID);
+            if (existing != null) {
+                existing.bringToFront();
+                return;
+            }
 
-            LinearLayout bar = new LinearLayout(act);
+            final LinearLayout bar = new LinearLayout(act);
             bar.setId(BANNER_ID);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
             bar.setBackgroundColor(0xFFFF2442); // 小红书红
             bar.setPadding(dp(act, 14), statusBarH(act) + dp(act, 8), dp(act, 10), dp(act, 8));
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                bar.setElevation(dp(act, 16));
+            }
             bar.setClickable(true);
 
             TextView tv = new TextView(act);
@@ -322,7 +380,7 @@ public final class UpdatePrompt {
             bar.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    openUrl(v.getContext(), r.downloadUrl);
+                    openDownloadChoice(act, r);
                 }
             });
             close.setOnClickListener(new View.OnClickListener() {
@@ -337,10 +395,65 @@ public final class UpdatePrompt {
 
             content.addView(bar, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+            bar.bringToFront();
+            // 冷启动时宿主可能稍后重建/插入顶栏视图，延迟复核确保横幅不被覆盖或清空
+            content.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (act.isFinishing() || r.versionCode == dismissed(act)) return;
+                        ViewGroup curContent = (ViewGroup) act.findViewById(android.R.id.content);
+                        if (curContent == null) return;
+                        View curBar = curContent.findViewById(BANNER_ID);
+                        if (curBar == null) {
+                            showBanner(act, r, local);
+                        } else {
+                            curBar.bringToFront();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, 1200L);
             XposedBridge.log(TAG + "更新横幅已展示: v" + r.versionName);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "show banner failed: " + t);
         }
+    }
+
+    private static void openDownloadChoice(final Activity act, final Result r) {
+        if (r == null) return;
+        if (r.downloads == null || r.downloads.size() <= 1 || act == null || act.isFinishing()) {
+            openUrl(act, r.downloadUrl);
+            return;
+        }
+        final java.util.List<String> urls = r.downloads;
+        String[] labels = new String[urls.size()];
+        for (int i = 0; i < urls.size(); i++) {
+            String u = urls.get(i);
+            if (u.contains("ghproxy") || u.contains("gh-proxy")) {
+                labels[i] = "🚀 国内加速直链 (ghproxy · 推荐)";
+            } else if (u.contains("fastly.jsdelivr.net")) {
+                labels[i] = "⚡ 国内 CDN 镜像 (Fastly jsDelivr)";
+            } else if (u.contains("cdn.jsdelivr.net")) {
+                labels[i] = "🌐 jsDelivr 主镜像 (cdn.jsdelivr.net)";
+            } else if (u.contains("Xposed-Modules-Repo")) {
+                labels[i] = "📦 LSPosed 模块仓库 Release 页";
+            } else {
+                labels[i] = "🐙 GitHub 官方 Release 页";
+            }
+        }
+        String title = "下载 XHS SaveFix v" + r.versionName;
+        new AlertDialog.Builder(act)
+                .setTitle(title)
+                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        if (which >= 0 && which < urls.size()) {
+                            openUrl(act, urls.get(which));
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ---------- 设置页入口 ----------
@@ -427,7 +540,7 @@ public final class UpdatePrompt {
             @Override
             public void onClick(View v) {
                 Result r = latestJson == null ? null : parse(latestJson);
-                if (r != null) openUrl(act, r.downloadUrl);
+                if (r != null) openDownloadChoice(act, r);
             }
         });
         ignBtn.setOnClickListener(new View.OnClickListener() {
