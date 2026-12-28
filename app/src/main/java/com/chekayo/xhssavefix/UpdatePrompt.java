@@ -50,6 +50,48 @@ public final class UpdatePrompt {
     static final String MODULE_VERSION = "1.2.4";
     static final int MODULE_VERSION_CODE = 7;
 
+    static final String SAVE_MODE_RAW = "raw";
+    static final String SAVE_MODE_COMPRESSED = "compressed";
+    static final String SAVE_MODE_ASK = "ask";
+
+    private static final int MODE_RAW_ID = 0x7ACC0011;
+    private static final int MODE_COMPRESSED_ID = 0x7ACC0012;
+    private static final int MODE_ASK_ID = 0x7ACC0013;
+
+    static String getSaveMode(android.content.Context ctx) {
+        if (ctx == null) return SAVE_MODE_ASK;
+        try {
+            File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
+            if (!f.exists()) return SAVE_MODE_ASK;
+            byte[] b = new byte[32];
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            int n = fis.read(b);
+            fis.close();
+            if (n <= 0) return SAVE_MODE_ASK;
+            String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
+            if (SAVE_MODE_RAW.equals(val)) return SAVE_MODE_RAW;
+            if (SAVE_MODE_COMPRESSED.equals(val)) return SAVE_MODE_COMPRESSED;
+            return SAVE_MODE_ASK;
+        } catch (Throwable t) {
+            return SAVE_MODE_ASK;
+        }
+    }
+
+    static void setSaveMode(android.content.Context ctx, String mode) {
+        if (ctx == null) return;
+        String norm = SAVE_MODE_ASK;
+        if (SAVE_MODE_RAW.equalsIgnoreCase(mode)) norm = SAVE_MODE_RAW;
+        else if (SAVE_MODE_COMPRESSED.equalsIgnoreCase(mode)) norm = SAVE_MODE_COMPRESSED;
+        try {
+            File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos.write(norm.getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "persist save mode failed: " + t);
+        }
+    }
+
     /** 开源地址(面板里露出) */
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
     private static final String REPO_URL_LSPREPO = "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix";
@@ -404,6 +446,83 @@ public final class UpdatePrompt {
 
         final LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
+
+        // 图片保存模式选择器(运行时立即生效,无需重启)
+        LinearLayout modeBox = new LinearLayout(act);
+        modeBox.setOrientation(LinearLayout.VERTICAL);
+        modeBox.setPadding(dp(act, 20), dp(act, 14), dp(act, 20), dp(act, 8));
+
+        TextView modeTitle = new TextView(act);
+        modeTitle.setText("图片保存模式（立即生效，无需重启）");
+        modeTitle.setTextSize(14f);
+        modeTitle.setTypeface(null, Typeface.BOLD);
+        modeBox.addView(modeTitle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.RadioGroup rg = new android.widget.RadioGroup(act);
+        rg.setOrientation(android.widget.RadioGroup.VERTICAL);
+        rg.setPadding(0, dp(act, 6), 0, 0);
+
+        android.widget.RadioButton rbAsk = new android.widget.RadioButton(act);
+        rbAsk.setId(MODE_ASK_ID);
+        rbAsk.setText("每次下载时选择清晰度（弹窗询问）");
+        rbAsk.setTextSize(13.5f);
+        rg.addView(rbAsk);
+
+        android.widget.RadioButton rbRaw = new android.widget.RadioButton(act);
+        rbRaw.setId(MODE_RAW_ID);
+        rbRaw.setText("默认 CDN 原图直下（无二次压缩）");
+        rbRaw.setTextSize(13.5f);
+        rg.addView(rbRaw);
+
+        android.widget.RadioButton rbCmp = new android.widget.RadioButton(act);
+        rbCmp.setId(MODE_COMPRESSED_ID);
+        rbCmp.setText("默认小红书原生保存（压缩 JPG，无水印）");
+        rbCmp.setTextSize(13.5f);
+        rg.addView(rbCmp);
+
+        String curMode = getSaveMode(act);
+        if (SAVE_MODE_RAW.equals(curMode)) {
+            rg.check(MODE_RAW_ID);
+        } else if (SAVE_MODE_COMPRESSED.equals(curMode)) {
+            rg.check(MODE_COMPRESSED_ID);
+        } else {
+            rg.check(MODE_ASK_ID);
+        }
+        rg.setOnCheckedChangeListener(new android.widget.RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.RadioGroup group, int checkedId) {
+                String mode;
+                String msg;
+                if (checkedId == MODE_RAW_ID) {
+                    mode = SAVE_MODE_RAW;
+                    msg = "已切换：默认 CDN 原图直下";
+                } else if (checkedId == MODE_COMPRESSED_ID) {
+                    mode = SAVE_MODE_COMPRESSED;
+                    msg = "已切换：默认小红书原生保存（压缩 JPG）";
+                } else {
+                    mode = SAVE_MODE_ASK;
+                    msg = "已切换：每次下载时弹窗选择清晰度";
+                }
+                setSaveMode(act, mode);
+                android.widget.Toast.makeText(act, msg, android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+        modeBox.addView(rg, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(modeBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View divider = new View(act);
+        divider.setBackgroundColor(0x22000000);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(act, 1)));
+        divLp.leftMargin = dp(act, 20);
+        divLp.rightMargin = dp(act, 20);
+        divLp.topMargin = dp(act, 4);
+        divLp.bottomMargin = dp(act, 6);
+        box.addView(divider, divLp);
+
         box.addView(tv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         box.addView(row, new LinearLayout.LayoutParams(
