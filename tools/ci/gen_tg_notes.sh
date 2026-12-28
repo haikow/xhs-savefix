@@ -19,5 +19,6 @@ if v.get("summary"):
 print(items + "\n")
 print("📱 <b>核心能力</b>：解除禁存限制 ｜ 图文/实况/视频无水印保存 ｜ CDN 原图直下 ｜ 长按批量保存")
 print("🔧 <b>食用方法</b>：覆盖安装 APK → LSPosed 启用并勾选 <code>com.xingin.xhs</code> → 强停重启小红书")
+print("💬 <b>官方群组</b>：https://t.me/xhssavefix")
 print(f"🐙 <b>GitHub</b>：https://github.com/haikow/xhs-savefix/releases/tag/{html.escape(tag)}")
 PY

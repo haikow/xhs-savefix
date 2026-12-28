@@ -32,6 +32,7 @@ ALLOWED_URL_PREFIXES = (
     "https://ghproxy.net/https://github.com/haikow/xhs-savefix/",
     "https://gh-proxy.com/raw.githubusercontent.com/haikow/xhs-savefix/",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix",
+    "https://t.me/xhssavefix",
     "http://ns.adobe.com/",
     "http://ns.google.com/",
     "http://www.w3.org/",

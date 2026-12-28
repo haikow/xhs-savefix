@@ -18,6 +18,7 @@ import sys
 
 REPO_SLUG = "haikow/xhs-savefix"
 MARKET_SLUG = "Xposed-Modules-Repo/com.chekayo.xhssavefix"
+TG_CHANNEL_URL = "https://t.me/xhssavefix"
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 TAG_RE = re.compile(r"^(\d+)-(\d+\.\d+\.\d+)$")
 
@@ -160,10 +161,12 @@ def main() -> int:
         "versionName": next_vn,
         "summary": summary,
         "changelog": changelog,
+        "channel": TG_CHANNEL_URL,
         "downloads": [
             cdn_fastly,
             ghproxy_rel,
             cdn_main,
+            TG_CHANNEL_URL,
             f"https://github.com/{REPO_SLUG}/releases/latest",
             f"https://github.com/{MARKET_SLUG}/releases/latest",
         ],

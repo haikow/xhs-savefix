@@ -93,9 +93,10 @@ public final class UpdatePrompt {
         }
     }
 
-    /** 开源地址(面板里露出) */
+    /** 开源地址与官方电报群(面板里露出) */
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
     private static final String REPO_URL_LSPREPO = "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix";
+    private static final String TG_GROUP_URL = "https://t.me/xhssavefix";
 
     /** version.json 镜像链：优先实时源(ghproxy/raw 无 24h 分支缓存)，再回退 fastly/cdn jsDelivr */
     private static final String[] MIRRORS = {
@@ -435,6 +436,8 @@ public final class UpdatePrompt {
                 labels[i] = "⚡ 国内 CDN 镜像 (Fastly jsDelivr)";
             } else if (u.contains("cdn.jsdelivr.net")) {
                 labels[i] = "🌐 jsDelivr 主镜像 (cdn.jsdelivr.net)";
+            } else if (u.contains("t.me/")) {
+                labels[i] = "🍠 Telegram 官方群 (红🍠种地 · 置顶直下)";
             } else if (u.contains("Xposed-Modules-Repo")) {
                 labels[i] = "📦 LSPosed 模块仓库 Release 页";
             } else {
@@ -529,11 +532,18 @@ public final class UpdatePrompt {
                 });
             }
         });
-        TextView ghBtn = chip(act, "GitHub 开源");
+        TextView ghBtn = chip(act, "GitHub");
         ghBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openUrl(act, REPO_URL);
+            }
+        });
+        TextView tgBtn = chip(act, "Telegram 群");
+        tgBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openUrl(act, TG_GROUP_URL);
             }
         });
         dlBtn.setOnClickListener(new View.OnClickListener() {
@@ -554,6 +564,7 @@ public final class UpdatePrompt {
         });
         row.addView(checkBtn, chipLp(act));
         row.addView(ghBtn, chipLp(act));
+        row.addView(tgBtn, chipLp(act));
         row.addView(dlBtn, chipLp(act));
         row.addView(ignBtn, chipLp(act));
 

@@ -33,6 +33,7 @@
 ## 安装使用
 
 1. 下载安装（任选其一）：
+   - **Telegram 官方群（红🍠种地）**：https://t.me/xhssavefix （「更新看这」话题置顶直下 + 问题反馈交流）
    - **LSPosed 管理器**内检查更新（推荐）：模块已上架 [Xposed-Modules-Repo](https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix)
    - GitHub Releases：https://github.com/haikow/xhs-savefix/releases/latest
    - **jsDelivr 镜像**（国内直连）：[cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk) ｜ [fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk)

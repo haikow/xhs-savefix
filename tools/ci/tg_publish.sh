@@ -29,7 +29,12 @@ if [[ -n "$THREAD" && "$THREAD" != "0" ]]; then
   THREAD_FORM=(-F "message_thread_id=${THREAD}")
 fi
 
-# 1. 撤旧置顶
+# 1. 若发布话题处于“已关闭(防灌水)”状态，管理员 Bot 可直接发送或临时打开再关闭确保稳妥
+if [[ -n "$THREAD" && "$THREAD" != "0" ]]; then
+  "${CURL[@]}" -X POST "$API/reopenForumTopic" -d "chat_id=${CHAT}" -d "message_thread_id=${THREAD}" >/dev/null 2>&1 || true
+fi
+
+# 2. 撤旧置顶
 OLD_PIN="$("${CURL[@]}" "$API/getChat?chat_id=${CHAT}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('result',{}).get('pinned_message',{}).get('message_id',''))" 2>/dev/null || true)"
 if [[ -n "$OLD_PIN" ]]; then
   "${CURL[@]}" -X POST "$API/unpinChatMessage" -d "chat_id=${CHAT}" -d "message_id=${OLD_PIN}" >/dev/null || true
@@ -59,10 +64,14 @@ printf '📦 %s ｜ Android 5.1+ ｜ LSPosed\nSHA-256: %s' "$(basename "$APK")" 
   -F "document=@${APK};type=application/vnd.android.package-archive" >/dev/null
 rm -f "$CAP_FILE"
 
-# 4. 置顶新版本公告
+# 4. 置顶新版本公告并重新关闭「更新看这」话题防刷屏
 "${CURL[@]}" -X POST "$API/pinChatMessage" \
   -d "chat_id=${CHAT}" \
   -d "message_id=${MSG_ID}" \
   -d "disable_notification=true" >/dev/null || true
+
+if [[ -n "$THREAD" && "$THREAD" != "0" ]]; then
+  "${CURL[@]}" -X POST "$API/closeForumTopic" -d "chat_id=${CHAT}" -d "message_thread_id=${THREAD}" >/dev/null 2>&1 || true
+fi
 
 echo "TG_OK chat=${CHAT} thread=${THREAD:-none} msg=${MSG_ID}"
