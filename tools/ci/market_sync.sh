@@ -35,6 +35,7 @@ old_text = base64.b64decode(meta["content"]).decode("utf-8")
 text = src_path.read_text(encoding="utf-8")
 text = text.replace("(../../issues/", "(https://github.com/haikow/xhs-savefix/issues/")
 text = text.replace("(逆向分析与思路.md)", "(https://github.com/haikow/xhs-savefix/blob/main/逆向分析与思路.md)")
+text = text.replace("(app/src/main/java/com/chekayo/xhssavefix/)", "(https://github.com/haikow/xhs-savefix/tree/main/app/src/main/java/com/chekayo/xhssavefix)")
 text = text.replace("(app/src/main/java/", "(https://github.com/haikow/xhs-savefix/blob/main/app/src/main/java/")
 if text == old_text:
     sys.exit(10)
