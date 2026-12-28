@@ -119,6 +119,16 @@ def upsert_review_comment(repo: str, pr: int, body: str) -> None:
         )
 
 
+def build_coauthor_trailer(login: str) -> str:
+    if not login:
+        return ""
+    res = run_gh(["api", f"users/{login}", "--jq", ".id"], check=False)
+    uid = res.stdout.strip()
+    if uid.isdigit():
+        return f"Co-authored-by: {login} <{uid}+{login}@users.noreply.github.com>"
+    return ""
+
+
 def set_pr_labels(repo: str, pr: int, add: list[str], remove: list[str]) -> None:
     for lb in remove:
         run_gh(["pr", "edit", str(pr), "-R", repo, "--remove-label", lb], check=False)
@@ -318,7 +328,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 "--label",
                 "automerge:pending",
                 "--json",
-                "number,title,headRefOid,mergeable,labels,statusCheckRollup",
+                "number,title,author,headRefOid,mergeable,labels,statusCheckRollup",
             ]
         ).stdout
     )
@@ -370,19 +380,21 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             print(f"[DRY-RUN] Would auto-merge PR #{num} ({head_sha[:10]})")
             continue
 
-        mres = run_gh(
-            [
-                "pr",
-                "merge",
-                str(num),
-                "-R",
-                repo,
-                "--merge",
-                "--match-head-commit",
-                head_sha,
-            ],
-            check=False,
-        )
+        pr_author = ((pr_obj.get("author") or {}).get("login") or "").strip()
+        coauthor = build_coauthor_trailer(pr_author)
+        merge_cmd = [
+            "pr",
+            "merge",
+            str(num),
+            "-R",
+            repo,
+            "--merge",
+            "--match-head-commit",
+            head_sha,
+        ]
+        if coauthor:
+            merge_cmd.extend(["--body", coauthor])
+        mres = run_gh(merge_cmd, check=False)
         if mres.returncode == 0:
             print(f"Auto-merged PR #{num}!")
             set_pr_labels(repo, num, add=[], remove=["automerge:pending"])
@@ -438,7 +450,7 @@ def cmd_command(args: argparse.Namespace) -> int:
     if cmd in ("/approve-merge", "/approve-release"):
         target_ver = parts[1].lstrip("vV") if (cmd == "/approve-release" and len(parts) >= 2) else ""
         pr_info = json.loads(
-            run_gh(["pr", "view", str(pr), "-R", repo, "--json", "state,headRefOid"]).stdout
+            run_gh(["pr", "view", str(pr), "-R", repo, "--json", "state,headRefOid,author"]).stdout
         )
         if pr_info.get("state") != "OPEN":
             run_gh(["pr", "comment", str(pr), "-R", repo, "-b", f"⚠️ PR 当前状态为 `{pr_info.get('state')}`，无需重复合入。"])
@@ -446,10 +458,12 @@ def cmd_command(args: argparse.Namespace) -> int:
             return 0
 
         head_sha = pr_info["headRefOid"]
-        mres = run_gh(
-            ["pr", "merge", str(pr), "-R", repo, "--merge", "--match-head-commit", head_sha],
-            check=False,
-        )
+        pr_author = ((pr_info.get("author") or {}).get("login") or "").strip()
+        coauthor = build_coauthor_trailer(pr_author)
+        merge_cmd = ["pr", "merge", str(pr), "-R", repo, "--merge", "--match-head-commit", head_sha]
+        if coauthor:
+            merge_cmd.extend(["--body", coauthor])
+        mres = run_gh(merge_cmd, check=False)
         if mres.returncode != 0:
             run_gh(
                 [

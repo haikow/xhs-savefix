@@ -67,9 +67,11 @@ ANDROID_HOME=~/Android/Sdk ./build.sh
 - **[@wuhutakeoffyoo](https://github.com/wuhutakeoffyoo)**：小红书 `9.56.0` 混淆适配（[#5](https://github.com/haikow/xhs-savefix/pull/5)）、CDN 原图直下、清晰度三模式、长按批量保存、实况照片无水印动态合成与影集帖二级保存（[#6](https://github.com/haikow/xhs-savefix/pull/6)）
 - **[@asdukw](https://github.com/asdukw)**：运行时模块版本读取修复与构建期版本号一致性校验（[#7](https://github.com/haikow/xhs-savefix/pull/7)）
 
-<a href="https://github.com/haikow/xhs-savefix/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=haikow/xhs-savefix" alt="Contributors" />
-</a>
+<p>
+  <a href="https://github.com/haikow" title="haikow"><img src="https://avatars.githubusercontent.com/u/22428382?s=96&v=4" width="52" height="52" alt="@haikow" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/wuhutakeoffyoo" title="wuhutakeoffyoo"><img src="https://avatars.githubusercontent.com/u/154216950?s=96&v=4" width="52" height="52" alt="@wuhutakeoffyoo" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/asdukw" title="asdukw"><img src="https://avatars.githubusercontent.com/u/113411984?s=96&v=4" width="52" height="52" alt="@asdukw" /></a>
+</p>
 
 ## 赞赏
 
