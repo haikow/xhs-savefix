@@ -21,6 +21,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -77,7 +78,117 @@ def extract_json_obj(text: str) -> dict:
     return json.loads(s[start : end + 1])
 
 
-def invoke_llm_with_fallback(system_prompt: str, user_prompt: str) -> tuple[dict, str]:
+def check_coderabbit_review(repo: str, pr: int, head_sha: str, wait_if_open: bool = True) -> tuple[dict, str] | None:
+    """当未配置 LLM_API_KEY 时，读取仓库已安装的 coderabbitai[bot] 对当前 commit 的审查结论。"""
+    matched = None
+    cr_reviews: list[dict] = []
+    attempts = 4 if wait_if_open else 1
+    for attempt in range(attempts):
+        res = subprocess.run(
+            ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/reviews?per_page=100"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        reviews: list[dict] = []
+        s = res.stdout.strip()
+        dec = json.JSONDecoder()
+        idx = 0
+        while idx < len(s):
+            obj, end = dec.raw_decode(s, idx)
+            if isinstance(obj, list):
+                reviews.extend(obj)
+            idx = end
+            while idx < len(s) and s[idx].isspace():
+                idx += 1
+
+        cr_reviews = [
+            r
+            for r in reviews
+            if ((r.get("user") or {}).get("login") or "").lower().startswith("coderabbitai")
+        ]
+        for r in reversed(cr_reviews):
+            body = r.get("body") or ""
+            commit_id = r.get("commit_id") or ""
+            if commit_id == head_sha or (head_sha and head_sha[:12] in body):
+                matched = r
+                break
+        if matched is not None or attempt == attempts - 1:
+            break
+        # 若 PR 仍为 OPEN 状态，等待 CodeRabbit 完成最新 commit 的审查（最多等 3 * 15s = 45s）
+        st_res = subprocess.run(
+            ["gh", "pr", "view", str(pr), "-R", repo, "--json", "state", "--jq", ".state"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if st_res.stdout.strip() != "OPEN":
+            break
+        time.sleep(15)
+
+    if not cr_reviews and matched is None:
+        return None
+    if not matched:
+        return (
+            {
+                "verdict": "NEEDS_HUMAN",
+                "risk_score": 4,
+                "summary": f"CodeRabbit 尚未完成对最新提交 {head_sha[:10]} 的评审，暂缓自动放行（待评审提交后将自动重评）。",
+                "findings": ["等待 coderabbitai[bot] 针对最新 commit 输出审查结果"],
+                "blocking_issues": [],
+            },
+            "coderabbitai[bot]:pending",
+        )
+
+    body = matched.get("body") or ""
+    state = (matched.get("state") or "").upper()
+    actionable_cnt = body.count("actionable-inline:")
+    has_critical_or_major = any(
+        kw in body.lower()
+        for kw in ("compact-v1/critical", "compact-v1/major", "potential issue")
+    )
+
+    if state == "CHANGES_REQUESTED" or has_critical_or_major:
+        return (
+            {
+                "verdict": "NEEDS_HUMAN",
+                "risk_score": 6,
+                "summary": f"CodeRabbit 检出需要关注的严重/主要问题（共 {actionable_cnt} 条内联建议），需维护者人工复核。",
+                "findings": [f"coderabbitai[bot] 在 commit {head_sha[:10]} 上标记了 {actionable_cnt} 条可执行修改建议"],
+                "blocking_issues": ["请先核实或修复 CodeRabbit 指出的问题"],
+            },
+            "coderabbitai[bot]",
+        )
+
+    if actionable_cnt > 0:
+        return (
+            {
+                "verdict": "NEEDS_HUMAN",
+                "risk_score": 3,
+                "summary": f"CodeRabbit 已完成 commit {head_sha[:10]} 审查，无严重缺陷，但提出了 {actionable_cnt} 条细节改进建议，建议维护者过目后放行。",
+                "findings": [f"coderabbitai[bot] 提出了 {actionable_cnt} 条 minor/nit 级内联建议（详见 PR 对话流）"],
+                "blocking_issues": [],
+            },
+            "coderabbitai[bot]",
+        )
+
+    return (
+        {
+            "verdict": "AUTO_MERGE",
+            "risk_score": 1,
+            "summary": f"CodeRabbit 已完成对最新提交 {head_sha[:10]} 的全量代码审查，零阻塞与缺陷告警。",
+            "findings": [f"coderabbitai[bot] 已核验 commit {head_sha[:10]}，无 actionable 缺陷发现"],
+            "blocking_issues": [],
+        },
+        "coderabbitai[bot]",
+    )
+
+
+def invoke_llm_with_fallback(
+    repo: str, pr: int, head_sha: str, system_prompt: str, user_prompt: str
+) -> tuple[dict, str]:
     candidates: list[tuple[str, str, str, str]] = []
 
     custom_key = os.environ.get("LLM_API_KEY", "").strip()
@@ -86,31 +197,6 @@ def invoke_llm_with_fallback(system_prompt: str, user_prompt: str) -> tuple[dict
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         model = os.environ.get("LLM_MODEL", "gpt-4.1").strip() or "gpt-4.1"
         candidates.append((f"custom:{model}", url, custom_key, model))
-
-    gh_token = os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip()
-    if gh_token:
-        candidates.extend(
-            [
-                (
-                    "github-models:openai/gpt-4.1",
-                    "https://models.github.ai/inference/chat/completions",
-                    gh_token,
-                    "openai/gpt-4.1",
-                ),
-                (
-                    "github-models:openai/gpt-4o",
-                    "https://models.github.ai/inference/chat/completions",
-                    gh_token,
-                    "openai/gpt-4o",
-                ),
-                (
-                    "azure-github-models:gpt-4o",
-                    "https://models.inference.ai.azure.com/chat/completions",
-                    gh_token,
-                    "gpt-4o",
-                ),
-            ]
-        )
 
     errors: list[str] = []
     for label, url, key, model in candidates:
@@ -128,12 +214,17 @@ def invoke_llm_with_fallback(system_prompt: str, user_prompt: str) -> tuple[dict
         except Exception as e:
             errors.append(f"{label} -> {type(e).__name__}: {e}")
 
+    # 零密钥开箱即用回退：复用仓库已安装的 coderabbitai[bot] 对当前 head_sha 的结构化评审结果
+    cr = check_coderabbit_review(repo, pr, head_sha)
+    if cr is not None:
+        return cr
+
     return (
         {
             "verdict": "NEEDS_HUMAN",
             "risk_score": 5,
-            "summary": "AI 模型接口暂不可达，已按安全默认策略降级为人工确认（机械硬门禁与编译字节码扫描已完成）。",
-            "findings": [f"模型调用回退记录: {'; '.join(errors[:3]) or '无可用 Token'}"],
+            "summary": "未配置 LLM_API_KEY 且暂未获取到 CodeRabbit 评审结果，已按安全默认策略降级为人工确认。",
+            "findings": [f"模型调用回退记录: {'; '.join(errors[:3]) or '未配置 LLM_API_KEY 且暂无 CodeRabbit 评审'}"],
             "blocking_issues": [],
         },
         "fallback:none",
@@ -195,7 +286,9 @@ def main() -> int:
         f"{tag_close}\n"
     )
 
-    parsed, provider = invoke_llm_with_fallback(system_prompt, user_prompt)
+    parsed, provider = invoke_llm_with_fallback(
+        args.repo, args.pr, gate.get("head_sha", ""), system_prompt, user_prompt
+    )
 
     verdict = str(parsed.get("verdict", "NEEDS_HUMAN")).upper().strip()
     if verdict not in ("AUTO_MERGE", "NEEDS_HUMAN", "REJECT"):
