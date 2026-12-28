@@ -47,8 +47,8 @@ public final class UpdatePrompt {
     private static final long CHECK_INTERVAL_MS = 6L * 3600 * 1000; // 面板内 6h 内复用缓存
 
     /** 与 AndroidManifest versionName/versionCode 同步(PackageInfo 不可见时的回退基准) */
-    static final String MODULE_VERSION = "1.2.4";
-    static final int MODULE_VERSION_CODE = 7;
+    static final String MODULE_VERSION = "1.3.0";
+    static final int MODULE_VERSION_CODE = 8;
 
     static final String SAVE_MODE_RAW = "raw";
     static final String SAVE_MODE_COMPRESSED = "compressed";

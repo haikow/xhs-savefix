@@ -1,13 +1,13 @@
 {
-  "versionCode": 7,
-  "versionName": "1.2.4",
-  "summary": "楼中楼失控根修 + 网络闪退修复 + 适配小红书 9.54.1",
-  "changelog": "· 修复楼中楼请求失控：宿主翻页响应不再触发续抓（SELF_PENDING 发起标记，请求量收敛到 楼数×≤3页）· 修复网络抖动/快速滑动时小红书闪退（拦截器异常还原，Error 不再穿透 okhttp）· 适配小红书 9.54.1（评论服务注册表/视频下载分支重定位，getSubCommentsV3 12 参兼容，同时保留 9.33.x 支持）· 单楼子页上限修正为 3 页",
+  "versionCode": 8,
+  "versionName": "1.3.0",
+  "summary": "小红书 9.56.0 适配 + CDN 原图直下/批量保存/实况去水印 + 修复更新误报",
+  "changelog": "· 适配小红书 9.56.0（修复权限/去AI标签 getter 偏移及视频分支/评论服务注册表类名，向下兼容 9.54.x/9.33.x） · 新增 CDN 原图直下与三种保存清晰度模式（弹窗询问/默认原图/默认原生压缩，可在设置页 SaveFix ⚙ 随时切换） · 新增「保存图片」长按 3 列缩略图批量保存选择器，支持后台非阻塞保存（顶部胶囊悬浮进度条 + 通知栏进度） · 新增实况照片（Live Photo）无水印动态保存（直取无水印流 + 复用各厂商实况 SDK / Google Motion Photo XMP 回退，解决 #4） · 新增图集视频/影集帖二级保存选择（支持提取原图或按视频保存） · 修复 v1.2.4 误报有新版横幅（优先运行时读取安装版本 + 构建三方版本号强校验）",
   "downloads": [
-    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@7-1.2.4/dist/xhs-savefix-1.2.4.apk",
-    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@7-1.2.4/dist/xhs-savefix-1.2.4.apk",
+    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk",
+    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk",
     "https://github.com/haikow/xhs-savefix/releases/latest",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix/releases/latest"
   ],
-  "download": "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@7-1.2.4/dist/xhs-savefix-1.2.4.apk"
+  "download": "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@8-1.3.0/dist/xhs-savefix-1.3.0.apk"
 }

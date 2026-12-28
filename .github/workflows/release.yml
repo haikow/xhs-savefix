@@ -207,8 +207,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add app/src/main/AndroidManifest.xml \
                   app/src/main/java/com/chekayo/xhssavefix/UpdatePrompt.java \
-                  version.json \
-                  "dist/xhs-savefix-${VN}.apk"
+                  version.json
+          git add -f "dist/xhs-savefix-${VN}.apk"
           git commit -m "chore(release): v${VN} (versionCode ${VC})"
           git tag "$TAG"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
