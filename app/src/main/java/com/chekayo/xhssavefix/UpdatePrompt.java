@@ -32,8 +32,9 @@ import de.robv.android.xposed.XposedHelpers;
  * 2) 设置页入口:hook SettingActivityV2.onCreate,右下角加一枚悬浮「SaveFix」药丸,
  *    点开模块面板(当前版本/最新版本/changelog/去下载/忽略此版本)。
  *
- * 本地版本号读自身 PackageInfo(com.chekayo.xhssavefix),忽略版本持久化在宿主
- * filesDir 下的小文件(模块以宿主 uid 运行,直接可写)。
+ * 本地版本号优先读自身 PackageInfo(com.chekayo.xhssavefix),受 Android 11+ 包可见性或
+ * 隐藏应用列表拦截时回退到编译期常量;忽略版本持久化在宿主 filesDir 下的小文件
+ * (模块以宿主 uid 运行,直接可写)。
  */
 public final class UpdatePrompt {
 
@@ -45,9 +46,9 @@ public final class UpdatePrompt {
     private static final int PILL_ID = 0x7ACC0003;
     private static final long CHECK_INTERVAL_MS = 6L * 3600 * 1000; // 面板内 6h 内复用缓存
 
-    /** 与 AndroidManifest versionName/versionCode 同步(更新检查比对基准) */
-    static final String MODULE_VERSION = "1.2.3";
-    static final int MODULE_VERSION_CODE = 6;
+    /** 与 AndroidManifest versionName/versionCode 同步(PackageInfo 不可见时的回退基准) */
+    static final String MODULE_VERSION = "1.2.4";
+    static final int MODULE_VERSION_CODE = 7;
 
     /** 开源地址(面板里露出) */
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
@@ -194,20 +195,53 @@ public final class UpdatePrompt {
         }, "xhs-savefix-upd").start();
     }
 
+    private static final class LocalVersion {
+        final int versionCode;
+        final String versionName;
+
+        LocalVersion(int vc, String vn) {
+            versionCode = vc;
+            versionName = vn;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static LocalVersion localVersion(Activity act) {
+        if (act != null) {
+            try {
+                android.content.pm.PackageInfo pi =
+                        act.getPackageManager().getPackageInfo(SELF_PKG, 0);
+                if (pi != null) {
+                    int vc = android.os.Build.VERSION.SDK_INT >= 28
+                            ? (int) pi.getLongVersionCode()
+                            : pi.versionCode;
+                    String vn = pi.versionName;
+                    if (vc > 0 && vn != null && !vn.isEmpty()) {
+                        return new LocalVersion(vc, vn);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Android 11+ 包可见性限制或隐藏应用列表拦截时回退到编译期常量
+            }
+        }
+        return new LocalVersion(MODULE_VERSION_CODE, MODULE_VERSION);
+    }
+
     private static void deliver(Activity act, TextView tv, Result r, boolean banner, CheckCallback cb) {
-        if (tv != null) tv.setText(describe(r, act));
-        if (r != null && banner && r.versionCode > MODULE_VERSION_CODE
+        LocalVersion local = localVersion(act);
+        if (tv != null) tv.setText(describe(r, act, local));
+        if (r != null && banner && r.versionCode > local.versionCode
                 && act != null && r.versionCode != dismissed(act)) {
-            showBanner(act, r);
+            showBanner(act, r, local);
         }
         if (cb != null) cb.onResult(r);
     }
 
-    private static String describe(Result r, Activity act) {
+    private static String describe(Result r, Activity act, LocalVersion local) {
         if (r == null) return "检查失败:所有镜像都不可达,稍后再试";
-        if (r.versionCode <= MODULE_VERSION_CODE) return "已是最新版本 v" + MODULE_VERSION;
+        if (r.versionCode <= local.versionCode) return "已是最新版本 v" + local.versionName;
         StringBuilder sb = new StringBuilder("发现新版本 v").append(r.versionName)
-                .append("（当前 v").append(MODULE_VERSION).append("）");
+                .append("（当前 v").append(local.versionName).append("）");
         if (r.changelog != null && !r.changelog.isEmpty()) sb.append("\n\n").append(r.changelog);
         if (act != null && r.versionCode == dismissed(act)) sb.append("\n\n（你已选择忽略此版本）");
         return sb.toString();
@@ -215,7 +249,7 @@ public final class UpdatePrompt {
 
     // ---------- 主页横幅 ----------
 
-    private static void showBanner(Activity act, final Result r) {
+    private static void showBanner(Activity act, final Result r, LocalVersion local) {
         try {
             ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
             if (content == null || content.findViewById(BANNER_ID) != null) return;
@@ -230,7 +264,7 @@ public final class UpdatePrompt {
 
             TextView tv = new TextView(act);
             tv.setText("🔄 XHS SaveFix 有新版 v" + r.versionName
-                    + "（当前 v" + MODULE_VERSION + "）· 点击更新");
+                    + "（当前 v" + local.versionName + "）· 点击更新");
             tv.setTextColor(Color.WHITE);
             tv.setTextSize(14f);
             bar.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -307,6 +341,7 @@ public final class UpdatePrompt {
     }
 
     private static void showPanel(final Activity act) {
+        final LocalVersion local = localVersion(act);
         final TextView tv = new TextView(act);
         tv.setTextSize(14f);
         tv.setLineSpacing(dp(act, 2), 1f);
@@ -327,11 +362,12 @@ public final class UpdatePrompt {
         checkBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                tv.setText("当前 v" + MODULE_VERSION + "\n正在检查更新…");
+                final LocalVersion cur = localVersion(act);
+                tv.setText("当前 v" + cur.versionName + "\n正在检查更新…");
                 runCheck(act, tv, true, false, new CheckCallback() {
                     @Override
                     public void onResult(Result r) {
-                        boolean isNew = r != null && r.versionCode > MODULE_VERSION_CODE;
+                        boolean isNew = r != null && r.versionCode > cur.versionCode;
                         dlBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
                         ignBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
                     }
@@ -374,7 +410,7 @@ public final class UpdatePrompt {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         new AlertDialog.Builder(act)
-                .setTitle("XHS SaveFix v" + MODULE_VERSION)
+                .setTitle("XHS SaveFix v" + local.versionName)
                 .setView(new ScrollViewWrap(act, box))
                 .setNegativeButton("关闭", null)
                 .show();
@@ -382,7 +418,7 @@ public final class UpdatePrompt {
         runCheck(act, tv, false, false, new CheckCallback() {
             @Override
             public void onResult(Result r) {
-                boolean isNew = r != null && r.versionCode > MODULE_VERSION_CODE;
+                boolean isNew = r != null && r.versionCode > local.versionCode;
                 dlBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
                 ignBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
             }
