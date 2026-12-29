@@ -2347,7 +2347,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final String DISABLED_BADGE_TEXT = "禁下载";
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
-    private static final int TAG_ORIG_BOTTOM_PAD = 0x7ACC0042;
+    private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
     private static final int MAX_DISABLED_RECORDS = 60;
     private static final int MAX_ACTIVE_KITT_VIEWS = 8;
     private static final java.util.regex.Pattern P_PUBLISH_TIME = java.util.regex.Pattern.compile(
@@ -2618,34 +2618,60 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return null;
     }
 
-    private static void restoreContainerBottomPad(android.view.ViewGroup containerParent) {
-        Object origPad = containerParent.getTag(TAG_ORIG_BOTTOM_PAD);
-        if (origPad instanceof Integer) {
-            containerParent.setPadding(
-                containerParent.getPaddingLeft(),
-                containerParent.getPaddingTop(),
-                containerParent.getPaddingRight(),
-                ((Integer) origPad).intValue());
-            containerParent.setTag(TAG_ORIG_BOTTOM_PAD, null);
+    private static android.view.View findKittChild(android.view.ViewGroup containerParent) {
+        for (int i = 0; i < containerParent.getChildCount(); i++) {
+            android.view.View c = containerParent.getChildAt(i);
+            if (c != null && "com.xingin.android.xycanvas.kitt.DslKittContainer".equals(c.getClass().getName())) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static int getOrigKittTopMargin(android.view.View kittView) {
+        if (kittView == null) return 0;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer) {
+            return ((Integer) orig).intValue();
+        }
+        android.view.ViewGroup.LayoutParams lp = kittView.getLayoutParams();
+        return (lp instanceof android.view.ViewGroup.MarginLayoutParams)
+            ? ((android.view.ViewGroup.MarginLayoutParams) lp).topMargin : 0;
+    }
+
+    private static void restoreKittTopMargin(android.view.View kittView) {
+        if (kittView == null) return;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer && kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
+            android.view.ViewGroup.MarginLayoutParams lp =
+                (android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams();
+            int target = ((Integer) orig).intValue();
+            if (lp.topMargin != target) {
+                lp.topMargin = target;
+                kittView.setLayoutParams(lp);
+            }
+            kittView.setTag(TAG_ORIG_KITT_TOP_MARGIN, null);
         }
     }
 
-    private static void expandContainerBottomPad(android.view.ViewGroup containerParent, int extraPx) {
-        int basePad;
-        Object origPad = containerParent.getTag(TAG_ORIG_BOTTOM_PAD);
-        if (origPad instanceof Integer) {
-            basePad = ((Integer) origPad).intValue();
-        } else {
-            basePad = containerParent.getPaddingBottom();
-            containerParent.setTag(TAG_ORIG_BOTTOM_PAD, Integer.valueOf(basePad));
+    private static void setKittExtraTopMargin(android.view.View kittView, int extraPx) {
+        if (kittView == null || !(kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams)) {
+            return;
         }
-        int target = basePad + Math.max(0, extraPx);
-        if (containerParent.getPaddingBottom() != target) {
-            containerParent.setPadding(
-                containerParent.getPaddingLeft(),
-                containerParent.getPaddingTop(),
-                containerParent.getPaddingRight(),
-                target);
+        android.view.ViewGroup.MarginLayoutParams lp =
+            (android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams();
+        int baseTop;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer) {
+            baseTop = ((Integer) orig).intValue();
+        } else {
+            baseTop = lp.topMargin;
+            kittView.setTag(TAG_ORIG_KITT_TOP_MARGIN, Integer.valueOf(baseTop));
+        }
+        int target = baseTop + Math.max(0, extraPx);
+        if (lp.topMargin != target) {
+            lp.topMargin = target;
+            kittView.setLayoutParams(lp);
         }
     }
 
@@ -2654,7 +2680,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         if (v instanceof android.widget.TextView) {
             CharSequence cs = ((android.widget.TextView) v).getText();
             if (cs != null && cs.toString().contains("不喜欢")) {
-                int[] off = relativeOffset(v, containerParent);
+                // 使用外层胶囊容器的左边缘（而非内部 TextView），避免与「不喜欢」边框重叠
+                android.view.View target = (v.getParent() instanceof android.view.View
+                    && v.getParent() != containerParent) ? (android.view.View) v.getParent() : v;
+                int[] off = relativeOffset(target, containerParent);
                 if (off != null && off[0] > 0) {
                     return Math.min(fallback, off[0]);
                 }
@@ -2743,12 +2772,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         }
 
+        android.view.View kittView = findKittChild(containerParent);
         String ipText = ipTv == null ? "" : ipTv.getText().toString().trim();
         boolean disabled = lookupKittDownloadDisabled(timeText, ipText);
         android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
         if (!disabled) {
             if (existing != null) existing.setVisibility(android.view.View.GONE);
-            restoreContainerBottomPad(containerParent);
+            restoreKittTopMargin(kittView);
             return;
         }
 
@@ -2772,6 +2802,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             rightOff = timeOff;
             rightmostView = timeTv;
         }
+        int[] inKitt = (kittView != null) ? relativeOffset(timeTv, kittView) : null;
+        int baseTimeTop = (inKitt != null) ? (getOrigKittTopMargin(kittView) + inKitt[1]) : timeOff[1];
 
         android.content.Context ctx = timeTv.getContext();
         android.widget.TextView badge;
@@ -2800,9 +2832,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         int iconNeed = Math.round(ts * 0.92f) + BatchImagePicker.dp(ctx, 2);
 
         int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 6);
-        int rightReserve = BatchImagePicker.dp(ctx, 6);
-        int inlineAvail = (dislikeLeft < Integer.MAX_VALUE)
+        int tightInlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 4);
+        int rightReserve = BatchImagePicker.dp(ctx, 4);
+        int fullAvail = (dislikeLeft < Integer.MAX_VALUE)
             ? (dislikeLeft - inlineLeft - rightReserve)
+            : BatchImagePicker.dp(ctx, 180);
+        int iconAvail = (dislikeLeft < Integer.MAX_VALUE)
+            ? (dislikeLeft - tightInlineLeft - rightReserve)
             : BatchImagePicker.dp(ctx, 180);
         int lineH = timeTv.getHeight() > 0 ? timeTv.getHeight() : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
@@ -2810,34 +2846,34 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         int leftMargin;
         int topMargin;
         int maxW;
-        if (inlineAvail >= fullNeed) {
+        if (fullAvail >= fullNeed) {
             // 优先同行完整显示「⊘禁下载」
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.append(DISABLED_BADGE_TEXT);
             leftMargin = inlineLeft;
-            topMargin = timeOff[1];
-            maxW = inlineAvail;
-            restoreContainerBottomPad(containerParent);
-        } else if (inlineAvail >= iconNeed) {
-            // 空间略窄时同行仅显示精简「⊘」图标，保持单行整洁
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (iconAvail >= iconNeed) {
+            // 空间略窄时同行缩减为仅「⊘」图标，绝不换行
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(false), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            leftMargin = inlineLeft;
-            topMargin = timeOff[1];
-            maxW = inlineAvail;
-            restoreContainerBottomPad(containerParent);
+            leftMargin = tightInlineLeft;
+            topMargin = baseTimeTop;
+            maxW = iconAvail;
+            restoreKittTopMargin(kittView);
         } else {
-            // 极端双标签占满整行时，换行显示并增加容器底部留白，避免紧贴评论区分割线
+            // 极端双标签占满整行时，将原时间行下移，把「⊘禁下载」放在时间行上方（对齐整行最左边缘）
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.append(DISABLED_BADGE_TEXT);
             leftMargin = leftmostX;
+            topMargin = baseTimeTop;
             int rowH = timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18);
-            topMargin = timeOff[1] + rowH + BatchImagePicker.dp(ctx, 4);
             maxW = parentW > 0 ? Math.max(BatchImagePicker.dp(ctx, 100), parentW - leftMargin - BatchImagePicker.dp(ctx, 16))
                 : BatchImagePicker.dp(ctx, 200);
-            expandContainerBottomPad(containerParent, rowH + BatchImagePicker.dp(ctx, 10));
+            setKittExtraTopMargin(kittView, rowH + BatchImagePicker.dp(ctx, 4));
         }
         badge.setText(sb);
 
