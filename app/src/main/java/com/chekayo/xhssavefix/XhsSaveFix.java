@@ -92,6 +92,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         hookLivePhotoSave(lpparam);
         hookBatchSaveLongPress(lpparam);
         hookVideoAlbumChoice(lpparam);
+        hookDownloadDisabledBadge(lpparam);
         UpdatePrompt.install(lpparam);
         hookHarvest(lpparam);
     }
@@ -695,6 +696,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         if (url.contains("/note/video/save")) {
             return patchVideoSaveResponse(url, body, response);
+        }
+
+        if (url.contains("/note/imagefeed") || url.contains("/v10/note")
+                || url.contains("/note/feed") || url.contains("/v1/note/")) {
+            recordDisabledFromApiJson(body);
         }
 
         // 楼中楼子页:has_more=true 时排队下一页(start=本页最后一条子评论id)。
@@ -2185,6 +2191,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             Object list = XposedHelpers.getObjectField(nf, "imageList");
                             if (list instanceof List && !((List<?>) list).isEmpty()) {
                                 sCurrentNoteFeed = new java.lang.ref.WeakReference<>(nf);
+                                recordNoteDownloadState(nf);
                                 try {
                                     for (Object bean : (List<?>) list) {
                                         if (bean == null) continue;
@@ -2293,6 +2300,402 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + clsName + ".b3 failed (non-fatal): " + t);
             }
+        }
+    }
+
+    // ---------- 1.95 发帖时间旁标注「⊘ 作者已关闭下载」 ----------
+
+    private static final String DISABLED_BADGE_TEXT = "作者已关闭下载";
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> sDisabledByTimeKey =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ThreadLocal<Boolean> sThreadBindDisabled = new ThreadLocal<>();
+
+    private static long parseUnixSeconds(Object v) {
+        if (v == null) return 0L;
+        long val = 0L;
+        if (v instanceof Number) {
+            val = ((Number) v).longValue();
+        } else {
+            String s = String.valueOf(v).trim();
+            if (s.isEmpty()) return 0L;
+            try {
+                val = Long.parseLong(s);
+            } catch (Throwable ignored) {
+                return 0L;
+            }
+        }
+        if (val <= 0L) return 0L;
+        return val > 100000000000L ? (val / 1000L) : val;
+    }
+
+    private static void putTimeState(long tSec, long uSec, String ip, boolean disabled) {
+        if (tSec <= 0L && uSec <= 0L) return;
+        if (sDisabledByTimeKey.size() > 300) {
+            sDisabledByTimeKey.clear();
+        }
+        String ipNorm = ip == null ? "" : ip.trim();
+        Boolean flag = Boolean.valueOf(disabled);
+        if (tSec > 0L) {
+            sDisabledByTimeKey.put("ti:" + tSec + "|" + ipNorm, flag);
+            sDisabledByTimeKey.put("t:" + tSec, flag);
+        }
+        if (uSec > 0L) {
+            sDisabledByTimeKey.put("ui:" + uSec + "|" + ipNorm, flag);
+            sDisabledByTimeKey.put("u:" + uSec, flag);
+        }
+    }
+
+    private static boolean lookupDownloadDisabled(long j, long j2, String ip) {
+        Boolean threadFlag = sThreadBindDisabled.get();
+        if (threadFlag != null) return threadFlag.booleanValue();
+        String ipNorm = ip == null ? "" : ip.trim();
+        long s1 = j > 100000000000L ? (j / 1000L) : j;
+        long s2 = j2 > 100000000000L ? (j2 / 1000L) : j2;
+        String[] keys = new String[]{
+            s1 > 0L ? ("ti:" + s1 + "|" + ipNorm) : null,
+            s2 > 0L ? ("ui:" + s2 + "|" + ipNorm) : null,
+            (s1 > 0L && s2 == 0L) ? ("ui:" + s1 + "|" + ipNorm) : null,
+            s1 > 0L ? ("t:" + s1) : null,
+            s2 > 0L ? ("u:" + s2) : null,
+            (s1 > 0L && s2 == 0L) ? ("u:" + s1) : null,
+        };
+        for (String k : keys) {
+            if (k == null) continue;
+            Boolean v = sDisabledByTimeKey.get(k);
+            if (v != null) return v.booleanValue();
+        }
+        return false;
+    }
+
+    private static boolean readBoolField(Object obj, String fieldName) {
+        if (obj == null) return false;
+        try {
+            Object v = XposedHelpers.getObjectField(obj, fieldName);
+            return Boolean.TRUE.equals(v);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isAuthorDownloadDisabled(Object noteFeed) {
+        if (noteFeed == null) return false;
+        try {
+            Object cfg = XposedHelpers.getObjectField(noteFeed, "mediaSaveConfig");
+            if (cfg != null && readBoolField(cfg, "disableSaveMedia")) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object switches = XposedHelpers.getObjectField(noteFeed, "functionSwitch");
+            if (switches instanceof List) {
+                for (Object item : (List<?>) switches) {
+                    if (item == null) continue;
+                    String type = safeStrField(item, "type");
+                    if ("image_download".equals(type) || "video_download".equals(type)) {
+                        Object en = XposedHelpers.getObjectField(item, "enable");
+                        if (Boolean.FALSE.equals(en)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object shareInfo = XposedHelpers.getObjectField(noteFeed, "shareInfo");
+            if (shareInfo != null) {
+                Object entries = XposedHelpers.getObjectField(shareInfo, "functionEntries");
+                if (entries instanceof List) {
+                    for (Object item : (List<?>) entries) {
+                        if (item == null) continue;
+                        String type = safeStrField(item, "type");
+                        if ("image_download".equals(type) || "video_download".equals(type)) {
+                            if (readBoolField(item, "disable")) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static void recordNoteDownloadState(Object noteFeed) {
+        if (noteFeed == null) return;
+        try {
+            boolean disabled = isAuthorDownloadDisabled(noteFeed);
+            long tSec = 0L;
+            long uSec = 0L;
+            try { tSec = parseUnixSeconds(XposedHelpers.getObjectField(noteFeed, "time")); } catch (Throwable ignored) {}
+            try { uSec = parseUnixSeconds(XposedHelpers.getObjectField(noteFeed, "lastUpdateTime")); } catch (Throwable ignored) {}
+            if (tSec <= 0L || uSec <= 0L) {
+                try {
+                    Object nt = XposedHelpers.getObjectField(noteFeed, "noteTime");
+                    if (nt != null) {
+                        if (tSec <= 0L) tSec = parseUnixSeconds(XposedHelpers.getObjectField(nt, "createTime"));
+                        if (uSec <= 0L) uSec = parseUnixSeconds(XposedHelpers.getObjectField(nt, "updateTime"));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            String ip = safeStrField(noteFeed, "ipLocation");
+            putTimeState(tSec, uSec, ip, disabled);
+            if (disabled) {
+                String nid = safeStrField(noteFeed, "id");
+                XposedBridge.log("[xhs-savefix] note download disabled detected: id=" + nid
+                    + " t=" + tSec + " u=" + uSec + " ip=" + (ip == null ? "" : ip));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static void recordDisabledFromApiJson(String body) {
+        if (body == null || body.isEmpty()) return;
+        if (!body.contains("\"disable_save\"")
+                && !body.contains("\"function_switch\"")
+                && !body.contains("\"function_entries\"")) {
+            return;
+        }
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(body);
+            scanJsonForDownloadState(root, 0);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scanJsonForDownloadState(Object node, int depth) {
+        if (node == null || depth > 6) return;
+        if (node instanceof org.json.JSONObject) {
+            org.json.JSONObject obj = (org.json.JSONObject) node;
+            boolean hasTime = obj.has("time") || obj.has("last_update_time");
+            boolean hasFlags = obj.has("media_save_config") || obj.has("function_switch") || obj.has("share_info");
+            if (hasTime && hasFlags) {
+                boolean disabled = false;
+                org.json.JSONObject msc = obj.optJSONObject("media_save_config");
+                if (msc != null && msc.optBoolean("disable_save", false)) {
+                    disabled = true;
+                }
+                if (!disabled) {
+                    org.json.JSONArray fs = obj.optJSONArray("function_switch");
+                    if (fs != null) {
+                        for (int i = 0; i < fs.length(); i++) {
+                            org.json.JSONObject sw = fs.optJSONObject(i);
+                            if (sw == null) continue;
+                            String type = sw.optString("type", "");
+                            if (("image_download".equals(type) || "video_download".equals(type))
+                                    && sw.has("enable") && !sw.optBoolean("enable", true)) {
+                                disabled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!disabled) {
+                    org.json.JSONObject si = obj.optJSONObject("share_info");
+                    org.json.JSONArray fe = si == null ? null : si.optJSONArray("function_entries");
+                    if (fe != null) {
+                        for (int i = 0; i < fe.length(); i++) {
+                            org.json.JSONObject en = fe.optJSONObject(i);
+                            if (en == null) continue;
+                            String type = en.optString("type", "");
+                            if (("image_download".equals(type) || "video_download".equals(type))
+                                    && en.optBoolean("disable", false)) {
+                                disabled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                long tSec = parseUnixSeconds(obj.opt("time"));
+                long uSec = parseUnixSeconds(obj.opt("last_update_time"));
+                String ip = obj.optString("ip_location", "");
+                putTimeState(tSec, uSec, ip, disabled);
+                if (disabled) {
+                    XposedBridge.log("[xhs-savefix] api note download disabled detected: id="
+                        + obj.optString("id", "") + " t=" + tSec + " u=" + uSec + " ip=" + ip);
+                }
+            }
+            java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                Object child = obj.opt(k);
+                if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
+                    scanJsonForDownloadState(child, depth + 1);
+                }
+            }
+        } else if (node instanceof org.json.JSONArray) {
+            org.json.JSONArray arr = (org.json.JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                Object child = arr.opt(i);
+                if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
+                    scanJsonForDownloadState(child, depth + 1);
+                }
+            }
+        }
+    }
+
+    private static final class ProhibitIconSpan extends android.text.style.ReplacementSpan {
+        @Override
+        public int getSize(android.graphics.Paint paint, CharSequence text, int start, int end,
+                           android.graphics.Paint.FontMetricsInt fm) {
+            float ts = paint.getTextSize();
+            return Math.round(ts * 0.90f + ts * 0.22f);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas, CharSequence text, int start, int end,
+                         float x, int top, int y, int bottom, android.graphics.Paint paint) {
+            float ts = paint.getTextSize();
+            float dia = ts * 0.86f;
+            float stroke = Math.max(1.3f, dia * 0.115f);
+            float r = (dia - stroke) / 2f;
+            android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
+            float cy = y + (fm.ascent + fm.descent) / 2f;
+            float cx = x + dia / 2f;
+
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(paint.getColor());
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeWidth(stroke);
+            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            canvas.drawCircle(cx, cy, r, p);
+            float d = r * 0.707f;
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, p);
+        }
+    }
+
+    private void hookDownloadDisabledBadge(XC_LoadPackage.LoadPackageParam lpparam) {
+        final ClassLoader cl = lpparam.classLoader;
+
+        // 1) 从 Parcelable 反序列化处捕获 NoteFeed 原始下载权限标志
+        try {
+            XposedHelpers.findAndHookMethod("com.xingin.entities.notedetail.NoteFeed$a", cl,
+                "createFromParcel", android.os.Parcel.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        Object res = param.getResult();
+                        if (res != null) recordNoteDownloadState(res);
+                    }
+                });
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook NoteFeed$a.createFromParcel failed (non-fatal): " + t);
+        }
+
+        // 2) 图文详情页 NoteDetailNKIPresenter$d.accept: 绑定时间前记录当前 NoteFeed 状态
+        try {
+            XposedHelpers.findAndHookMethod("com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter$d",
+                cl, "accept", Object.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object arg = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                            if (arg == null) return;
+                            Object val = null;
+                            try {
+                                val = XposedHelpers.getObjectField(arg, "value");
+                            } catch (Throwable ignored) {
+                                val = arg;
+                            }
+                            if (val != null) {
+                                Object nf = null;
+                                try {
+                                    nf = XposedHelpers.getObjectField(val, "a");
+                                } catch (Throwable ignored) {}
+                                if (nf != null && nf.getClass().getName().endsWith("NoteFeed")) {
+                                    recordNoteDownloadState(nf);
+                                    sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(nf)));
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        sThreadBindDisabled.remove();
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked NoteDetailNKIPresenter$d.accept (disabled badge)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook NoteDetailNKIPresenter$d.accept failed (non-fatal): " + t);
+        }
+
+        // 3) 视频详情页 VideoNoteContentView: 绑定时间前记录当前 NoteFeed 状态
+        try {
+            Class<?> videoCls = XposedHelpers.findClass(
+                "com.xingin.matrix.detail.item.video.content.VideoNoteContentView", cl);
+            XC_MethodHook vHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null) return;
+                    for (Object a : param.args) {
+                        if (a != null && "com.xingin.entities.notedetail.NoteFeed".equals(a.getClass().getName())) {
+                            recordNoteDownloadState(a);
+                            sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(a)));
+                            break;
+                        }
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    sThreadBindDisabled.remove();
+                }
+            };
+            int vCount = 0;
+            for (Method m : videoCls.getDeclaredMethods()) {
+                Class<?>[] pts = m.getParameterTypes();
+                boolean hasTv = false;
+                boolean hasNf = false;
+                for (Class<?> pt : pts) {
+                    String pn = pt.getName();
+                    if ("com.xingin.matrix.widget.TimeSwitchTextView".equals(pn)) hasTv = true;
+                    if ("com.xingin.entities.notedetail.NoteFeed".equals(pn)) hasNf = true;
+                }
+                if (hasTv && hasNf) {
+                    XposedBridge.hookMethod(m, vHook);
+                    vCount++;
+                }
+            }
+            XposedBridge.log("[xhs-savefix] hooked VideoNoteContentView time methods=" + vCount);
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook VideoNoteContentView failed (non-fatal): " + t);
+        }
+
+        // 4) TimeSwitchTextView.c(long, long, String, Privacy): 发帖时间旁追加同字体同颜色「⊘作者已关闭下载」
+        try {
+            XposedHelpers.findAndHookMethod("com.xingin.matrix.widget.TimeSwitchTextView", cl,
+                "c", long.class, long.class, String.class, "com.xingin.entities.Privacy",
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof android.widget.TextView)) return;
+                            Object[] args = param.args;
+                            if (args == null || args.length < 3) return;
+                            long j = ((Long) args[0]).longValue();
+                            long j2 = ((Long) args[1]).longValue();
+                            String ip = args[2] instanceof String ? (String) args[2] : "";
+                            if (!lookupDownloadDisabled(j, j2, ip)) return;
+
+                            android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            CharSequence cur = tv.getText();
+                            if (cur == null || cur.length() == 0) return;
+                            String curStr = cur.toString();
+                            if (curStr.contains(DISABLED_BADGE_TEXT)) return;
+
+                            android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(cur);
+                            sb.append(curStr.endsWith(" ") ? " " : "  ");
+                            int iconStart = sb.length();
+                            sb.append("\uFFFC");
+                            sb.setSpan(new ProhibitIconSpan(), iconStart, iconStart + 1,
+                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                            sb.append(DISABLED_BADGE_TEXT);
+                            tv.setText(sb);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] TimeSwitchTextView badge err: " + t);
+                        }
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked TimeSwitchTextView.c (disabled badge)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook TimeSwitchTextView.c failed (non-fatal): " + t);
         }
     }
 
