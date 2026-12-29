@@ -36,9 +36,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * 后台保存进度控制器（支持多图张数进度与单图 MB 字节进度）：
+ * 后台保存进度控制器（贴近小红书原生底部 Snackbar 位置与交互，保留轻量圆环胶囊美学）：
  * - 非阻塞：不弹出模态 AlertDialog，用户可继续浏览/切换页面
- * - 圆环进度胶囊：自绘轻量 RingProgressView，灰色底环 + 小红书红顺时针圆弧，适配深浅色模式
+ * - 底部圆环进度胶囊：固定在底部评论栏上方，滑入/滑出动画，支持点击或左右/下滑关闭
  *   · 多图：显示「正在下载 1/x 张图」，圆环按 (已完成 + 当前张字节占比) / 总张数平滑推进
  *   · 单图：显示「正在下载 x/总大小 MB」（统一 MB 保留两位小数），未知长度时自动降级
  * - 系统通知栏进度条：多图即时推送，单图在大文件(>2MB)或耗时较长(>1.2s)时按需推送
@@ -289,7 +289,7 @@ public final class BatchSaveProgress {
                                 sAutoHideTask = null;
                             }
                             Activity cur = getCurrentActivityOr(null);
-                            if (cur != null) detachPillFrom(cur);
+                            if (cur != null) animateDetachPillFrom(cur);
                         }
                     };
                     sAutoHideTask = hideTask;
@@ -485,29 +485,103 @@ public final class BatchSaveProgress {
                 ring = (RingProgressView) pill.getChildAt(0);
                 iconTv = (TextView) pill.getChildAt(1);
                 labelTv = (TextView) pill.getChildAt(2);
+                if (!Boolean.TRUE.equals(pill.getTag())) {
+                    pill.animate().cancel();
+                    pill.setAlpha(1f);
+                    pill.setTranslationX(0f);
+                    pill.setTranslationY(0f);
+                }
             } else {
                 if (existing != null) content.removeView(existing);
                 pill = new LinearLayout(act);
                 pill.setId(PILL_ID);
                 pill.setOrientation(LinearLayout.HORIZONTAL);
                 pill.setGravity(Gravity.CENTER_VERTICAL);
-                pill.setPadding(dp(act, 12), dp(act, 7), dp(act, 13), dp(act, 7));
+                pill.setPadding(dp(act, 13), dp(act, 8), dp(act, 14), dp(act, 8));
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(night ? 0xF0242426 : 0xF5FFFFFF);
-                bg.setCornerRadius(dp(act, 18));
-                bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x26FFFFFF : 0x18000000);
+                bg.setColor(night ? 0xFC242426 : 0xFCFFFFFF);
+                bg.setCornerRadius(dp(act, 19));
+                bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x2AFFFFFF : 0x1A000000);
                 pill.setBackground(bg);
                 if (Build.VERSION.SDK_INT >= 21) {
-                    pill.setElevation(dp(act, 6));
+                    pill.setElevation(dp(act, 8));
                 }
                 pill.setClickable(true);
-                pill.setOnClickListener(new View.OnClickListener() {
+                final int touchSlop = android.view.ViewConfiguration.get(act).getScaledTouchSlop();
+                final float dismissX = dp(act, 48);
+                final float dismissY = dp(act, 28);
+                final float fadeDist = dp(act, 140);
+                pill.setOnTouchListener(new View.OnTouchListener() {
+                    private float downX;
+                    private float downY;
+                    private boolean dragging;
+                    private int dragMode; // 0=none, 1=horizontal, 2=down
+
                     @Override
-                    public void onClick(View v) {
-                        synchronized (STATE_LOCK) {
-                            sPillHiddenByUser = true;
+                    public boolean onTouch(View v, android.view.MotionEvent ev) {
+                        int action = ev.getActionMasked();
+                        if (action == android.view.MotionEvent.ACTION_DOWN) {
+                            v.animate().cancel();
+                            downX = ev.getRawX();
+                            downY = ev.getRawY();
+                            dragging = false;
+                            dragMode = 0;
+                            v.setTag(Boolean.TRUE);
+                            return true;
                         }
-                        detachPillFrom(act);
+                        if (action == android.view.MotionEvent.ACTION_MOVE) {
+                            float dx = ev.getRawX() - downX;
+                            float dy = ev.getRawY() - downY;
+                            if (!dragging) {
+                                if (Math.abs(dx) > touchSlop || dy > touchSlop) {
+                                    dragging = true;
+                                    dragMode = Math.abs(dx) >= Math.abs(dy) ? 1 : 2;
+                                } else {
+                                    return true;
+                                }
+                            }
+                            if (dragMode == 1) {
+                                v.setTranslationX(dx);
+                                v.setTranslationY(0f);
+                                v.setAlpha(Math.max(0.25f, 1f - Math.abs(dx) / fadeDist));
+                            } else if (dragMode == 2) {
+                                float ty = Math.max(0f, dy);
+                                v.setTranslationX(0f);
+                                v.setTranslationY(ty);
+                                v.setAlpha(Math.max(0.25f, 1f - ty / fadeDist));
+                            }
+                            return true;
+                        }
+                        if (action == android.view.MotionEvent.ACTION_UP) {
+                            v.setTag(Boolean.FALSE);
+                            float dx = ev.getRawX() - downX;
+                            float dy = ev.getRawY() - downY;
+                            boolean dismissHoriz = dragging && dragMode == 1 && Math.abs(dx) > dismissX;
+                            boolean dismissDown = dragging && dragMode == 2 && dy > dismissY;
+                            if (!dragging || dismissHoriz || dismissDown) {
+                                synchronized (STATE_LOCK) {
+                                    sPillHiddenByUser = true;
+                                }
+                                float targetX = dismissHoriz ? (dx > 0 ? dp(act, 180) : -dp(act, 180)) : 0f;
+                                float targetY = dismissHoriz ? 0f : dp(act, 24);
+                                dismissPillView(act, v, targetX, targetY);
+                            } else {
+                                v.animate().translationX(0f).translationY(0f).alpha(1f)
+                                        .setDuration(180L)
+                                        .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                                        .start();
+                            }
+                            return true;
+                        }
+                        if (action == android.view.MotionEvent.ACTION_CANCEL) {
+                            v.setTag(Boolean.FALSE);
+                            v.animate().translationX(0f).translationY(0f).alpha(1f)
+                                    .setDuration(180L)
+                                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                                    .start();
+                            return true;
+                        }
+                        return false;
                     }
                 });
 
@@ -537,11 +611,17 @@ public final class BatchSaveProgress {
 
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-                lp.topMargin = statusBarH(act) + dp(act, 64);
-                lp.leftMargin = dp(act, 12);
-                lp.rightMargin = dp(act, 12);
+                        Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                lp.bottomMargin = dp(act, 73);
+                lp.leftMargin = dp(act, 15);
+                lp.rightMargin = dp(act, 15);
                 content.addView(pill, lp);
+
+                pill.setAlpha(0f);
+                pill.setTranslationY(dp(act, 16));
+                pill.animate().alpha(1f).translationY(0f).setDuration(200L)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                        .start();
             }
 
             if (inProgress) {
@@ -585,6 +665,54 @@ public final class BatchSaveProgress {
         }
     }
 
+    private static void dismissPillView(final Activity act, final View pill, float targetX, float targetY) {
+        if (pill == null) return;
+        pill.animate().cancel();
+        pill.animate()
+                .alpha(0f)
+                .translationX(targetX)
+                .translationY(targetY)
+                .setDuration(160L)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                .setListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(android.animation.Animator animation) {
+                        synchronized (STATE_LOCK) {
+                            if (!ACTIVE_SESSIONS.isEmpty() || (sShowingFinal && !sPillHiddenByUser)) {
+                                pill.setAlpha(1f);
+                                pill.setTranslationX(0f);
+                                pill.setTranslationY(0f);
+                                return;
+                            }
+                        }
+                        try {
+                            android.view.ViewParent parent = pill.getParent();
+                            if (parent instanceof ViewGroup) {
+                                ((ViewGroup) parent).removeView(pill);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                })
+                .start();
+    }
+
+    private static void animateDetachPillFrom(final Activity act) {
+        if (act == null) return;
+        runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
+                    if (content == null) return;
+                    View existing = content.findViewById(PILL_ID);
+                    if (existing != null) {
+                        dismissPillView(act, existing, 0f, dp(act, 12));
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     private static void detachPillFrom(final Activity act) {
         if (act == null) return;
         runOnMain(new Runnable() {
@@ -594,7 +722,10 @@ public final class BatchSaveProgress {
                     ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
                     if (content == null) return;
                     View existing = content.findViewById(PILL_ID);
-                    if (existing != null) content.removeView(existing);
+                    if (existing != null) {
+                        existing.animate().cancel();
+                        content.removeView(existing);
+                    }
                 } catch (Throwable ignored) {}
             }
         });
@@ -780,14 +911,6 @@ public final class BatchSaveProgress {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "notifyFinished err: " + t);
         }
-    }
-
-    private static int statusBarH(Context ctx) {
-        try {
-            int id = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
-            if (id > 0) return ctx.getResources().getDimensionPixelSize(id);
-        } catch (Throwable ignored) {}
-        return dp(ctx, 28);
     }
 
     private static int dp(Context ctx, float v) {

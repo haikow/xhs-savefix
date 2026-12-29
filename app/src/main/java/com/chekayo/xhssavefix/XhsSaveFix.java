@@ -89,6 +89,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         hookNoWatermark(lpparam);
         hookVideoDownloadBranch(lpparam);
         hookRawCdnImageSave(lpparam);
+        hookNativeSaveSnackbar(lpparam);
         hookLivePhotoSave(lpparam);
         hookBatchSaveLongPress(lpparam);
         hookVideoAlbumChoice(lpparam);
@@ -957,6 +958,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     static volatile String sImageSaveHelperMethod = "i";
 
     private static final ThreadLocal<Boolean> BYPASS_RAW_CDN = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> SUPPRESS_NATIVE_SAVE_UI = new ThreadLocal<>();
+    private static volatile long sSuppressNativeSaveUntilMs = 0L;
+
+    private static boolean isSuppressingNativeSaveUi() {
+        return Boolean.TRUE.equals(SUPPRESS_NATIVE_SAVE_UI.get())
+                || System.currentTimeMillis() < sSuppressNativeSaveUntilMs;
+    }
     private static final ThreadLocal<Boolean> BYPASS_VIDEO_ALBUM_ASK = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> BYPASS_LIVE_ASK = new ThreadLocal<>();
     private static final ThreadLocal<String> LIVE_UNWATERMARKED_VIDEO_URL = new ThreadLocal<>();
@@ -1079,15 +1087,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (prog != null) {
                                 prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
                             }
+                            sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1800L;
                             act.runOnUiThread(new Runnable() {
                                 @Override
                                 public void run() {
+                                    SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
                                     try {
                                         if (origArgs[6] != null) {
                                             XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
                                         }
                                     } catch (Throwable cbErr) {
                                         XposedBridge.log("[xhs-savefix] raw-cdn dup callback err: " + cbErr);
+                                    } finally {
+                                        SUPPRESS_NATIVE_SAVE_UI.remove();
                                     }
                                 }
                             });
@@ -1103,6 +1115,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 finalBytes.length / 1048576.0);
                             prog.finishSingle(true, doneMsg);
                         }
+                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1800L;
                     } else {
                         XposedBridge.log("[xhs-savefix] raw-cdn cached (live cover): " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
@@ -1111,12 +1124,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (saveToGallery) SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
                             try {
                                 if (origArgs[6] != null) {
                                     XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
                                 }
                             } catch (Throwable cbErr) {
                                 XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                            } finally {
+                                if (saveToGallery) SUPPRESS_NATIVE_SAVE_UI.remove();
                             }
                         }
                     });
@@ -2027,6 +2043,105 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 return;
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + helperCls + ".i failed (non-fatal): " + t);
+            }
+        }
+    }
+
+    /**
+     * 1.65 原生底部保存成功栏适配：
+     * - 全局隐藏原生「微信 分享」按钮（setShowShare -> false, field C -> false）
+     * - 仅在 CDN 原图/去重跳过回调 origArgs[6] 同步执行期间，抑制重复的原生底部「保存成功」栏及频控居中吐司
+     */
+    private void hookNativeSaveSnackbar(XC_LoadPackage.LoadPackageParam lpparam) {
+        String[][] snackbarCandidates = {
+            {"q6c.j", "Y", "a0"}, // 9.60.1
+            {"k9c.j", "b", "d"}   // 9.56.0
+        };
+        for (int i = 0; i < snackbarCandidates.length; i++) {
+            final String clsName = snackbarCandidates[i][0];
+            final String showMethod = snackbarCandidates[i][1];
+            final String successMethod = snackbarCandidates[i][2];
+            try {
+                final Class<?> clsObj = lpparam.classLoader.loadClass(clsName);
+                try {
+                    clsObj.getDeclaredMethod("setShowShare", boolean.class);
+                } catch (Throwable notMatch) {
+                    continue;
+                }
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, "setShowShare", boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = Boolean.FALSE;
+                        }
+                    });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, successMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (isSuppressingNativeSaveUi()) {
+                                param.setResult(null);
+                                return;
+                            }
+                            try {
+                                java.lang.reflect.Field cf = clsObj.getDeclaredField("C");
+                                cf.setAccessible(true);
+                                cf.setBoolean(param.thisObject, false);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, showMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (isSuppressingNativeSaveUi()) {
+                                param.setResult(null);
+                            }
+                        }
+                    });
+                XposedBridge.log("[xhs-savefix] hooked " + clsName
+                    + " (hide WeChat share + dedup save snackbar)");
+                break;
+            } catch (Throwable t) {
+                XposedBridge.log("[xhs-savefix] hook " + clsName + " failed (non-fatal): " + t);
+            }
+        }
+
+        String[] toastCandidates = {"ggd.o", "hid.o"};
+        for (int i = 0; i < toastCandidates.length; i++) {
+            final String toastCls = toastCandidates[i];
+            try {
+                Class<?> clsObj = lpparam.classLoader.loadClass(toastCls);
+                Method funnel = null;
+                Method[] ms = clsObj.getDeclaredMethods();
+                for (int j = 0; j < ms.length; j++) {
+                    Method m = ms[j];
+                    if ("g".equals(m.getName())) {
+                        Class<?>[] pt = m.getParameterTypes();
+                        if (pt.length == 9 && CharSequence.class.isAssignableFrom(pt[0])) {
+                            funnel = m;
+                            break;
+                        }
+                    }
+                }
+                if (funnel == null) continue;
+                XposedBridge.hookMethod(funnel,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!isSuppressingNativeSaveUi()) return;
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
+                                String msg = param.args[0].toString();
+                                if (msg.contains("保存成功")) {
+                                    param.setResult(null);
+                                }
+                            }
+                        }
+                    });
+                XposedBridge.log("[xhs-savefix] hooked " + toastCls + ".g (dedup save toast)");
+                break;
+            } catch (Throwable t) {
+                XposedBridge.log("[xhs-savefix] hook " + toastCls + ".g failed (non-fatal): " + t);
             }
         }
     }
