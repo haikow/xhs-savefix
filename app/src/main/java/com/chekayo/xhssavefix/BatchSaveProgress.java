@@ -587,10 +587,10 @@ public final class BatchSaveProgress {
                 pill.setId(PILL_ID);
                 pill.setOrientation(LinearLayout.HORIZONTAL);
                 pill.setGravity(Gravity.CENTER_VERTICAL);
-                pill.setPadding(dp(act, 13), dp(act, 8), dp(act, 14), dp(act, 8));
+                pill.setPadding(dp(act, 16), dp(act, 10), dp(act, 18), dp(act, 10));
                 GradientDrawable bg = new GradientDrawable();
                 bg.setColor(night ? 0xFC242426 : 0xFCFFFFFF);
-                bg.setCornerRadius(dp(act, 19));
+                bg.setCornerRadius(dp(act, 22));
                 bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x2AFFFFFF : 0x1A000000);
                 pill.setBackground(bg);
                 if (Build.VERSION.SDK_INT >= 21) {
@@ -707,25 +707,25 @@ public final class BatchSaveProgress {
                 });
 
                 ring = new RingProgressView(act, night);
-                LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(act, 15), dp(act, 15));
-                ringLp.rightMargin = dp(act, 7);
+                LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(act, 18), dp(act, 18));
+                ringLp.rightMargin = dp(act, 9);
                 pill.addView(ring, ringLp);
 
                 iconTv = new TextView(act);
-                iconTv.setTextSize(12f);
+                iconTv.setTextSize(14.5f);
                 iconTv.setTypeface(null, Typeface.BOLD);
                 LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                iconLp.rightMargin = dp(act, 6);
+                iconLp.rightMargin = dp(act, 8);
                 pill.addView(iconTv, iconLp);
 
                 labelTv = new TextView(act);
-                labelTv.setTextSize(11.5f);
+                labelTv.setTextSize(13.5f);
                 labelTv.setTypeface(null, Typeface.NORMAL);
                 labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
                 labelTv.setSingleLine(false);
                 labelTv.setMaxLines(2);
-                labelTv.setLineSpacing(dp(act, 1.5f), 1.0f);
+                labelTv.setLineSpacing(dp(act, 2f), 1.0f);
                 labelTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 pill.addView(labelTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -753,7 +753,7 @@ public final class BatchSaveProgress {
             } else {
                 ring.setVisibility(View.GONE);
                 iconTv.setVisibility(View.VISIBLE);
-                iconTv.setTextSize(12f);
+                iconTv.setTextSize(14.5f);
                 iconTv.setText(success ? "✓" : "✕");
                 iconTv.setTextColor(success ? 0xFF34C759 : BatchImagePicker.COLOR_XHS_RED);
             }
@@ -769,7 +769,7 @@ public final class BatchSaveProgress {
                     android.text.SpannableString ss = new android.text.SpannableString(safeText);
                     ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
                             0, nl, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    ss.setSpan(new android.text.style.RelativeSizeSpan(0.90f),
+                    ss.setSpan(new android.text.style.RelativeSizeSpan(0.88f),
                             nl + 1, safeText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     ss.setSpan(new android.text.style.ForegroundColorSpan(secondaryColor),
                             nl + 1, safeText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
