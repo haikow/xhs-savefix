@@ -698,10 +698,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return patchVideoSaveResponse(url, body, response);
         }
 
-        if (url.contains("/note/imagefeed") || url.contains("/v10/note")
-                || url.contains("/note/feed") || url.contains("/v1/note/")) {
-            recordDisabledFromApiJson(body);
-        }
+        recordDisabledFromApiJson(body);
 
         // 楼中楼子页:has_more=true 时排队下一页(start=本页最后一条子评论id)。
         // 只认自己发起的请求(消费 SELF_PENDING 标记才继续)——宿主 UI 自己翻页的
@@ -2350,11 +2347,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final String DISABLED_BADGE_TEXT = "作者已关闭下载";
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
-    private static final int MAX_DISABLED_RECORDS = 40;
+    private static final int MAX_DISABLED_RECORDS = 60;
+    private static final int MAX_ACTIVE_KITT_VIEWS = 8;
     private static final java.util.regex.Pattern P_PUBLISH_TIME = java.util.regex.Pattern.compile(
-        "^(编辑于\\s*)?(\\d{4}-\\d{2}-\\d{2}|\\d{1,2}-\\d{1,2}|昨天\\s*\\d{1,2}:\\d{2}|今天\\s*\\d{1,2}:\\d{2}|刚刚|\\d+\\s*(分钟|小时|天)前)(\\s+\\S+)?$");
+        "^(编辑于\\s*)?(\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}日?|\\d{1,2}[-/.月]\\d{1,2}日?|(?:今天|昨天|前天)\\s*\\d{1,2}:\\d{2}|刚刚|\\d+\\s*(?:秒|分钟|小时|天)前)(\\s+\\S+)?$");
     private static final java.util.regex.Pattern P_HHMM = java.util.regex.Pattern.compile("(\\d{1,2}:\\d{2})");
-    private static final java.util.regex.Pattern P_MMDD = java.util.regex.Pattern.compile("(\\d{1,2}-\\d{1,2})");
+    private static final java.util.regex.Pattern P_YMD = java.util.regex.Pattern.compile("(\\d{4})[-/.年](\\d{1,2})[-/.月](\\d{1,2})");
+    private static final java.util.regex.Pattern P_MD = java.util.regex.Pattern.compile("(?<!\\d[-/.])(\\d{1,2})[-/.月](\\d{1,2})");
 
     private static final class DisabledNoteRecord {
         final long tSec;
@@ -2370,10 +2369,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class ActiveKittEntry {
+        final java.lang.ref.WeakReference<android.widget.TextView> tvRef;
+        final java.lang.ref.WeakReference<android.view.ViewGroup> parentRef;
+
+        ActiveKittEntry(android.widget.TextView tv, android.view.ViewGroup parent) {
+            this.tvRef = new java.lang.ref.WeakReference<>(tv);
+            this.parentRef = new java.lang.ref.WeakReference<>(parent);
+        }
+    }
+
     private static final java.util.List<DisabledNoteRecord> sDisabledRecords =
         new java.util.ArrayList<>();
-    private static volatile java.lang.ref.WeakReference<android.widget.TextView> sLatestTimeTv = null;
-    private static volatile java.lang.ref.WeakReference<android.widget.FrameLayout> sLatestKittParent = null;
+    private static final java.util.List<ActiveKittEntry> sActiveKittViews =
+        new java.util.ArrayList<>();
     private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> sDisabledByTimeKey =
         new java.util.concurrent.ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> sThreadBindDisabled = new ThreadLocal<>();
@@ -2418,24 +2427,70 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
         }
         if (disabled) {
-            final android.widget.TextView tv = sLatestTimeTv == null ? null : sLatestTimeTv.get();
-            final android.widget.FrameLayout parent = sLatestKittParent == null ? null : sLatestKittParent.get();
-            if (tv != null && parent != null) {
+            final java.util.List<ActiveKittEntry> snapshot;
+            synchronized (sActiveKittViews) {
+                snapshot = new java.util.ArrayList<>(sActiveKittViews);
+            }
+            if (!snapshot.isEmpty()) {
                 BatchSaveProgress.runOnMain(new Runnable() {
                     @Override
                     public void run() {
-                        try {
-                            updateKittDisabledBadge(tv, parent);
-                        } catch (Throwable ignored) {}
+                        for (int i = 0; i < snapshot.size(); i++) {
+                            ActiveKittEntry e = snapshot.get(i);
+                            android.widget.TextView tv = e.tvRef.get();
+                            android.view.ViewGroup parent = e.parentRef.get();
+                            if (tv != null && parent != null) {
+                                try {
+                                    updateKittDisabledBadge(tv, parent, 0);
+                                } catch (Throwable ignored) {}
+                            }
+                        }
                     }
                 });
             }
         }
     }
 
+    private static void registerActiveKittView(android.widget.TextView tv, android.view.ViewGroup parent) {
+        if (tv == null || parent == null) return;
+        synchronized (sActiveKittViews) {
+            for (int i = sActiveKittViews.size() - 1; i >= 0; i--) {
+                ActiveKittEntry e = sActiveKittViews.get(i);
+                android.widget.TextView oldTv = e.tvRef.get();
+                android.view.ViewGroup oldP = e.parentRef.get();
+                if (oldTv == null || oldP == null || oldTv == tv) {
+                    sActiveKittViews.remove(i);
+                }
+            }
+            sActiveKittViews.add(new ActiveKittEntry(tv, parent));
+            while (sActiveKittViews.size() > MAX_ACTIVE_KITT_VIEWS) {
+                sActiveKittViews.remove(0);
+            }
+        }
+    }
+
     private static boolean isPublishTimeText(String txt) {
-        if (txt == null || txt.isEmpty() || txt.length() > 32) return false;
+        if (txt == null || txt.isEmpty() || txt.length() > 36) return false;
         return P_PUBLISH_TIME.matcher(txt).matches();
+    }
+
+    private static String normalizeIp(String ip) {
+        if (ip == null) return "";
+        String s = ip.trim();
+        if (s.startsWith("IP属地：")) s = s.substring(5).trim();
+        if (s.startsWith("IP属地:")) s = s.substring(5).trim();
+        return s;
+    }
+
+    private static boolean ipMatches(String uiIp, String recIp) {
+        String a = normalizeIp(uiIp);
+        String b = normalizeIp(recIp);
+        if (a.isEmpty() || b.isEmpty()) return true;
+        if (a.equals(b)) return true;
+        if (a.length() >= 2 && b.length() >= 2 && (a.endsWith(b) || b.endsWith(a))) {
+            return true;
+        }
+        return false;
     }
 
     private static String formatEpoch(long sec, String pattern) {
@@ -2448,11 +2503,49 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static boolean epochMatchesYmd(long sec, int y, int m, int d) {
+        if (sec <= 0L) return false;
+        String target = String.format(java.util.Locale.US, "%04d-%02d-%02d", y, m, d);
+        return target.equals(formatEpoch(sec, "yyyy-MM-dd"));
+    }
+
+    private static boolean epochMatchesMd(long sec, int m, int d) {
+        if (sec <= 0L) return false;
+        String target = String.format(java.util.Locale.US, "%02d-%02d", m, d);
+        return target.equals(formatEpoch(sec, "MM-dd"));
+    }
+
     private static boolean matchesTimeAndIp(DisabledNoteRecord rec, String timeText, String ipText) {
         if (rec == null) return false;
-        if (!ipText.isEmpty() && !rec.ip.isEmpty() && !ipText.equals(rec.ip)) {
+        if (!ipMatches(ipText, rec.ip)) {
             return false;
         }
+        // 1) 完整年月日优先（避免 "2025-10-01" 被误识别为 MM-dd）
+        java.util.regex.Matcher ymd = P_YMD.matcher(timeText);
+        if (ymd.find()) {
+            try {
+                int y = Integer.parseInt(ymd.group(1));
+                int m = Integer.parseInt(ymd.group(2));
+                int d = Integer.parseInt(ymd.group(3));
+                return epochMatchesYmd(rec.tSec, y, m, d) || epochMatchesYmd(rec.uSec, y, m, d);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        // 2) 月-日 / M月d日
+        java.util.regex.Matcher md = P_MD.matcher(timeText);
+        if (md.find()) {
+            try {
+                int m = Integer.parseInt(md.group(1));
+                int d = Integer.parseInt(md.group(2));
+                if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                    return epochMatchesMd(rec.tSec, m, d) || epochMatchesMd(rec.uSec, m, d);
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        // 3) 时:分（今天/昨天/前天 HH:mm）
         java.util.regex.Matcher hm = P_HHMM.matcher(timeText);
         if (hm.find()) {
             String target = hm.group(1);
@@ -2461,19 +2554,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             String t2 = formatEpoch(rec.uSec, "HH:mm");
             return target.equals(t1) || target.equals(t2);
         }
-        java.util.regex.Matcher md = P_MMDD.matcher(timeText);
-        if (md.find()) {
-            String target = md.group(1);
-            String t1 = formatEpoch(rec.tSec, "MM-dd");
-            String t2 = formatEpoch(rec.uSec, "MM-dd");
-            String t1s = formatEpoch(rec.tSec, "M-d");
-            String t2s = formatEpoch(rec.uSec, "M-d");
-            return target.equals(t1) || target.equals(t2) || target.equals(t1s) || target.equals(t2s);
-        }
-        if (timeText.contains("刚刚") || timeText.contains("分钟前")
+        // 4) 相对时间
+        if (timeText.contains("刚刚") || timeText.contains("秒前") || timeText.contains("分钟前")
                 || timeText.contains("小时前") || timeText.contains("天前")) {
             long nowSec = System.currentTimeMillis() / 1000L;
-            return rec.tSec > 0L && Math.abs(nowSec - rec.tSec) < 10L * 86400L;
+            return (rec.tSec > 0L && Math.abs(nowSec - rec.tSec) < 10L * 86400L)
+                || (rec.uSec > 0L && Math.abs(nowSec - rec.uSec) < 10L * 86400L);
         }
         return false;
     }
@@ -2490,34 +2576,118 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         Object nf = getCurrentNoteFeed();
         if (nf != null && isAuthorDownloadDisabled(nf)) {
             String nfIp = safeStrField(nf, "ipLocation");
-            if (ipText.isEmpty() || nfIp == null || nfIp.isEmpty() || ipText.equals(nfIp.trim())) {
+            if (ipMatches(ipText, nfIp)) {
                 return true;
             }
         }
         return false;
     }
 
+    private static void collectVisibleTextSiblings(android.view.View v, android.widget.TextView skipTv,
+                                                   java.util.List<android.widget.TextView> out) {
+        if (v == null || v.getVisibility() != android.view.View.VISIBLE) return;
+        if (v instanceof android.widget.TextView) {
+            if (v != skipTv) {
+                CharSequence cs = ((android.widget.TextView) v).getText();
+                if (cs != null && cs.toString().trim().length() > 0) {
+                    out.add((android.widget.TextView) v);
+                }
+            }
+            return;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectVisibleTextSiblings(vg.getChildAt(i), skipTv, out);
+            }
+        }
+    }
+
+    private static int[] relativeOffset(android.view.View child, android.view.View ancestor) {
+        int ox = 0;
+        int oy = 0;
+        android.view.View cur = child;
+        while (cur != null) {
+            if (cur == ancestor) return new int[]{ox, oy};
+            ox += cur.getLeft();
+            oy += cur.getTop();
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        }
+        return null;
+    }
+
     private static void updateKittDisabledBadge(final android.widget.TextView timeTv,
-                                                final android.widget.FrameLayout containerParent) {
+                                                final android.view.ViewGroup containerParent,
+                                                final int retryCount) {
         if (timeTv == null || containerParent == null) return;
         String timeText = timeTv.getText() == null ? "" : timeTv.getText().toString().trim();
         if (!isPublishTimeText(timeText)) return;
 
+        // 收集同一行所有可见 TextView 与最右侧元素（向上最多查 2 层到 DslKittContainer 下方，
+        // 以涵盖「ⓘ 内容为自主拍摄」「已声明原创 >」等同级兄弟容器，同时避开右侧「不喜欢」胶囊）
+        java.util.List<android.widget.TextView> siblings = new java.util.ArrayList<>();
+        android.view.ViewGroup scanRoot = (timeTv.getParent() instanceof android.view.ViewGroup)
+            ? (android.view.ViewGroup) timeTv.getParent() : null;
+        if (scanRoot != null && scanRoot.getParent() instanceof android.view.ViewGroup) {
+            android.view.ViewGroup up = (android.view.ViewGroup) scanRoot.getParent();
+            String un = up.getClass().getName();
+            if (!"com.xingin.android.xycanvas.kitt.DslKittContainer".equals(un) && up != containerParent) {
+                scanRoot = up;
+            }
+        }
+        int parentW = containerParent.getWidth();
+        int dislikeBoundaryX = parentW > 0 ? (parentW - BatchImagePicker.dp(timeTv.getContext(), 92)) : Integer.MAX_VALUE;
+        if (scanRoot != null) {
+            collectVisibleTextSiblings(scanRoot, timeTv, siblings);
+        }
         android.widget.TextView ipTv = null;
-        android.view.ViewParent tp = timeTv.getParent();
-        if (tp instanceof android.view.ViewGroup) {
-            android.view.ViewGroup vg = (android.view.ViewGroup) tp;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                android.view.View c = vg.getChildAt(i);
-                if (c instanceof android.widget.TextView && c != timeTv
-                        && c.getVisibility() == android.view.View.VISIBLE) {
-                    CharSequence ct = ((android.widget.TextView) c).getText();
-                    if (ct != null && ct.toString().trim().length() > 0) {
-                        ipTv = (android.widget.TextView) c;
-                    }
+        android.view.View rightmostView = timeTv;
+        int[] timeOff = relativeOffset(timeTv, containerParent);
+        int leftmostX = (timeOff != null) ? timeOff[0] : 0;
+        int rightmostRight = (timeOff != null) ? (timeOff[0] + timeTv.getWidth()) : -1;
+        int timeCenterY = (timeOff != null) ? (timeOff[1] + timeTv.getHeight() / 2) : -1;
+        for (int i = 0; i < siblings.size(); i++) {
+            android.widget.TextView s = siblings.get(i);
+            String st = s.getText().toString().trim();
+            if (st.contains("不喜欢")) continue;
+            int[] so = relativeOffset(s, containerParent);
+            if (so == null || so[0] >= dislikeBoundaryX) continue;
+            // 仅考虑与发帖时间处于同一水平行的元素
+            if (timeCenterY >= 0 && Math.abs((so[1] + s.getHeight() / 2) - timeCenterY) > BatchImagePicker.dp(timeTv.getContext(), 16)) {
+                continue;
+            }
+            if (so[0] < leftmostX) {
+                leftmostX = so[0];
+            }
+            // IP 必在时间文本右侧，排除左侧独立的「编辑于」前缀与声明标签
+            if (ipTv == null && (timeOff == null || so[0] >= timeOff[0])
+                    && !st.contains("原创") && !st.contains("拍摄")
+                    && !st.contains("AI") && !st.contains("编辑")) {
+                ipTv = s;
+            }
+            int r = so[0] + s.getWidth();
+            if (r > rightmostRight) {
+                rightmostRight = r;
+                rightmostView = s;
+            }
+        }
+        // 检查最右侧非文字元素（如「已声明原创」右侧小箭头）
+        if (scanRoot != null && rightmostView != timeTv && rightmostView.getParent() instanceof android.view.ViewGroup) {
+            android.view.ViewGroup rightGroup = (android.view.ViewGroup) rightmostView.getParent();
+            for (int i = 0; i < rightGroup.getChildCount(); i++) {
+                android.view.View c = rightGroup.getChildAt(i);
+                if (c == null || c.getVisibility() != android.view.View.VISIBLE) continue;
+                int[] co = relativeOffset(c, containerParent);
+                if (co == null || co[0] >= dislikeBoundaryX) continue;
+                int r = co[0] + c.getWidth();
+                if (r > rightmostRight) {
+                    rightmostRight = r;
+                    rightmostView = c;
                 }
             }
         }
+
         String ipText = ipTv == null ? "" : ipTv.getText().toString().trim();
         boolean disabled = lookupKittDownloadDisabled(timeText, ipText);
         android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
@@ -2526,38 +2696,28 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return;
         }
 
-        final android.widget.TextView anchorTv =
-            (ipTv != null && ipTv.getVisibility() == android.view.View.VISIBLE && ipTv.getWidth() > 0)
-                ? ipTv : timeTv;
-        if (anchorTv.getWidth() == 0) {
-            timeTv.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        updateKittDisabledBadge(timeTv, containerParent);
-                    } catch (Throwable ignored) {}
-                }
-            }, 80L);
+        if (timeTv.getWidth() == 0) {
+            if (retryCount < 2) {
+                timeTv.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            updateKittDisabledBadge(timeTv, containerParent, retryCount + 1);
+                        } catch (Throwable ignored) {}
+                    }
+                }, retryCount == 0 ? 100L : 250L);
+            }
             return;
         }
 
-        int offsetX = 0;
-        int offsetY = 0;
-        android.view.View cur = anchorTv;
-        boolean foundParent = false;
-        while (cur != null) {
-            if (cur == containerParent) {
-                foundParent = true;
-                break;
-            }
-            offsetX += cur.getLeft();
-            offsetY += cur.getTop();
-            android.view.ViewParent p = cur.getParent();
-            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        if (timeOff == null) return;
+        int[] rightOff = relativeOffset(rightmostView, containerParent);
+        if (rightOff == null) {
+            rightOff = timeOff;
+            rightmostView = timeTv;
         }
-        if (!foundParent) return;
 
-        android.content.Context ctx = anchorTv.getContext();
+        android.content.Context ctx = timeTv.getContext();
         android.widget.TextView badge;
         if (existing instanceof android.widget.TextView) {
             badge = (android.widget.TextView) existing;
@@ -2566,12 +2726,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             badge.setId(BADGE_VIEW_ID);
             containerParent.addView(badge);
         }
+        containerParent.setClipChildren(false);
+        containerParent.setClipToPadding(false);
 
-        badge.setTypeface(anchorTv.getTypeface());
-        badge.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, anchorTv.getTextSize());
-        badge.setTextColor(anchorTv.getTextColors());
-        badge.setPaintFlags(anchorTv.getPaintFlags());
-        badge.setIncludeFontPadding(anchorTv.getIncludeFontPadding());
+        badge.setTypeface(timeTv.getTypeface());
+        badge.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, timeTv.getTextSize());
+        badge.setTextColor(timeTv.getTextColors());
+        badge.setPaintFlags(timeTv.getPaintFlags());
+        badge.setIncludeFontPadding(timeTv.getIncludeFontPadding());
         badge.setGravity(android.view.Gravity.CENTER_VERTICAL);
         badge.setSingleLine(true);
         badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2582,17 +2744,34 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         sb.append(DISABLED_BADGE_TEXT);
         badge.setText(sb);
 
-        int leftMargin = offsetX + anchorTv.getWidth() + BatchImagePicker.dp(ctx, 8);
-        int h = anchorTv.getHeight() > 0 ? anchorTv.getHeight() : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+        int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 8);
+        int rightReserve = BatchImagePicker.dp(ctx, 88); // 避让右侧「不喜欢」胶囊
+        int inlineAvail = parentW > 0 ? (parentW - inlineLeft - rightReserve) : BatchImagePicker.dp(ctx, 180);
+        int minInlineNeed = BatchImagePicker.dp(ctx, 108);
+        int lineH = timeTv.getHeight() > 0 ? timeTv.getHeight() : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+
+        int leftMargin;
+        int topMargin;
+        int maxW;
+        if (inlineAvail >= minInlineNeed) {
+            leftMargin = inlineLeft;
+            topMargin = timeOff[1];
+            maxW = inlineAvail;
+        } else {
+            // 同行已有「已声明原创 / 内容为自主拍摄」等标签导致空间不足时，换行对齐整行最左边缘（如「编辑于」或发帖时间）
+            leftMargin = leftmostX;
+            topMargin = timeOff[1] + (timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18))
+                + BatchImagePicker.dp(ctx, 2);
+            maxW = parentW > 0 ? Math.max(BatchImagePicker.dp(ctx, 120), parentW - leftMargin - rightReserve)
+                : BatchImagePicker.dp(ctx, 220);
+        }
+
         android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-            android.view.ViewGroup.LayoutParams.WRAP_CONTENT, h,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lineH,
             android.view.Gravity.TOP | android.view.Gravity.START);
         lp.leftMargin = leftMargin;
-        lp.topMargin = offsetY;
+        lp.topMargin = topMargin;
         badge.setLayoutParams(lp);
-        int maxW = containerParent.getWidth() > 0
-            ? Math.max(BatchImagePicker.dp(ctx, 80), containerParent.getWidth() - leftMargin - BatchImagePicker.dp(ctx, 88))
-            : BatchImagePicker.dp(ctx, 180);
         badge.setMaxWidth(maxW);
         badge.setVisibility(android.view.View.VISIBLE);
         badge.bringToFront();
@@ -2714,10 +2893,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static void scanJsonForDownloadState(Object node, int depth) {
-        if (node == null || depth > 6) return;
+        if (node == null || depth > 10) return;
         if (node instanceof org.json.JSONObject) {
             org.json.JSONObject obj = (org.json.JSONObject) node;
-            boolean hasTime = obj.has("time") || obj.has("last_update_time");
+            boolean hasTime = obj.has("time") || obj.has("create_time")
+                || obj.has("last_update_time") || obj.has("update_time");
             boolean hasFlags = obj.has("media_save_config") || obj.has("function_switch") || obj.has("share_info");
             if (hasTime && hasFlags) {
                 boolean disabled = false;
@@ -2757,7 +2937,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                 }
                 long tSec = parseUnixSeconds(obj.opt("time"));
+                if (tSec <= 0L) tSec = parseUnixSeconds(obj.opt("create_time"));
                 long uSec = parseUnixSeconds(obj.opt("last_update_time"));
+                if (uSec <= 0L) uSec = parseUnixSeconds(obj.opt("update_time"));
                 String ip = obj.optString("ip_location", "");
                 putTimeState(tSec, uSec, ip, disabled);
                 if (disabled) {
@@ -2971,33 +3153,44 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
                             final android.widget.TextView tv = (android.widget.TextView) param.thisObject;
                             android.app.Activity act = BatchImagePicker.findActivity(tv.getContext());
-                            if (act == null || !act.getClass().getName().contains("NoteDetail")) return;
+                            if (act != null && act.getClass().getName().endsWith("IndexActivityV2")) return;
 
-                            android.view.View kittContainer = null;
-                            android.view.ViewParent p = tv.getParent();
-                            int hops = 0;
-                            while (p != null && hops < 10) {
-                                String cn = p.getClass().getName();
-                                if (cn.contains("NoteDetailUnderContentWidgetAreaView")) return;
-                                if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(cn)
-                                        && p instanceof android.view.View) {
-                                    kittContainer = (android.view.View) p;
-                                }
-                                p = p.getParent();
-                                hops++;
-                            }
-                            if (kittContainer == null) return;
-                            android.view.ViewParent kp = kittContainer.getParent();
-                            if (!(kp instanceof android.widget.FrameLayout)) return;
-                            final android.widget.FrameLayout containerParent = (android.widget.FrameLayout) kp;
-
-                            sLatestTimeTv = new java.lang.ref.WeakReference<>(tv);
-                            sLatestKittParent = new java.lang.ref.WeakReference<>(containerParent);
+                            // 异步查找并挂载（避免 setText 阶段 DslKittContainer 尚未 attach 到父 FrameLayout）
                             tv.post(new Runnable() {
+                                private int attempts = 0;
+
                                 @Override
                                 public void run() {
                                     try {
-                                        updateKittDisabledBadge(tv, containerParent);
+                                        android.view.View kittContainer = null;
+                                        android.view.ViewParent p = tv.getParent();
+                                        int hops = 0;
+                                        while (p != null && hops < 12) {
+                                            String cn = p.getClass().getName();
+                                            if (cn.contains("NoteDetailUnderContentWidgetAreaView")
+                                                    || cn.contains("CommentItemView")
+                                                    || cn.contains("SubComment")) {
+                                                return;
+                                            }
+                                            if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(cn)
+                                                    && p instanceof android.view.View) {
+                                                kittContainer = (android.view.View) p;
+                                                break;
+                                            }
+                                            p = p.getParent();
+                                            hops++;
+                                        }
+                                        if (kittContainer == null) {
+                                            if (attempts++ < 2) {
+                                                tv.postDelayed(this, attempts == 1 ? 100L : 250L);
+                                            }
+                                            return;
+                                        }
+                                        android.view.ViewParent kp = kittContainer.getParent();
+                                        if (!(kp instanceof android.widget.FrameLayout)) return;
+                                        android.widget.FrameLayout containerParent = (android.widget.FrameLayout) kp;
+                                        registerActiveKittView(tv, containerParent);
+                                        updateKittDisabledBadge(tv, containerParent, 0);
                                     } catch (Throwable ignored) {}
                                 }
                             });
