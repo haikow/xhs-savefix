@@ -110,8 +110,8 @@ public final class UpdatePrompt {
 
     private static String modeShortLabel(Context ctx) {
         String m = getSaveMode(ctx);
-        if (SAVE_MODE_RAW.equals(m)) return "CDN 直下";
-        if (SAVE_MODE_COMPRESSED.equals(m)) return "原生保存";
+        if (SAVE_MODE_RAW.equals(m)) return "CDN直下";
+        if (SAVE_MODE_COMPRESSED.equals(m)) return "原生压缩";
         return "每次询问";
     }
 
@@ -1035,22 +1035,25 @@ public final class UpdatePrompt {
                 deliver(act, parse(latestJson), banner, cb);
                 return;
             }
-            if (checkingNow) {
-                if (cb != null) {
-                    synchronized (PENDING_CBS) {
-                        PENDING_CBS.add(cb);
-                    }
+            synchronized (PENDING_CBS) {
+                if (checkingNow) {
+                    if (cb != null) PENDING_CBS.add(cb);
+                    return;
                 }
-                return;
+                if (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS) {
+                    if (latestJson != null) deliver(act, parse(latestJson), banner, cb);
+                    else if (cb != null) cb.onResult(null);
+                    return;
+                }
+                checkingNow = true;
+                lastAttemptAt = now;
             }
-            if (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS) {
-                if (latestJson != null) deliver(act, parse(latestJson), banner, cb);
-                else if (cb != null) cb.onResult(null);
-                return;
+        } else {
+            synchronized (PENDING_CBS) {
+                checkingNow = true;
+                lastAttemptAt = now;
             }
         }
-        checkingNow = true;
-        lastAttemptAt = now;
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -1062,11 +1065,12 @@ public final class UpdatePrompt {
                         lastCheckAt = System.currentTimeMillis();
                     }
                 } finally {
-                    checkingNow = false;
+                    // draining happens below under same lock
                 }
                 final Result r = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
                 final List<CheckCallback> waiters;
                 synchronized (PENDING_CBS) {
+                    checkingNow = false;
                     waiters = new ArrayList<CheckCallback>(PENDING_CBS);
                     PENDING_CBS.clear();
                 }
@@ -1385,8 +1389,8 @@ public final class UpdatePrompt {
         final String[] modeKeys = {SAVE_MODE_ASK, SAVE_MODE_RAW, SAVE_MODE_COMPRESSED};
         final String[] modeTitles = {
                 "每次下载时选择",
-                "默认 CDN 直下",
-                "默认原生保存"
+                "默认 CDN下载原图 / 视频",
+                "默认原生压缩（JPG / MP4）"
         };
         final String[] modeSubs = {
                 "保存图片或视频时弹出清晰度选择抽屉",
@@ -1395,8 +1399,8 @@ public final class UpdatePrompt {
         };
         final String[] modeToasts = {
                 "已切换：每次下载时选择",
-                "已切换：默认 CDN 直下",
-                "已切换：默认原生保存"
+                "已切换：默认 CDN下载原图 / 视频",
+                "已切换：默认原生压缩（JPG / MP4）"
         };
 
         final Runnable refreshChecks = new Runnable() {

@@ -333,8 +333,8 @@ public final class BatchImagePicker {
                     titleTv.setText("批量保存图片（已选 " + sel + " / " + n + " 张）");
                 }
                 toggleAllBtn.setText(sel == n ? "取消全选" : "全选");
-                btnRaw.setText("CDN 直下 (" + sel + ")");
-                btnCmp.setText("原生保存 (" + sel + ")");
+                btnRaw.setText("CDN下载原图 (" + sel + ")");
+                btnCmp.setText("原生压缩JPG (" + sel + ")");
                 boolean hasSel = sel > 0;
                 btnRaw.setEnabled(hasSel);
                 btnCmp.setEnabled(hasSel);
@@ -993,8 +993,8 @@ public final class BatchImagePicker {
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
         final boolean singleMode = (total == 1);
         final BatchSaveProgress.Session prog = singleMode
-                ? BatchSaveProgress.startSingle(act, "CDN 直下")
-                : BatchSaveProgress.start(act, "CDN 直下", total);
+                ? BatchSaveProgress.startSingle(act, "CDN下载原图")
+                : BatchSaveProgress.start(act, "CDN下载原图", total);
 
         Thread t = new Thread(new Runnable() {
             @Override
@@ -1079,7 +1079,7 @@ public final class BatchImagePicker {
                                     final List<ImgItem> selected) {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
-        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生保存", total);
+        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩JPG", total);
         final int[] ok = {0};
         final int[] liveOk = {0};
         runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, prog);
@@ -1248,6 +1248,7 @@ public final class BatchImagePicker {
                         }
                     });
 
+            final boolean removeWm = UpdatePrompt.isRemoveWatermarkEnabled(act);
             final Method m = helperCls.getMethod(hMethod,
                     Activity.class, String.class, String.class, String.class, String.class,
                     boolean.class, fn1Cls, fn1Cls, boolean.class, boolean.class, boolean.class);
@@ -1260,12 +1261,12 @@ public final class BatchImagePicker {
                                 "",
                                 item.url == null ? "" : item.url,
                                 "",
-                                Boolean.TRUE,
+                                Boolean.valueOf(removeWm),
                                 okProxy,
                                 errProxy,
                                 Boolean.valueOf(saveToGallery),
                                 Boolean.FALSE,
-                                Boolean.TRUE);
+                                Boolean.valueOf(removeWm));
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + hCls + "." + hMethod + " invoke err: " + t);
                         onErr.run();

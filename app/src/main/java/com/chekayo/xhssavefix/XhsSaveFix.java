@@ -1122,6 +1122,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String descText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
+        showClarityChoiceDialog(act, titleText, descText, "CDN下载原图", "原生压缩JPG", onChoose, onCancel);
+    }
+
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final String rawBtnText,
+                                                final String nativeBtnText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel) {
         if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             onChoose.accept(true);
             return;
@@ -1172,7 +1182,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
-        btnRaw.setText("CDN 直下");
+        btnRaw.setText(rawBtnText);
         android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         rawLp.rightMargin = BatchImagePicker.dp(act, 8);
@@ -1180,7 +1190,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
-        btnCmp.setText("原生保存");
+        btnCmp.setText(nativeBtnText);
         android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
@@ -1450,7 +1460,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         showClarityChoiceDialog(
             act,
             "选择视频保存方式",
-            "CDN 直下：直接下载 CDN 原始视频流，跳过二次处理\n原生保存：小红书自带视频保存流程",
+            "CDN下载视频：直接下载 CDN 原始视频流，跳过二次处理\n原生压缩MP4：小红书自带保存流程（去水印可选）",
+            "CDN下载视频",
+            "原生压缩MP4",
             new AskConsumer() {
                 @Override
                 public void accept(boolean useRaw) {
@@ -1700,8 +1712,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 + (liveCnt > 0 ? " · 含 " + liveCnt + " 张实况" : "") + "）"
             : "选择保存方式（检测到图集视频）";
         String descText = "此帖子以视频形式展示，但包含原始图片资源：\n"
-            + "· 保存为图片：二级选择 CDN 直下 / 原生保存\n"
-            + "· 保存为视频：按保存模式选择 CDN 直下 / 原生保存";
+            + "· 保存为图片：二级选择 CDN下载原图 / 原生压缩JPG\n"
+            + "· 保存为视频：按保存模式选择 CDN下载视频 / 原生压缩MP4";
 
         int padH = BatchImagePicker.dp(act, 16);
         android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
@@ -1801,7 +1813,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         showClarityChoiceDialog(
                                             act,
                                             "选择图片保存方式",
-                                            "CDN 直下：保持原始分辨率与格式，无二次压缩\n原生保存：小红书自带保存流程（压缩 JPG）",
+                                            "CDN下载原图：保持原始分辨率与格式，无二次压缩\n原生压缩JPG：小红书自带保存流程（去水印可选）",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -1962,7 +1974,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         showClarityChoiceDialog(
                                             act,
                                             "选择图片保存方式",
-                                            "CDN 直下：保持原始分辨率与格式，无二次压缩\n原生保存：小红书自带保存流程（压缩 JPG）",
+                                            "CDN下载原图：保持原始分辨率与格式，无二次压缩\n原生压缩JPG：小红书自带保存流程（去水印可选）",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -2090,7 +2102,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             showClarityChoiceDialog(
                                                 act,
                                                 "选择实况照片保存方式",
-                                                "CDN 直下：无压缩封面原图 + 无水印实况视频\n原生保存：小红书自带保存流程",
+                                                "CDN下载原图：无压缩封面原图 + 无水印实况视频\n原生压缩JPG：小红书自带压缩封面保存流程",
                                                 new AskConsumer() {
                                                     @Override
                                                     public void accept(boolean useRaw) {

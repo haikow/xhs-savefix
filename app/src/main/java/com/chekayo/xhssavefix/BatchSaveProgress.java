@@ -368,10 +368,17 @@ public final class BatchSaveProgress {
                         int sumOk = 0;
                         float sumFrac = 0f;
                         boolean curIndeterminate = false;
+                        boolean anyVideo = false;
+                        boolean anyImage = false;
                         int visibleCount = 0;
 
                         for (Session s : ACTIVE_SESSIONS) {
                             if (s.pillReady) anyReady = true;
+                            if (s.modeLabel != null && s.modeLabel.contains("视频")) {
+                                anyVideo = true;
+                            } else {
+                                anyImage = true;
+                            }
                             if (!s.byteMode || s.total > 1) {
                                 hasMulti = true;
                             } else if (s.pillReady) {
@@ -407,10 +414,11 @@ public final class BatchSaveProgress {
                         } else {
                             int current = Math.min(sumDone + 1, Math.max(1, sumTotal));
                             int failed = Math.max(0, sumDone - sumOk);
+                            String unit = anyVideo ? (anyImage ? "项" : "个视频") : "张图";
                             if (failed == 0) {
-                                text = "正在下载 " + current + "/" + sumTotal + " 张图";
+                                text = "正在下载 " + current + "/" + sumTotal + " " + unit;
                             } else {
-                                text = "正在下载 " + current + "/" + sumTotal + " 张图（失败 " + failed + "）";
+                                text = "正在下载 " + current + "/" + sumTotal + " " + unit + "（失败 " + failed + "）";
                             }
                             float overall = sumTotal > 0 ? ((sumDone + sumFrac) / (float) sumTotal) : 0f;
                             if (overall < 0f) overall = 0f;

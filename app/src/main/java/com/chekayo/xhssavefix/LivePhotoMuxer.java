@@ -163,14 +163,16 @@ public final class LivePhotoMuxer {
     }
 
     private static final class StreamCandidate {
+        final int codecRank;
         final int defaultStream;
         final long pixels;
         final int bitrate;
         final String masterUrl;
         final List<String> backupUrls;
 
-        StreamCandidate(int defaultStream, long pixels, int bitrate,
+        StreamCandidate(int codecRank, int defaultStream, long pixels, int bitrate,
                         String masterUrl, List<String> backupUrls) {
+            this.codecRank = codecRank;
             this.defaultStream = defaultStream;
             this.pixels = pixels;
             this.bitrate = bitrate;
@@ -252,7 +254,37 @@ public final class LivePhotoMuxer {
             JSONObject stream = root.optJSONObject("stream");
             if (stream == null) return;
             String[] codecs = {"h264", "h265", "h266"};
-            for (String codec : codecs) {
+            Comparator<StreamCandidate> cmp = new Comparator<StreamCandidate>() {
+                @Override
+                public int compare(StreamCandidate a, StreamCandidate b) {
+                    if (preferHighest) {
+                        if (a.pixels != b.pixels) {
+                            return a.pixels > b.pixels ? -1 : 1;
+                        }
+                        if (a.codecRank != b.codecRank) {
+                            return Integer.compare(a.codecRank, b.codecRank);
+                        }
+                        if (a.bitrate != b.bitrate) {
+                            return Integer.compare(b.bitrate, a.bitrate);
+                        }
+                        return b.defaultStream - a.defaultStream;
+                    }
+                    if (a.defaultStream != b.defaultStream) {
+                        return b.defaultStream - a.defaultStream;
+                    }
+                    if (a.pixels != b.pixels) {
+                        return a.pixels > b.pixels ? -1 : 1;
+                    }
+                    return Integer.compare(b.bitrate, a.bitrate);
+                }
+            };
+            List<StreamCandidate> pooledNonFmp4 = new ArrayList<>();
+            List<StreamCandidate> pooledAll = new ArrayList<>();
+            List<StreamCandidate> h266NonFmp4 = new ArrayList<>();
+            List<StreamCandidate> h266All = new ArrayList<>();
+
+            for (int cIdx = 0; cIdx < codecs.length; cIdx++) {
+                String codec = codecs[cIdx];
                 JSONArray arr = stream.optJSONArray(codec);
                 if (arr == null || arr.length() == 0) continue;
                 List<StreamCandidate> nonFmp4 = new ArrayList<>();
@@ -276,35 +308,43 @@ public final class LivePhotoMuxer {
                             if (!bu.isEmpty()) backups.add(bu);
                         }
                     }
-                    StreamCandidate sc = new StreamCandidate(defStream, pixels, br, master, backups);
+                    StreamCandidate sc = new StreamCandidate(cIdx, defStream, pixels, br, master, backups);
                     all.add(sc);
                     if (!"fmp4".equalsIgnoreCase(format)) {
                         nonFmp4.add(sc);
                     }
                 }
-                List<StreamCandidate> chosen = nonFmp4.isEmpty() ? all : nonFmp4;
-                Collections.sort(chosen, new Comparator<StreamCandidate>() {
-                    @Override
-                    public int compare(StreamCandidate a, StreamCandidate b) {
-                        if (preferHighest) {
-                            if (a.pixels != b.pixels) {
-                                return a.pixels > b.pixels ? -1 : 1;
-                            }
-                            if (a.bitrate != b.bitrate) {
-                                return Integer.compare(b.bitrate, a.bitrate);
-                            }
-                            return b.defaultStream - a.defaultStream;
-                        }
-                        if (a.defaultStream != b.defaultStream) {
-                            return b.defaultStream - a.defaultStream;
-                        }
-                        if (a.pixels != b.pixels) {
-                            return a.pixels > b.pixels ? -1 : 1;
-                        }
-                        return Integer.compare(b.bitrate, a.bitrate);
+                if (preferHighest) {
+                    if (cIdx <= 1) {
+                        pooledNonFmp4.addAll(nonFmp4);
+                        pooledAll.addAll(all);
+                    } else {
+                        h266NonFmp4.addAll(nonFmp4);
+                        h266All.addAll(all);
                     }
-                });
-                for (StreamCandidate sc : chosen) {
+                } else {
+                    List<StreamCandidate> chosen = nonFmp4.isEmpty() ? all : nonFmp4;
+                    Collections.sort(chosen, cmp);
+                    for (StreamCandidate sc : chosen) {
+                        addHttpUrl(out, sc.masterUrl);
+                        for (String bu : sc.backupUrls) {
+                            addHttpUrl(out, bu);
+                        }
+                    }
+                }
+            }
+            if (preferHighest) {
+                List<StreamCandidate> primary = pooledNonFmp4.isEmpty() ? pooledAll : pooledNonFmp4;
+                Collections.sort(primary, cmp);
+                for (StreamCandidate sc : primary) {
+                    addHttpUrl(out, sc.masterUrl);
+                    for (String bu : sc.backupUrls) {
+                        addHttpUrl(out, bu);
+                    }
+                }
+                List<StreamCandidate> fallback = h266NonFmp4.isEmpty() ? h266All : h266NonFmp4;
+                Collections.sort(fallback, cmp);
+                for (StreamCandidate sc : fallback) {
                     addHttpUrl(out, sc.masterUrl);
                     for (String bu : sc.backupUrls) {
                         addHttpUrl(out, bu);
