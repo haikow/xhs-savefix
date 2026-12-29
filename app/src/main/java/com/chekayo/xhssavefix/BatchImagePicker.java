@@ -207,19 +207,19 @@ public final class BatchImagePicker {
         DisplayMetrics dm = act.getResources().getDisplayMetrics();
         final int screenW = dm.widthPixels;
         final int screenH = dm.heightPixels;
-        final int dialogW = (int) (screenW * 0.92f);
-        final int padH = dp(act, 14);
+        final int padH = dp(act, 16);
         final int gap = dp(act, 6);
         final int cellSize = Math.max(dp(act, 72),
-                (dialogW - padH * 2 - gap * (COLS - 1) - dp(act, 8)) / COLS);
+                (screenW - padH * 2 - gap * (COLS - 1)) / COLS);
 
-        final LinearLayout root = makeCardRoot(act, padH, dp(act, 16), dp(act, 12));
+        final LinearLayout root = makeBottomSheetRoot(act, false);
+        root.setPadding(padH, 0, padH, navBarInset(act) + dp(act, 14));
 
         // --- Header ---
         LinearLayout header = new LinearLayout(act);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(act, 10));
+        header.setPadding(0, dp(act, 6), 0, dp(act, 12));
 
         final TextView titleTv = new TextView(act);
         titleTv.setTextSize(16f);
@@ -259,20 +259,20 @@ public final class BatchImagePicker {
         // --- Bottom buttons ---
         LinearLayout btnBox = new LinearLayout(act);
         btnBox.setOrientation(LinearLayout.VERTICAL);
-        btnBox.setPadding(0, dp(act, 12), 0, 0);
+        btnBox.setPadding(0, dp(act, 14), 0, 0);
 
         LinearLayout actionRow = new LinearLayout(act);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
 
         final TextView btnRaw = makeActionBtn(act, COLOR_XHS_RED, Color.WHITE, true);
         LinearLayout.LayoutParams rawLp = new LinearLayout.LayoutParams(
-                0, dp(act, 42), 1f);
+                0, dp(act, 44), 1f);
         rawLp.rightMargin = dp(act, 8);
         actionRow.addView(btnRaw, rawLp);
 
         final TextView btnCmp = makeActionBtn(act, colorSecondaryFill(act), colorTextPrimary(act), true);
         LinearLayout.LayoutParams cmpLp = new LinearLayout.LayoutParams(
-                0, dp(act, 42), 1f);
+                0, dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
         btnBox.addView(actionRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -532,7 +532,7 @@ public final class BatchImagePicker {
         });
 
         dialog.show();
-        applyCardWindow(dialog, act, dialogW);
+        applyBottomSheetWindow(dialog, act);
     }
 
     private static List<ImgItem> collectSelected(List<ImgItem> items) {
@@ -646,17 +646,6 @@ public final class BatchImagePicker {
         return dp(ctx, 16);
     }
 
-    static LinearLayout makeCardRoot(Activity act, int padH, int padTop, int padBottom) {
-        LinearLayout root = new LinearLayout(act);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(padH, padTop, padH, padBottom);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(colorSurface(act));
-        bg.setCornerRadius(dp(act, 14));
-        root.setBackground(bg);
-        return root;
-    }
-
     static TextView makeCancelBtn(Context ctx) {
         TextView tv = new TextView(ctx);
         tv.setText("取消");
@@ -666,21 +655,6 @@ public final class BatchImagePicker {
         tv.setPadding(0, dp(ctx, 10), 0, dp(ctx, 2));
         tv.setClickable(true);
         return tv;
-    }
-
-    static void applyCardWindow(AlertDialog dialog, Activity act, int dialogW) {
-        try {
-            Window w = dialog.getWindow();
-            if (w != null) {
-                WindowManager.LayoutParams lp = w.getAttributes();
-                lp.width = dialogW;
-                w.setAttributes(lp);
-                GradientDrawable wbg = new GradientDrawable();
-                wbg.setColor(colorSurface(act));
-                wbg.setCornerRadius(dp(act, 14));
-                w.setBackgroundDrawable(wbg);
-            }
-        } catch (Throwable ignored) {}
     }
 
     static TextView makeActionBtn(Context ctx, int bgColor, int textColor, boolean bold) {
