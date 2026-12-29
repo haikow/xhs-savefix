@@ -83,6 +83,11 @@ public final class BatchSaveProgress {
         }
     }
 
+    static void postDelayed(Runnable r, long delayMs) {
+        if (r == null) return;
+        MAIN.postDelayed(r, Math.max(0L, delayMs));
+    }
+
     static Activity getCurrentActivityOr(Activity fallback) {
         WeakReference<Activity> ref = sResumedAct;
         Activity a = ref == null ? null : ref.get();
@@ -486,10 +491,20 @@ public final class BatchSaveProgress {
                 iconTv = (TextView) pill.getChildAt(1);
                 labelTv = (TextView) pill.getChildAt(2);
                 if (!Boolean.TRUE.equals(pill.getTag())) {
+                    pill.animate().setListener(null);
                     pill.animate().cancel();
                     pill.setAlpha(1f);
                     pill.setTranslationX(0f);
                     pill.setTranslationY(0f);
+                }
+                if (pill.getBackground() instanceof GradientDrawable) {
+                    String lastKey = labelTv.getTag() instanceof String ? (String) labelTv.getTag() : "";
+                    boolean wasNight = lastKey.startsWith("1:");
+                    if (wasNight != night) {
+                        GradientDrawable bg = (GradientDrawable) pill.getBackground();
+                        bg.setColor(night ? 0xFC242426 : 0xFCFFFFFF);
+                        bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x2AFFFFFF : 0x1A000000);
+                    }
                 }
             } else {
                 if (existing != null) content.removeView(existing);
@@ -510,10 +525,19 @@ public final class BatchSaveProgress {
                 final int touchSlop = android.view.ViewConfiguration.get(act).getScaledTouchSlop();
                 final float dismissX = dp(act, 48);
                 final float dismissY = dp(act, 28);
+                final float flingX = dp(act, 450);
+                final float flingY = dp(act, 350);
+                final float minFlingDistX = dp(act, 16);
+                final float minFlingDistY = dp(act, 10);
                 final float fadeDist = dp(act, 140);
                 pill.setOnTouchListener(new View.OnTouchListener() {
                     private float downX;
                     private float downY;
+                    private float prevX;
+                    private float prevY;
+                    private long prevTimeMs;
+                    private float vx;
+                    private float vy;
                     private boolean dragging;
                     private int dragMode; // 0=none, 1=horizontal, 2=down
 
@@ -521,17 +545,34 @@ public final class BatchSaveProgress {
                     public boolean onTouch(View v, android.view.MotionEvent ev) {
                         int action = ev.getActionMasked();
                         if (action == android.view.MotionEvent.ACTION_DOWN) {
+                            v.animate().setListener(null);
                             v.animate().cancel();
                             downX = ev.getRawX();
                             downY = ev.getRawY();
+                            prevX = downX;
+                            prevY = downY;
+                            prevTimeMs = ev.getEventTime();
+                            vx = 0f;
+                            vy = 0f;
                             dragging = false;
                             dragMode = 0;
                             v.setTag(Boolean.TRUE);
                             return true;
                         }
                         if (action == android.view.MotionEvent.ACTION_MOVE) {
-                            float dx = ev.getRawX() - downX;
-                            float dy = ev.getRawY() - downY;
+                            float curX = ev.getRawX();
+                            float curY = ev.getRawY();
+                            long curT = ev.getEventTime();
+                            long dt = curT - prevTimeMs;
+                            if (dt > 0) {
+                                vx = (curX - prevX) * 1000f / dt;
+                                vy = (curY - prevY) * 1000f / dt;
+                                prevX = curX;
+                                prevY = curY;
+                                prevTimeMs = curT;
+                            }
+                            float dx = curX - downX;
+                            float dy = curY - downY;
                             if (!dragging) {
                                 if (Math.abs(dx) > touchSlop || dy > touchSlop) {
                                     dragging = true;
@@ -556,8 +597,11 @@ public final class BatchSaveProgress {
                             v.setTag(Boolean.FALSE);
                             float dx = ev.getRawX() - downX;
                             float dy = ev.getRawY() - downY;
-                            boolean dismissHoriz = dragging && dragMode == 1 && Math.abs(dx) > dismissX;
-                            boolean dismissDown = dragging && dragMode == 2 && dy > dismissY;
+                            boolean dismissHoriz = dragging && dragMode == 1
+                                    && (Math.abs(dx) > dismissX
+                                        || (Math.abs(vx) > flingX && Math.abs(dx) > minFlingDistX && (dx * vx > 0f)));
+                            boolean dismissDown = dragging && dragMode == 2
+                                    && (dy > dismissY || (vy > flingY && dy > minFlingDistY));
                             if (!dragging || dismissHoriz || dismissDown) {
                                 synchronized (STATE_LOCK) {
                                     sPillHiddenByUser = true;
@@ -566,6 +610,7 @@ public final class BatchSaveProgress {
                                 float targetY = dismissHoriz ? 0f : dp(act, 24);
                                 dismissPillView(act, v, targetX, targetY);
                             } else {
+                                v.animate().setListener(null);
                                 v.animate().translationX(0f).translationY(0f).alpha(1f)
                                         .setDuration(180L)
                                         .setInterpolator(new android.view.animation.DecelerateInterpolator())
@@ -575,6 +620,7 @@ public final class BatchSaveProgress {
                         }
                         if (action == android.view.MotionEvent.ACTION_CANCEL) {
                             v.setTag(Boolean.FALSE);
+                            v.animate().setListener(null);
                             v.animate().translationX(0f).translationY(0f).alpha(1f)
                                     .setDuration(180L)
                                     .setInterpolator(new android.view.animation.DecelerateInterpolator())
@@ -636,30 +682,33 @@ public final class BatchSaveProgress {
                 iconTv.setText(success ? "✓" : "✕");
                 iconTv.setTextColor(success ? 0xFF34C759 : BatchImagePicker.COLOR_XHS_RED);
             }
-            int primaryColor = night ? 0xFFF2F2F2 : 0xFF222222;
-            int secondaryColor = night ? 0xFFC2C2C6 : 0xFF666666;
-            labelTv.setTextSize(11.5f);
-            labelTv.setTypeface(null, Typeface.NORMAL);
-            labelTv.setTextColor(primaryColor);
-            if (text != null) {
-                int nl = text.indexOf('\n');
-                android.text.SpannableString ss = new android.text.SpannableString(text);
-                if (nl > 0 && nl < text.length() - 1) {
+            String safeText = text == null ? "" : text;
+            String renderKey = (night ? "1:" : "0:") + safeText;
+            if (!renderKey.equals(labelTv.getTag())) {
+                int primaryColor = night ? 0xFFF2F2F2 : 0xFF222222;
+                int secondaryColor = night ? 0xFFC2C2C6 : 0xFF666666;
+                labelTv.setTextColor(primaryColor);
+                int nl = safeText.indexOf('\n');
+                if (nl > 0 && nl < safeText.length() - 1) {
+                    labelTv.setTypeface(Typeface.DEFAULT);
+                    android.text.SpannableString ss = new android.text.SpannableString(safeText);
                     ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
                             0, nl, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     ss.setSpan(new android.text.style.RelativeSizeSpan(0.90f),
-                            nl + 1, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                            nl + 1, safeText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     ss.setSpan(new android.text.style.ForegroundColorSpan(secondaryColor),
-                            nl + 1, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                            nl + 1, safeText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    labelTv.setText(ss);
                 } else {
-                    ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
-                            0, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    labelTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    labelTv.setText(safeText);
                 }
-                labelTv.setText(ss);
-            } else {
-                labelTv.setText("");
+                labelTv.setTag(renderKey);
             }
-            pill.bringToFront();
+            int childCount = content.getChildCount();
+            if (childCount > 0 && content.getChildAt(childCount - 1) != pill) {
+                pill.bringToFront();
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + "attachOrUpdatePill err: " + t);
         }
@@ -667,7 +716,9 @@ public final class BatchSaveProgress {
 
     private static void dismissPillView(final Activity act, final View pill, float targetX, float targetY) {
         if (pill == null) return;
+        pill.animate().setListener(null);
         pill.animate().cancel();
+        final boolean[] canceled = {false};
         pill.animate()
                 .alpha(0f)
                 .translationX(targetX)
@@ -676,9 +727,16 @@ public final class BatchSaveProgress {
                 .setInterpolator(new android.view.animation.AccelerateInterpolator())
                 .setListener(new android.animation.AnimatorListenerAdapter() {
                     @Override
+                    public void onAnimationCancel(android.animation.Animator animation) {
+                        canceled[0] = true;
+                    }
+
+                    @Override
                     public void onAnimationEnd(android.animation.Animator animation) {
+                        pill.animate().setListener(null);
+                        if (canceled[0]) return;
                         synchronized (STATE_LOCK) {
-                            if (!ACTIVE_SESSIONS.isEmpty() || (sShowingFinal && !sPillHiddenByUser)) {
+                            if (!sPillHiddenByUser && (!ACTIVE_SESSIONS.isEmpty() || sShowingFinal)) {
                                 pill.setAlpha(1f);
                                 pill.setTranslationX(0f);
                                 pill.setTranslationY(0f);

@@ -983,7 +983,39 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static final java.util.List<AskConsumer> sAskWaiters = new java.util.ArrayList<>();
     private static final java.util.List<Runnable> sAskCancels = new java.util.ArrayList<>();
 
+    private static volatile long sLastCacheCleanupMs = 0L;
+
+    private static void cleanupStaleRawCache(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        long now = System.currentTimeMillis();
+        if (now - sLastCacheCleanupMs < 60000L) return;
+        sLastCacheCleanupMs = now;
+        try {
+            File[] files = cacheDir.listFiles();
+            if (files == null) return;
+            long cutoff = now - 5L * 60L * 1000L;
+            for (int i = 0; i < files.length; i++) {
+                File f = files[i];
+                if (f != null && f.isFile() && f.getName().startsWith("XHS_RAW_")
+                        && f.lastModified() < cutoff) {
+                    LivePhotoMuxer.safeDelete(f);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scheduleDeleteFile(final File f, long delayMs) {
+        if (f == null) return;
+        BatchSaveProgress.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                LivePhotoMuxer.safeDelete(f);
+            }
+        }, delayMs);
+    }
+
     private static void invokeNativeSave(java.lang.reflect.Member method, Object thisObj, Object[] origArgs) {
+        sSuppressNativeSaveUntilMs = 0L;
         BYPASS_RAW_CDN.set(Boolean.TRUE);
         try {
             XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
@@ -1048,19 +1080,56 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 try {
+                    cleanupStaleRawCache(act.getCacheDir());
+                    String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
+                    if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+                    final boolean skipDup = saveToGallery && UpdatePrompt.isSkipDuplicateEnabled(act);
+
                     byte[][] outBytes = new byte[1][];
                     String[] outMeta = new String[2]; // [0]=contentType, [1]=usedUrl
-                    downloadRawCdnImage(token, outBytes, outMeta, listener);
-                    byte[] bytes = outBytes[0];
+                    byte[][] outSha256 = skipDup ? new byte[1][] : null;
+                    downloadRawCdnImage(token, outBytes, outMeta, listener,
+                        skipDup ? act : null, skipDup ? safeId : null, outSha256);
                     final String contentType = outMeta[0];
                     final String usedUrl = outMeta[1];
 
+                    if (skipDup && "DUP_FAST".equals(contentType)) {
+                        XposedBridge.log("[xhs-savefix] raw-cdn fast-skipped duplicate (4KB): " + safeId
+                            + " from " + usedUrl);
+                        if (prog != null) {
+                            prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
+                        }
+                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                        final File stubFile = new File(act.getCacheDir(),
+                            "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
+                        try { stubFile.createNewFile(); } catch (Throwable ignored) {}
+                        act.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
+                                try {
+                                    if (origArgs[6] != null) {
+                                        XposedHelpers.callMethod(origArgs[6], "invoke", stubFile);
+                                    }
+                                } catch (Throwable cbErr) {
+                                    XposedBridge.log("[xhs-savefix] raw-cdn fast-dup callback err: " + cbErr);
+                                } finally {
+                                    SUPPRESS_NATIVE_SAVE_UI.remove();
+                                    LivePhotoMuxer.safeDelete(stubFile);
+                                }
+                            }
+                        });
+                        return;
+                    }
+
+                    byte[] bytes = outBytes[0];
                     final String ext;
                     final String mime;
                     if (requireJpeg) {
                         bytes = LivePhotoMuxer.ensureJpegBytes(bytes);
                         ext = ".jpg";
                         mime = "image/jpeg";
+                        outSha256 = null; // 转为 JPEG 后哈希已变化，惰性重算
                     } else {
                         String[] fmt = detectImageFormat(bytes, contentType);
                         ext = fmt[0];
@@ -1068,42 +1137,46 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                     final byte[] finalBytes = bytes;
 
-                    String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-                    if (safeId.length() > 80) safeId = safeId.substring(0, 80);
                     final String prefix = saveToGallery ? "XHS_RAW_" : "XHS_RAW_LIVE_";
                     final String displayName = prefix + System.currentTimeMillis() + "_" + safeId + ext;
 
-                    final File cacheFile = new File(act.getCacheDir(), displayName);
-                    FileOutputStream cfos = new FileOutputStream(cacheFile);
-                    cfos.write(finalBytes);
-                    cfos.flush();
-                    cfos.close();
-
                     if (saveToGallery) {
-                        if (UpdatePrompt.isSkipDuplicateEnabled(act)
-                                && hasDuplicateImageInGallery(act, finalBytes)) {
+                        if (skipDup
+                                && hasDuplicateImageInGallery(act, finalBytes, outSha256 != null ? outSha256[0] : null)) {
                             XposedBridge.log("[xhs-savefix] raw-cdn skipped duplicate: " + displayName
                                 + " (" + finalBytes.length + "B)");
                             if (prog != null) {
                                 prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
                             }
-                            sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1800L;
+                            sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                            final File stubFile = new File(act.getCacheDir(),
+                                "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
+                            try { stubFile.createNewFile(); } catch (Throwable ignored) {}
                             act.runOnUiThread(new Runnable() {
                                 @Override
                                 public void run() {
                                     SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
                                     try {
                                         if (origArgs[6] != null) {
-                                            XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                            XposedHelpers.callMethod(origArgs[6], "invoke", stubFile);
                                         }
                                     } catch (Throwable cbErr) {
                                         XposedBridge.log("[xhs-savefix] raw-cdn dup callback err: " + cbErr);
                                     } finally {
                                         SUPPRESS_NATIVE_SAVE_UI.remove();
+                                        LivePhotoMuxer.safeDelete(stubFile);
                                     }
                                 }
                             });
                             return;
+                        }
+                        final File cacheFile = new File(act.getCacheDir(), displayName);
+                        FileOutputStream cfos = new FileOutputStream(cacheFile);
+                        try {
+                            cfos.write(finalBytes);
+                            cfos.flush();
+                        } finally {
+                            try { cfos.close(); } catch (Throwable ignored) {}
                         }
                         saveBytesToGallery(act, finalBytes, displayName, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
@@ -1115,27 +1188,47 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 finalBytes.length / 1048576.0);
                             prog.finishSingle(true, doneMsg);
                         }
-                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1800L;
+                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                        act.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
+                                try {
+                                    if (origArgs[6] != null) {
+                                        XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                    }
+                                } catch (Throwable cbErr) {
+                                    XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                } finally {
+                                    SUPPRESS_NATIVE_SAVE_UI.remove();
+                                    scheduleDeleteFile(cacheFile, 3000L);
+                                }
+                            }
+                        });
                     } else {
+                        final File cacheFile = new File(act.getCacheDir(), displayName);
+                        FileOutputStream cfos = new FileOutputStream(cacheFile);
+                        try {
+                            cfos.write(finalBytes);
+                            cfos.flush();
+                        } finally {
+                            try { cfos.close(); } catch (Throwable ignored) {}
+                        }
                         XposedBridge.log("[xhs-savefix] raw-cdn cached (live cover): " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
-                    }
-
-                    act.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (saveToGallery) SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
-                            try {
-                                if (origArgs[6] != null) {
-                                    XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                        act.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    if (origArgs[6] != null) {
+                                        XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                    }
+                                } catch (Throwable cbErr) {
+                                    XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
                                 }
-                            } catch (Throwable cbErr) {
-                                XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
-                            } finally {
-                                if (saveToGallery) SUPPRESS_NATIVE_SAVE_UI.remove();
                             }
-                        }
-                    });
+                        });
+                    }
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn failed (" + err + "), fallback to native save");
                     if (prog != null) {
@@ -1952,6 +2045,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
                             final String mode = UpdatePrompt.getSaveMode(act);
                             if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode)) {
+                                sSuppressNativeSaveUntilMs = 0L;
                                 XposedBridge.log("[xhs-savefix] raw-cdn skipped (mode=compressed)");
                                 return;
                             }
@@ -2049,7 +2143,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     /**
      * 1.65 原生底部保存成功栏适配：
-     * - 全局隐藏原生「微信 分享」按钮（setShowShare -> false, field C -> false）
+     * - 全局隐藏原生「微信 分享」按钮（setShowShare 置 false，field C 置 false）
      * - 仅在 CDN 原图/去重跳过回调 origArgs[6] 同步执行期间，抑制重复的原生底部「保存成功」栏及频控居中吐司
      */
     private void hookNativeSaveSnackbar(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -2105,6 +2199,40 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + clsName + " failed (non-fatal): " + t);
             }
+        }
+
+        // 未混淆 ViewBinding 兜底：小红书升级导致 q6c.j/k9c.j 改名时，仍隐藏微信分享容器
+        try {
+            Class<?> bindingCls = lpparam.classLoader.loadClass(
+                "com.xingin.redview.databinding.RedViewSaveProgressWithShareSnackbarBinding");
+            java.lang.reflect.Constructor<?>[] ctors = bindingCls.getDeclaredConstructors();
+            XC_MethodHook hideShareHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length < 11) return;
+                        Object last = param.args[param.args.length - 1];
+                        if (last instanceof android.widget.FrameLayout) {
+                            android.widget.FrameLayout v = (android.widget.FrameLayout) last;
+                            v.setVisibility(android.view.View.GONE);
+                            v.setClickable(false);
+                            v.setFocusable(false);
+                            android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
+                            if (lp != null) {
+                                lp.width = 0;
+                                lp.height = 0;
+                                v.setLayoutParams(lp);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            for (int ci = 0; ci < ctors.length; ci++) {
+                XposedBridge.hookMethod(ctors[ci], hideShareHook);
+            }
+            XposedBridge.log("[xhs-savefix] hooked RedViewSaveProgressWithShareSnackbarBinding.<init> (fallback hide WeChat share)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook RedViewSaveProgressWithShareSnackbarBinding failed (non-fatal): " + t);
         }
 
         String[] toastCandidates = {"ggd.o", "hid.o"};
@@ -2317,30 +2445,123 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static final int MAX_DUP_SCAN = 20;
+    private static final int DUP_PREFIX_LEN = 4096;
+    private static final int DUP_IO_BUF_SIZE = 65536;
 
     private static byte[] sha256Bytes(byte[] data) throws Exception {
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
         return md.digest(data);
     }
 
-    private static byte[] sha256Stream(java.io.InputStream is) throws Exception {
+    private static boolean hasPrefixMatch(java.io.InputStream is, byte[] target, int checkLen) throws Exception {
+        byte[] buf = new byte[Math.min(DUP_IO_BUF_SIZE, checkLen)];
+        int offset = 0;
+        while (offset < checkLen) {
+            int want = Math.min(buf.length, checkLen - offset);
+            int n = is.read(buf, 0, want);
+            if (n <= 0) return false;
+            for (int i = 0; i < n; i++) {
+                if (buf[i] != target[offset + i]) return false;
+            }
+            offset += n;
+        }
+        return true;
+    }
+
+    /**
+     * 快速预检：复用单次 GET 请求的前 4KB 字节与 MediaStore 中已保存的同名 XHS_RAW_* 文件比对，
+     * 命中则立即中止后续下载（节省 99%+ 流量）。任意异常均安全降级返回 false。
+     */
+    private static boolean hasSaveFixDuplicateByTokenAndPrefix(android.content.Context ctx,
+                                                               String safeId, long contentLen,
+                                                               byte[] prefix, int prefixLen) {
+        if (ctx == null || safeId == null || safeId.isEmpty()
+                || contentLen <= 0 || prefix == null || prefixLen <= 0) {
+            return false;
+        }
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?");
+            String[] selectionArgs = new String[]{
+                String.valueOf(contentLen),
+                "XHS_RAW_%_" + safeId + ".%"
+            };
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
+            if (cursor == null) return false;
+            int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+            int scanned = 0;
+            while (idCol >= 0 && scanned < MAX_DUP_SCAN && cursor.moveToNext()) {
+                scanned++;
+                long id = cursor.getLong(idCol);
+                android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                java.io.InputStream is = null;
+                try {
+                    is = resolver.openInputStream(itemUri);
+                    if (is != null && hasPrefixMatch(is, prefix, prefixLen)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (is != null) {
+                        try { is.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean streamMatchesTarget(java.io.InputStream is, byte[] targetBytes,
+                                               byte[][] targetHashHolder) throws Exception {
+        byte[] buf = new byte[DUP_IO_BUF_SIZE];
+        int firstLen = is.read(buf);
+        if (firstLen <= 0) return false;
+        int cmpLen = Math.min(Math.min(DUP_PREFIX_LEN, targetBytes.length), firstLen);
+        for (int i = 0; i < cmpLen; i++) {
+            if (buf[i] != targetBytes[i]) {
+                return false;
+            }
+        }
+        if (targetHashHolder[0] == null) {
+            targetHashHolder[0] = sha256Bytes(targetBytes);
+        }
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-        byte[] buf = new byte[16384];
+        md.update(buf, 0, firstLen);
         int n;
         while ((n = is.read(buf)) > 0) {
             md.update(buf, 0, n);
         }
-        return md.digest();
+        return java.security.MessageDigest.isEqual(targetHashHolder[0], md.digest());
+    }
+
+    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes) {
+        return hasDuplicateImageInGallery(ctx, targetBytes, null);
     }
 
     /**
-     * 检查系统相册中是否已存在字节级完全相同的图片（先按 SIZE 过滤，再惰性计算 SHA-256）。
+     * 检查系统相册中是否已存在字节级完全相同的图片（先按 SIZE 过滤 + DATE_ADDED DESC，
+     * 前 4KB 快速否决，再复用或惰性计算 SHA-256，64KB 缓冲流式读取）。
      * 未授权相册、部分授权或任意查询异常均安全降级返回 false，不阻塞正常保存。
      */
-    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes) {
+    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes,
+                                              byte[] precomputedHash) {
         if (ctx == null || targetBytes == null || targetBytes.length == 0) return false;
         final long targetSize = targetBytes.length;
-        byte[] targetHash = null;
+        final byte[][] targetHashHolder = new byte[][]{precomputedHash};
 
         // 1) MediaStore 精确按文件大小筛选（API 29+ 排除 IS_PENDING=1 的写入中文件）
         android.database.Cursor cursor = null;
@@ -2353,7 +2574,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
                 : (android.provider.MediaStore.MediaColumns.SIZE + "=?");
             String[] selectionArgs = new String[]{String.valueOf(targetSize)};
-            cursor = resolver.query(collection, projection, selection, selectionArgs, null);
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
             if (cursor != null) {
                 int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
                 int scanned = 0;
@@ -2365,11 +2587,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     try {
                         is = resolver.openInputStream(itemUri);
                         if (is == null) continue;
-                        if (targetHash == null) {
-                            targetHash = sha256Bytes(targetBytes);
-                        }
-                        byte[] candHash = sha256Stream(is);
-                        if (java.security.MessageDigest.isEqual(targetHash, candHash)) {
+                        if (streamMatchesTarget(is, targetBytes, targetHashHolder)) {
                             return true;
                         }
                     } catch (Throwable ignored) {
@@ -2405,11 +2623,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             java.io.FileInputStream fis = null;
                             try {
                                 fis = new java.io.FileInputStream(f);
-                                if (targetHash == null) {
-                                    targetHash = sha256Bytes(targetBytes);
-                                }
-                                byte[] candHash = sha256Stream(fis);
-                                if (java.security.MessageDigest.isEqual(targetHash, candHash)) {
+                                if (streamMatchesTarget(fis, targetBytes, targetHashHolder)) {
                                     return true;
                                 }
                             } catch (Throwable ignored) {
@@ -2454,19 +2668,26 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
                                              BatchSaveProgress.ProgressListener listener,
                                              boolean skipDuplicate) throws Exception {
+        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
-        downloadRawCdnImage(token, outBytes, outMeta, listener);
-        byte[] bytes = outBytes[0];
+        byte[][] outSha256 = skipDuplicate ? new byte[1][] : null;
+        downloadRawCdnImage(token, outBytes, outMeta, listener,
+            skipDuplicate ? ctx : null, skipDuplicate ? safeId : null, outSha256);
         String contentType = outMeta[0];
         String usedUrl = outMeta[1];
+        if (skipDuplicate && "DUP_FAST".equals(contentType)) {
+            XposedBridge.log("[xhs-savefix] batch raw-cdn fast-skipped duplicate (4KB): " + safeId
+                + " from " + usedUrl);
+            return 2;
+        }
+        byte[] bytes = outBytes[0];
         String[] fmt = detectImageFormat(bytes, contentType);
         String ext = fmt[0];
         String mime = fmt[1];
-        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
         String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
-        if (skipDuplicate && hasDuplicateImageInGallery(ctx, bytes)) {
+        if (skipDuplicate && hasDuplicateImageInGallery(ctx, bytes, outSha256 != null ? outSha256[0] : null)) {
             XposedBridge.log("[xhs-savefix] batch raw-cdn skipped duplicate: " + displayName
                 + " (" + bytes.length + "B)");
             return 2;
@@ -2513,11 +2734,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta) throws Exception {
-        downloadRawCdnImage(token, outBytes, outMeta, null);
+        downloadRawCdnImage(token, outBytes, outMeta, null, null, null, null);
     }
 
     static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
                                     BatchSaveProgress.ProgressListener listener) throws Exception {
+        downloadRawCdnImage(token, outBytes, outMeta, listener, null, null, null);
+    }
+
+    static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
+                                    BatchSaveProgress.ProgressListener listener,
+                                    android.content.Context dupCtx, String safeIdForDup,
+                                    byte[][] outSha256) throws Exception {
         String[] candidates = {
             "https://sns-img-bd.xhscdn.com/" + token,
             "https://ci.xiaohongshu.com/" + token,
@@ -2525,6 +2753,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         Exception lastErr = null;
         for (String urlStr : candidates) {
             java.net.HttpURLConnection conn = null;
+            java.io.InputStream is = null;
             try {
                 conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
                 conn.setRequestMethod("GET");
@@ -2540,22 +2769,57 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 long contentLen = android.os.Build.VERSION.SDK_INT >= 24
                     ? conn.getContentLengthLong() : conn.getContentLength();
                 String ct = conn.getContentType();
-                java.io.InputStream is = conn.getInputStream();
-                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                is = conn.getInputStream();
                 byte[] buf = new byte[16384];
                 int total = 0;
-                int n;
                 if (listener != null) listener.onProgress(0L, contentLen);
+
+                // 可选 4KB 前缀快速去重预检：复用当前 GET 连接，命中立即中止后续下载
+                byte[] initBuf = null;
+                int initLen = 0;
+                if (dupCtx != null && safeIdForDup != null && contentLen > 0L) {
+                    int want = (int) Math.min(DUP_PREFIX_LEN, contentLen);
+                    initBuf = new byte[want];
+                    while (initLen < want) {
+                        int r = is.read(initBuf, initLen, want - initLen);
+                        if (r <= 0) break;
+                        initLen += r;
+                    }
+                    total = initLen;
+                    if (initLen > 0
+                            && hasSaveFixDuplicateByTokenAndPrefix(dupCtx, safeIdForDup, contentLen, initBuf, initLen)) {
+                        outBytes[0] = null;
+                        outMeta[0] = "DUP_FAST";
+                        outMeta[1] = urlStr;
+                        return;
+                    }
+                }
+
+                int initCap = (contentLen > 0L && contentLen <= MAX_RAW_IMAGE_BYTES)
+                    ? (int) contentLen : 32768;
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(initCap);
+                java.security.MessageDigest md = null;
+                if (outSha256 != null) {
+                    try {
+                        md = java.security.MessageDigest.getInstance("SHA-256");
+                    } catch (Throwable ignored) {}
+                }
+                if (initLen > 0) {
+                    bo.write(initBuf, 0, initLen);
+                    if (md != null) md.update(initBuf, 0, initLen);
+                    if (listener != null) listener.onProgress(total, contentLen);
+                }
+
+                int n;
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_RAW_IMAGE_BYTES) {
-                        is.close();
                         throw new java.io.IOException("image too large (>50MB)");
                     }
                     bo.write(buf, 0, n);
+                    if (md != null) md.update(buf, 0, n);
                     if (listener != null) listener.onProgress(total, contentLen);
                 }
-                is.close();
                 byte[] data = bo.toByteArray();
                 if (data.length < 64) {
                     lastErr = new java.io.IOException("image too small (" + data.length + "B)");
@@ -2564,10 +2828,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 outBytes[0] = data;
                 outMeta[0] = ct == null ? "" : ct;
                 outMeta[1] = urlStr;
+                if (outSha256 != null && md != null) {
+                    outSha256[0] = md.digest();
+                }
                 return;
             } catch (Exception e) {
                 lastErr = e;
             } finally {
+                if (is != null) {
+                    try { is.close(); } catch (Throwable ignored) {}
+                }
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
@@ -2626,12 +2896,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             android.net.Uri uri = resolver.insert(collection, values);
             if (uri == null) throw new java.io.IOException("MediaStore insert returned null");
+            java.io.OutputStream os = null;
             try {
-                java.io.OutputStream os = resolver.openOutputStream(uri);
+                os = resolver.openOutputStream(uri);
                 if (os == null) throw new java.io.IOException("openOutputStream returned null");
                 os.write(bytes);
                 os.flush();
                 os.close();
+                os = null;
                 values.clear();
                 values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
                 resolver.update(uri, values, null, null);
@@ -2639,15 +2911,30 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             } catch (Exception e) {
                 try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
                 throw e;
+            } finally {
+                if (os != null) {
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
             }
         } else {
             File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DCIM);
             if (!dir.exists()) dir.mkdirs();
             File dst = new File(dir, displayName);
-            FileOutputStream fos = new FileOutputStream(dst);
-            fos.write(bytes);
-            fos.flush();
-            fos.close();
+            FileOutputStream fos = null;
+            boolean writtenOk = false;
+            try {
+                fos = new FileOutputStream(dst);
+                fos.write(bytes);
+                fos.flush();
+                writtenOk = true;
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+                if (!writtenOk) {
+                    LivePhotoMuxer.safeDelete(dst);
+                }
+            }
             android.net.Uri uri = android.net.Uri.fromFile(dst);
             ctx.sendBroadcast(new android.content.Intent(
                 android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
