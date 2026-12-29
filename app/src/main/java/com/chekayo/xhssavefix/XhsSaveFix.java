@@ -1122,16 +1122,6 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String descText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
-        showClarityChoiceDialog(act, titleText, descText, "CDN 原图", "原生压缩 JPG", onChoose, onCancel);
-    }
-
-    private static void showClarityChoiceDialog(final android.app.Activity act,
-                                                final String titleText,
-                                                final String descText,
-                                                final String rawBtnText,
-                                                final String nativeBtnText,
-                                                final AskConsumer onChoose,
-                                                final Runnable onCancel) {
         if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             onChoose.accept(true);
             return;
@@ -1182,7 +1172,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
-        btnRaw.setText(rawBtnText);
+        btnRaw.setText("CDN 直下");
         android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         rawLp.rightMargin = BatchImagePicker.dp(act, 8);
@@ -1190,7 +1180,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
-        btnCmp.setText(nativeBtnText);
+        btnCmp.setText("原生保存");
         android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
@@ -1460,9 +1450,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         showClarityChoiceDialog(
             act,
             "选择视频保存方式",
-            "CDN 原画：直接下载 CDN 原始视频流，跳过二次处理\n原生保存：小红书自带视频保存流程",
-            "CDN 直下",
-            "原生保存",
+            "CDN 直下：直接下载 CDN 原始视频流，跳过二次处理\n原生保存：小红书自带视频保存流程",
             new AskConsumer() {
                 @Override
                 public void accept(boolean useRaw) {
@@ -1712,7 +1700,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 + (liveCnt > 0 ? " · 含 " + liveCnt + " 张实况" : "") + "）"
             : "选择保存方式（检测到图集视频）";
         String descText = "此帖子以视频形式展示，但包含原始图片资源：\n"
-            + "· 保存为图片：二级选择 CDN 原图 / 原生压缩 JPG\n"
+            + "· 保存为图片：二级选择 CDN 直下 / 原生保存\n"
             + "· 保存为视频：按保存模式选择 CDN 直下 / 原生保存";
 
         int padH = BatchImagePicker.dp(act, 16);
@@ -1812,8 +1800,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     } else {
                                         showClarityChoiceDialog(
                                             act,
-                                            "选择图片保存清晰度",
-                                            "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
+                                            "选择图片保存方式",
+                                            "CDN 直下：保持原始分辨率与格式，无二次压缩\n原生保存：小红书自带保存流程（压缩 JPG）",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -1973,8 +1961,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     try {
                                         showClarityChoiceDialog(
                                             act,
-                                            "选择图片保存清晰度",
-                                            "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
+                                            "选择图片保存方式",
+                                            "CDN 直下：保持原始分辨率与格式，无二次压缩\n原生保存：小红书自带保存流程（压缩 JPG）",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -2101,8 +2089,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         try {
                                             showClarityChoiceDialog(
                                                 act,
-                                                "选择实况照片保存清晰度",
-                                                "CDN 原图：无压缩封面原图 + 无水印实况视频\n原生压缩：小红书压缩封面 + 无水印实况视频",
+                                                "选择实况照片保存方式",
+                                                "CDN 直下：无压缩封面原图 + 无水印实况视频\n原生保存：小红书自带保存流程",
                                                 new AskConsumer() {
                                                     @Override
                                                     public void accept(boolean useRaw) {
@@ -2719,9 +2707,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class ActiveTimeSwitchEntry {
+        final java.lang.ref.WeakReference<android.widget.TextView> tvRef;
+        final CharSequence origText;
+        final long j;
+        final long j2;
+        final String ip;
+
+        ActiveTimeSwitchEntry(android.widget.TextView tv, CharSequence origText, long j, long j2, String ip) {
+            this.tvRef = new java.lang.ref.WeakReference<>(tv);
+            this.origText = origText;
+            this.j = j;
+            this.j2 = j2;
+            this.ip = ip == null ? "" : ip;
+        }
+    }
+
     private static final java.util.List<DisabledNoteRecord> sDisabledRecords =
         new java.util.ArrayList<>();
     private static final java.util.List<ActiveKittEntry> sActiveKittViews =
+        new java.util.ArrayList<>();
+    private static final java.util.List<ActiveTimeSwitchEntry> sActiveTimeSwitchViews =
         new java.util.ArrayList<>();
     private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> sDisabledByTimeKey =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -2766,47 +2772,99 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
             sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
         }
-        if (disabled) {
-            final java.util.List<ActiveKittEntry> snapshot;
-            synchronized (sActiveKittViews) {
-                snapshot = new java.util.ArrayList<>(sActiveKittViews);
-            }
-            if (!snapshot.isEmpty()) {
-                BatchSaveProgress.runOnMain(new Runnable() {
-                    @Override
-                    public void run() {
-                        for (int i = 0; i < snapshot.size(); i++) {
-                            ActiveKittEntry e = snapshot.get(i);
-                            android.widget.TextView tv = e.tvRef.get();
-                            android.view.ViewGroup parent = e.parentRef.get();
-                            if (tv != null && parent != null) {
-                                try {
-                                    updateKittDisabledBadge(tv, parent, 0);
-                                } catch (Throwable ignored) {}
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    static void refreshActiveDisabledBadges() {
         final java.util.List<ActiveKittEntry> snapshot;
         synchronized (sActiveKittViews) {
             snapshot = new java.util.ArrayList<>(sActiveKittViews);
         }
-        if (snapshot.isEmpty()) return;
+        if (!snapshot.isEmpty()) {
+            BatchSaveProgress.runOnMain(new Runnable() {
+                @Override
+                public void run() {
+                    for (int i = 0; i < snapshot.size(); i++) {
+                        ActiveKittEntry e = snapshot.get(i);
+                        android.widget.TextView tv = e.tvRef.get();
+                        android.view.ViewGroup parent = e.parentRef.get();
+                        if (tv != null && parent != null) {
+                            try {
+                                updateKittDisabledBadge(tv, parent, 0);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    private static void registerActiveTimeSwitchView(android.widget.TextView tv, CharSequence origText,
+                                                     long j, long j2, String ip) {
+        if (tv == null || origText == null) return;
+        synchronized (sActiveTimeSwitchViews) {
+            for (int i = sActiveTimeSwitchViews.size() - 1; i >= 0; i--) {
+                android.widget.TextView oldTv = sActiveTimeSwitchViews.get(i).tvRef.get();
+                if (oldTv == null || oldTv == tv) {
+                    sActiveTimeSwitchViews.remove(i);
+                }
+            }
+            sActiveTimeSwitchViews.add(new ActiveTimeSwitchEntry(tv, origText, j, j2, ip));
+            while (sActiveTimeSwitchViews.size() > MAX_ACTIVE_KITT_VIEWS) {
+                sActiveTimeSwitchViews.remove(0);
+            }
+        }
+    }
+
+    private static void applyTimeSwitchBadge(android.widget.TextView tv, CharSequence origText,
+                                             long j, long j2, String ip) {
+        if (tv == null || origText == null || origText.length() == 0) return;
+        boolean show = UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())
+            && lookupDownloadDisabled(j, j2, ip);
+        if (!show) {
+            CharSequence cur = tv.getText();
+            if (cur != null && cur.toString().contains(DISABLED_BADGE_TEXT)) {
+                tv.setText(origText);
+            }
+            return;
+        }
+        String origStr = origText.toString();
+        if (origStr.contains(DISABLED_BADGE_TEXT)) return;
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(origText);
+        sb.append(origStr.endsWith(" ") ? " " : "  ");
+        int iconStart = sb.length();
+        sb.append("\uFFFC");
+        sb.setSpan(new ProhibitIconSpan(), iconStart, iconStart + 1,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.append(DISABLED_BADGE_TEXT);
+        tv.setText(sb);
+    }
+
+    static void refreshActiveDisabledBadges() {
+        final java.util.List<ActiveKittEntry> kittSnapshot;
+        synchronized (sActiveKittViews) {
+            kittSnapshot = new java.util.ArrayList<>(sActiveKittViews);
+        }
+        final java.util.List<ActiveTimeSwitchEntry> tsSnapshot;
+        synchronized (sActiveTimeSwitchViews) {
+            tsSnapshot = new java.util.ArrayList<>(sActiveTimeSwitchViews);
+        }
+        if (kittSnapshot.isEmpty() && tsSnapshot.isEmpty()) return;
         BatchSaveProgress.runOnMain(new Runnable() {
             @Override
             public void run() {
-                for (int i = 0; i < snapshot.size(); i++) {
-                    ActiveKittEntry e = snapshot.get(i);
+                for (int i = 0; i < kittSnapshot.size(); i++) {
+                    ActiveKittEntry e = kittSnapshot.get(i);
                     android.widget.TextView tv = e.tvRef.get();
                     android.view.ViewGroup parent = e.parentRef.get();
                     if (tv != null && parent != null) {
                         try {
                             updateKittDisabledBadge(tv, parent, 0);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                for (int i = 0; i < tsSnapshot.size(); i++) {
+                    ActiveTimeSwitchEntry e = tsSnapshot.get(i);
+                    android.widget.TextView tv = e.tvRef.get();
+                    if (tv != null) {
+                        try {
+                            applyTimeSwitchBadge(tv, e.origText, e.j, e.j2, e.ip);
                         } catch (Throwable ignored) {}
                     }
                 }
@@ -2917,12 +2975,29 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             String t2 = formatEpoch(rec.uSec, "HH:mm");
             return target.equals(t1) || target.equals(t2);
         }
-        // 4) 相对时间
+        // 4) 相对时间（按具体单位限制容差，避免 "2分钟前" 误匹配两天前记录）
         if (timeText.contains("刚刚") || timeText.contains("秒前") || timeText.contains("分钟前")
                 || timeText.contains("小时前") || timeText.contains("天前")) {
             long nowSec = System.currentTimeMillis() / 1000L;
-            return (rec.tSec > 0L && Math.abs(nowSec - rec.tSec) < 10L * 86400L)
-                || (rec.uSec > 0L && Math.abs(nowSec - rec.uSec) < 10L * 86400L);
+            long maxDiff;
+            if (timeText.contains("刚刚") || timeText.contains("秒前")) {
+                maxDiff = 900L;
+            } else {
+                long n = 1L;
+                java.util.regex.Matcher num = java.util.regex.Pattern.compile("(\\d+)").matcher(timeText);
+                if (num.find()) {
+                    try { n = Math.max(1L, Long.parseLong(num.group(1))); } catch (Throwable ignored) {}
+                }
+                if (timeText.contains("分钟前")) {
+                    maxDiff = Math.min(10800L, n * 60L + 3600L);
+                } else if (timeText.contains("小时前")) {
+                    maxDiff = Math.min(129600L, n * 3600L + 7200L);
+                } else {
+                    maxDiff = (n + 2L) * 86400L;
+                }
+            }
+            return (rec.tSec > 0L && Math.abs(nowSec - rec.tSec) <= maxDiff)
+                || (rec.uSec > 0L && Math.abs(nowSec - rec.uSec) <= maxDiff);
         }
         return false;
     }
@@ -3595,23 +3670,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             long j = ((Long) args[0]).longValue();
                             long j2 = ((Long) args[1]).longValue();
                             String ip = args[2] instanceof String ? (String) args[2] : "";
-                            if (!lookupDownloadDisabled(j, j2, ip)) return;
-
                             android.widget.TextView tv = (android.widget.TextView) param.thisObject;
-                            if (!UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())) return;
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
                             String curStr = cur.toString();
                             if (curStr.contains(DISABLED_BADGE_TEXT)) return;
-
-                            android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(cur);
-                            sb.append(curStr.endsWith(" ") ? " " : "  ");
-                            int iconStart = sb.length();
-                            sb.append("\uFFFC");
-                            sb.setSpan(new ProhibitIconSpan(), iconStart, iconStart + 1,
-                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                            sb.append(DISABLED_BADGE_TEXT);
-                            tv.setText(sb);
+                            registerActiveTimeSwitchView(tv, cur, j, j2, ip);
+                            applyTimeSwitchBadge(tv, cur, j, j2, ip);
                         } catch (Throwable t) {
                             XposedBridge.log("[xhs-savefix] TimeSwitchTextView badge err: " + t);
                         }

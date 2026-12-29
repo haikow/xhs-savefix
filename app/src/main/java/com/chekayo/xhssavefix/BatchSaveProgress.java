@@ -248,7 +248,8 @@ public final class BatchSaveProgress {
             this.customStatus = null;
 
             if (notifPosted) {
-                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg);
+                boolean isVideo = modeLabel != null && modeLabel.contains("视频");
+                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg, isVideo);
             }
 
             synchronized (STATE_LOCK) {
@@ -365,7 +366,7 @@ public final class BatchSaveProgress {
                         int sumTotal = 0;
                         int sumDone = 0;
                         int sumOk = 0;
-                        float curFrac = 0f;
+                        float sumFrac = 0f;
                         boolean curIndeterminate = false;
                         int visibleCount = 0;
 
@@ -382,8 +383,8 @@ public final class BatchSaveProgress {
                             sumOk += s.ok;
                             if (s.itemFraction < 0f) {
                                 curIndeterminate = true;
-                            } else if (s.itemFraction > curFrac) {
-                                curFrac = s.itemFraction;
+                            } else {
+                                sumFrac += s.itemFraction;
                             }
                         }
 
@@ -411,8 +412,7 @@ public final class BatchSaveProgress {
                             } else {
                                 text = "正在下载 " + current + "/" + sumTotal + " 张图（失败 " + failed + "）";
                             }
-                            float fracPart = curIndeterminate ? 0f : curFrac;
-                            float overall = sumTotal > 0 ? ((sumDone + fracPart) / (float) sumTotal) : 0f;
+                            float overall = sumTotal > 0 ? ((sumDone + sumFrac) / (float) sumTotal) : 0f;
                             if (overall < 0f) overall = 0f;
                             if (overall > 1f) overall = 1f;
                             progress = overall;
@@ -698,7 +698,8 @@ public final class BatchSaveProgress {
         }
     }
 
-    private static void notifyFinished(Context appCtx, int notifId, String title, String finalMsg) {
+    private static void notifyFinished(Context appCtx, int notifId, String title, String finalMsg,
+                                       boolean isVideo) {
         if (!canPostNotification(appCtx)) return;
         try {
             NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -716,7 +717,7 @@ public final class BatchSaveProgress {
                     .setAutoCancel(true);
             try {
                 Intent view = new Intent(Intent.ACTION_VIEW);
-                view.setType("image/*");
+                view.setType(isVideo ? "video/*" : "image/*");
                 view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;

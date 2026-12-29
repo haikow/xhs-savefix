@@ -333,8 +333,8 @@ public final class BatchImagePicker {
                     titleTv.setText("批量保存图片（已选 " + sel + " / " + n + " 张）");
                 }
                 toggleAllBtn.setText(sel == n ? "取消全选" : "全选");
-                btnRaw.setText("CDN 原图 (" + sel + ")");
-                btnCmp.setText("原生压缩 JPG (" + sel + ")");
+                btnRaw.setText("CDN 直下 (" + sel + ")");
+                btnCmp.setText("原生保存 (" + sel + ")");
                 boolean hasSel = sel > 0;
                 btnRaw.setEnabled(hasSel);
                 btnCmp.setEnabled(hasSel);
@@ -993,14 +993,15 @@ public final class BatchImagePicker {
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
         final boolean singleMode = (total == 1);
         final BatchSaveProgress.Session prog = singleMode
-                ? BatchSaveProgress.startSingle(act, "CDN 原图")
-                : BatchSaveProgress.start(act, "CDN 原图", total);
+                ? BatchSaveProgress.startSingle(act, "CDN 直下")
+                : BatchSaveProgress.start(act, "CDN 直下", total);
 
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 int ok = 0;
                 int liveOk = 0;
+                boolean usedNativeFallback = false;
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
                     final int done = i + 1;
@@ -1012,6 +1013,7 @@ public final class BatchImagePicker {
                         Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
                         if (liveAct != null) {
                             saved = invokeNativeSyncFallback(liveAct, appCl, item);
+                            if (saved) usedNativeFallback = true;
                         }
                     }
                     if (saved) ok++;
@@ -1021,7 +1023,9 @@ public final class BatchImagePicker {
                 }
                 if (singleMode) {
                     if (ok > 0) {
-                        String msg = liveOk > 0 ? "已保存实况照片" : "已保存原图";
+                        String msg = liveOk > 0
+                                ? "已保存实况照片"
+                                : (usedNativeFallback ? "已通过原生保存" : "已保存原图");
                         prog.finishSingle(true, msg);
                     } else {
                         prog.finishSingle(false, "保存失败");
@@ -1075,7 +1079,7 @@ public final class BatchImagePicker {
                                     final List<ImgItem> selected) {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
-        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩 JPG", total);
+        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生保存", total);
         final int[] ok = {0};
         final int[] liveOk = {0};
         runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, prog);

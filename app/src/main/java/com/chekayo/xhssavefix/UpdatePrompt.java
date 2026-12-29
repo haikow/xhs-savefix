@@ -1025,6 +1025,8 @@ public final class UpdatePrompt {
         void onResult(Result r);
     }
 
+    private static final List<CheckCallback> PENDING_CBS = new ArrayList<CheckCallback>();
+
     private static void runCheck(final Activity act, final boolean force,
                                  final boolean banner, final CheckCallback cb) {
         long now = System.currentTimeMillis();
@@ -1033,8 +1035,17 @@ public final class UpdatePrompt {
                 deliver(act, parse(latestJson), banner, cb);
                 return;
             }
-            if (checkingNow || (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS)) {
+            if (checkingNow) {
+                if (cb != null) {
+                    synchronized (PENDING_CBS) {
+                        PENDING_CBS.add(cb);
+                    }
+                }
+                return;
+            }
+            if (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS) {
                 if (latestJson != null) deliver(act, parse(latestJson), banner, cb);
+                else if (cb != null) cb.onResult(null);
                 return;
             }
         }
@@ -1054,13 +1065,29 @@ public final class UpdatePrompt {
                     checkingNow = false;
                 }
                 final Result r = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
+                final List<CheckCallback> waiters;
+                synchronized (PENDING_CBS) {
+                    waiters = new ArrayList<CheckCallback>(PENDING_CBS);
+                    PENDING_CBS.clear();
+                }
                 if (act != null) {
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             deliver(act, r, banner, cb);
+                            for (int i = 0; i < waiters.size(); i++) {
+                                try {
+                                    waiters.get(i).onResult(r);
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     });
+                } else {
+                    for (int i = 0; i < waiters.size(); i++) {
+                        try {
+                            waiters.get(i).onResult(r);
+                        } catch (Throwable ignored) {}
+                    }
                 }
             }
         }, "xhs-savefix-upd").start();
@@ -1231,11 +1258,18 @@ public final class UpdatePrompt {
                 }
             }));
         }
+        ScrollView scroll = new ScrollView(act);
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cardLp.leftMargin = padH;
         cardLp.rightMargin = padH;
-        root.addView(card, cardLp);
+        LinearLayout cardWrap = new LinearLayout(act);
+        cardWrap.setOrientation(LinearLayout.VERTICAL);
+        cardWrap.addView(card, cardLp);
+        scroll.addView(cardWrap, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         dialog.show();
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
@@ -1351,7 +1385,7 @@ public final class UpdatePrompt {
         final String[] modeKeys = {SAVE_MODE_ASK, SAVE_MODE_RAW, SAVE_MODE_COMPRESSED};
         final String[] modeTitles = {
                 "每次下载时选择",
-                "默认 CDN 原图 / 原画",
+                "默认 CDN 直下",
                 "默认原生保存"
         };
         final String[] modeSubs = {
@@ -1537,6 +1571,9 @@ public final class UpdatePrompt {
                     if (r.changelog != null && !r.changelog.isEmpty()) {
                         changelogTv.setText(r.changelog);
                         changelogTv.setVisibility(View.VISIBLE);
+                    } else {
+                        changelogTv.setText("");
+                        changelogTv.setVisibility(View.GONE);
                     }
                     dlDiv.setVisibility(View.VISIBLE);
                     dlRow.setVisibility(View.VISIBLE);
@@ -1656,8 +1693,18 @@ public final class UpdatePrompt {
                 trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
                 thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
                 switchThumb.setLayoutParams(thumbLp);
+                row.setContentDescription(title + "，" + (on ? "已开启" : "已关闭"));
             }
         };
+        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setCheckable(true);
+                info.setChecked(state[0]);
+            }
+        });
         refresh.run();
 
         row.setOnClickListener(new View.OnClickListener() {
