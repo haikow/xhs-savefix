@@ -115,6 +115,46 @@ public final class UpdatePrompt {
         return "每次询问";
     }
 
+    private static volatile Boolean sDisabledBadgeEnabled = null;
+
+    static boolean isDisabledBadgeEnabled(Context ctx) {
+        Boolean cached = sDisabledBadgeEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = false;
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    fis.close();
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            sDisabledBadgeEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
+        sDisabledBadgeEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+                fos.close();
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist disabled badge failed: " + t);
+            }
+        }
+        XhsSaveFix.refreshActiveDisabledBadges();
+    }
+
     /** 开源地址与官方电报群(面板里露出) */
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
     private static final String REPO_URL_LSPREPO = "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix";
@@ -1341,7 +1381,82 @@ public final class UpdatePrompt {
         body.addView(modeCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 分组 2：更新与关于
+        // 分组 2：帖子标注
+        body.addView(makeSectionLabel(act, "帖子标注"));
+        LinearLayout badgeCard = makeGroupCard(act);
+        LinearLayout badgeRow = new LinearLayout(act);
+        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        badgeRow.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+        badgeRow.setClickable(true);
+
+        LinearLayout badgeTextCol = new LinearLayout(act);
+        badgeTextCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView badgeTitle = new TextView(act);
+        badgeTitle.setText("显示「⊘禁下载」标签");
+        badgeTitle.setTextSize(15f);
+        badgeTitle.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        badgeTextCol.addView(badgeTitle);
+
+        TextView badgeSub = new TextView(act);
+        badgeSub.setText("在作者关闭下载的帖子时间旁标注（默认关闭）");
+        badgeSub.setTextSize(12.5f);
+        badgeSub.setTextColor(BatchImagePicker.colorTextMuted(act));
+        badgeSub.setPadding(0, dp(act, 2), 0, 0);
+        badgeTextCol.addView(badgeSub);
+
+        badgeRow.addView(badgeTextCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final boolean nightMode = BatchImagePicker.isNightMode(act);
+        final FrameLayout switchTrack = new FrameLayout(act);
+        final GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setCornerRadius(dp(act, 13));
+        switchTrack.setBackground(trackBg);
+
+        final View switchThumb = new View(act);
+        GradientDrawable thumbBg = new GradientDrawable();
+        thumbBg.setShape(GradientDrawable.OVAL);
+        thumbBg.setColor(Color.WHITE);
+        switchThumb.setBackground(thumbBg);
+        final int thumbInset = dp(act, 2);
+        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 22), dp(act, 22));
+        thumbLp.setMargins(thumbInset, 0, thumbInset, 0);
+        switchTrack.addView(switchThumb, thumbLp);
+
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 44), dp(act, 26));
+        trackLp.leftMargin = dp(act, 12);
+        badgeRow.addView(switchTrack, trackLp);
+
+        final Runnable refreshBadgeSwitch = new Runnable() {
+            @Override
+            public void run() {
+                boolean on = isDisabledBadgeEnabled(act);
+                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
+                thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
+                switchThumb.setLayoutParams(thumbLp);
+            }
+        };
+        refreshBadgeSwitch.run();
+
+        badgeRow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean next = !isDisabledBadgeEnabled(act);
+                setDisabledBadgeEnabled(act, next);
+                refreshBadgeSwitch.run();
+                Toast.makeText(act,
+                        next ? "已开启「⊘禁下载」标签" : "已关闭「⊘禁下载」标签",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        badgeCard.addView(badgeRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(badgeCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 分组 3：更新与关于
         body.addView(makeSectionLabel(act, "更新与关于"));
         LinearLayout aboutCard = makeGroupCard(act);
 

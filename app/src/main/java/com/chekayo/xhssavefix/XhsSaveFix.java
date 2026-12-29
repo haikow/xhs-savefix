@@ -2452,6 +2452,29 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    static void refreshActiveDisabledBadges() {
+        final java.util.List<ActiveKittEntry> snapshot;
+        synchronized (sActiveKittViews) {
+            snapshot = new java.util.ArrayList<>(sActiveKittViews);
+        }
+        if (snapshot.isEmpty()) return;
+        BatchSaveProgress.runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < snapshot.size(); i++) {
+                    ActiveKittEntry e = snapshot.get(i);
+                    android.widget.TextView tv = e.tvRef.get();
+                    android.view.ViewGroup parent = e.parentRef.get();
+                    if (tv != null && parent != null) {
+                        try {
+                            updateKittDisabledBadge(tv, parent, 0);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        });
+    }
+
     private static void registerActiveKittView(android.widget.TextView tv, android.view.ViewGroup parent) {
         if (tv == null || parent == null) return;
         synchronized (sActiveKittViews) {
@@ -2774,7 +2797,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.view.View kittView = findKittChild(containerParent);
         String ipText = ipTv == null ? "" : ipTv.getText().toString().trim();
-        boolean disabled = lookupKittDownloadDisabled(timeText, ipText);
+        boolean featureOn = UpdatePrompt.isDisabledBadgeEnabled(timeTv.getContext());
+        boolean disabled = featureOn && lookupKittDownloadDisabled(timeText, ipText);
         android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
         if (!disabled) {
             if (existing != null) existing.setVisibility(android.view.View.GONE);
@@ -3235,6 +3259,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (!lookupDownloadDisabled(j, j2, ip)) return;
 
                             android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            if (!UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())) return;
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
                             String curStr = cur.toString();
