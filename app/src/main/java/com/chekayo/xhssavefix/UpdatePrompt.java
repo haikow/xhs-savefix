@@ -74,37 +74,53 @@ public final class UpdatePrompt {
             "Account", "General", "Privacy", "About"
     };
 
+    private static volatile String sSaveMode = null;
+
     static String getSaveMode(Context ctx) {
+        String cached = sSaveMode;
+        if (cached != null) return cached;
         if (ctx == null) return SAVE_MODE_ASK;
+        String mode = SAVE_MODE_ASK;
+        java.io.FileInputStream fis = null;
         try {
             File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            if (!f.exists()) return SAVE_MODE_ASK;
-            byte[] b = new byte[32];
-            java.io.FileInputStream fis = new java.io.FileInputStream(f);
-            int n = fis.read(b);
-            fis.close();
-            if (n <= 0) return SAVE_MODE_ASK;
-            String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
-            if (SAVE_MODE_RAW.equals(val)) return SAVE_MODE_RAW;
-            if (SAVE_MODE_COMPRESSED.equals(val)) return SAVE_MODE_COMPRESSED;
-            return SAVE_MODE_ASK;
-        } catch (Throwable t) {
-            return SAVE_MODE_ASK;
+            if (f.exists()) {
+                byte[] b = new byte[32];
+                fis = new java.io.FileInputStream(f);
+                int n = fis.read(b);
+                if (n > 0) {
+                    String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
+                    if (SAVE_MODE_RAW.equals(val)) mode = SAVE_MODE_RAW;
+                    else if (SAVE_MODE_COMPRESSED.equals(val)) mode = SAVE_MODE_COMPRESSED;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
         }
+        sSaveMode = mode;
+        return mode;
     }
 
     static void setSaveMode(Context ctx, String mode) {
-        if (ctx == null) return;
         String norm = SAVE_MODE_ASK;
         if (SAVE_MODE_RAW.equalsIgnoreCase(mode)) norm = SAVE_MODE_RAW;
         else if (SAVE_MODE_COMPRESSED.equalsIgnoreCase(mode)) norm = SAVE_MODE_COMPRESSED;
+        sSaveMode = norm;
+        if (ctx == null) return;
+        java.io.FileOutputStream fos = null;
         try {
             File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos = new java.io.FileOutputStream(f);
             fos.write(norm.getBytes("UTF-8"));
-            fos.close();
         } catch (Throwable t) {
             XposedBridge.log(TAG + "persist save mode failed: " + t);
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -122,19 +138,24 @@ public final class UpdatePrompt {
         if (cached != null) return cached.booleanValue();
         boolean val = true;
         if (ctx != null) {
+            java.io.FileInputStream fis = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
                 if (f.exists()) {
                     byte[] b = new byte[16];
-                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    fis = new java.io.FileInputStream(f);
                     int n = fis.read(b);
-                    fis.close();
                     if (n > 0) {
                         String s = new String(b, 0, n, "UTF-8").trim();
                         val = "1".equals(s) || "true".equalsIgnoreCase(s);
                     }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
             sRemoveWatermarkEnabled = Boolean.valueOf(val);
         }
         return val;
@@ -148,13 +169,17 @@ public final class UpdatePrompt {
     static void setRemoveWatermarkEnabled(Context ctx, boolean enabled) {
         sRemoveWatermarkEnabled = Boolean.valueOf(enabled);
         if (ctx != null) {
+            java.io.FileOutputStream fos = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos = new java.io.FileOutputStream(f);
                 fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-                fos.close();
             } catch (Throwable t) {
                 XposedBridge.log(TAG + "persist remove watermark failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -166,19 +191,24 @@ public final class UpdatePrompt {
         if (cached != null) return cached.booleanValue();
         boolean val = false;
         if (ctx != null) {
+            java.io.FileInputStream fis = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
                 if (f.exists()) {
                     byte[] b = new byte[16];
-                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    fis = new java.io.FileInputStream(f);
                     int n = fis.read(b);
-                    fis.close();
                     if (n > 0) {
                         String s = new String(b, 0, n, "UTF-8").trim();
                         val = "1".equals(s) || "true".equalsIgnoreCase(s);
                     }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
             sSkipDuplicateEnabled = Boolean.valueOf(val);
         }
         return val;
@@ -187,13 +217,17 @@ public final class UpdatePrompt {
     static void setSkipDuplicateEnabled(Context ctx, boolean enabled) {
         sSkipDuplicateEnabled = Boolean.valueOf(enabled);
         if (ctx != null) {
+            java.io.FileOutputStream fos = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos = new java.io.FileOutputStream(f);
                 fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-                fos.close();
             } catch (Throwable t) {
                 XposedBridge.log(TAG + "persist skip duplicate failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -205,34 +239,48 @@ public final class UpdatePrompt {
         if (cached != null) return cached.booleanValue();
         boolean val = false;
         if (ctx != null) {
+            java.io.FileInputStream fis = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
                 if (f.exists()) {
                     byte[] b = new byte[16];
-                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    fis = new java.io.FileInputStream(f);
                     int n = fis.read(b);
-                    fis.close();
                     if (n > 0) {
                         String s = new String(b, 0, n, "UTF-8").trim();
                         val = "1".equals(s) || "true".equalsIgnoreCase(s);
                     }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
             sDisabledBadgeEnabled = Boolean.valueOf(val);
         }
         return val;
     }
 
+    static boolean isDisabledBadgeEnabledCached() {
+        Boolean cached = sDisabledBadgeEnabled;
+        return cached == null ? false : cached.booleanValue();
+    }
+
     static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
         sDisabledBadgeEnabled = Boolean.valueOf(enabled);
         if (ctx != null) {
+            java.io.FileOutputStream fos = null;
             try {
                 File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos = new java.io.FileOutputStream(f);
                 fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-                fos.close();
             } catch (Throwable t) {
                 XposedBridge.log(TAG + "persist disabled badge failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
             }
         }
         XhsSaveFix.refreshActiveDisabledBadges();
@@ -791,6 +839,7 @@ public final class UpdatePrompt {
         final View.OnClickListener clickListener = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (!Boolean.TRUE.equals(v.getTag(TAG_SAVEFIX_ROW))) return;
                 Activity cur = getSettingActivity();
                 if (cur != null && !cur.isFinishing()) {
                     showPanel(cur);
@@ -1034,13 +1083,21 @@ public final class UpdatePrompt {
                 if (c.getResponseCode() != 200) {
                     continue;
                 }
-                InputStream is = c.getInputStream();
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-                is.close();
-                String text = new String(bo.toByteArray(), "UTF-8");
+                InputStream is = null;
+                byte[] bodyBytes;
+                try {
+                    is = c.getInputStream();
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+                    bodyBytes = bo.toByteArray();
+                } finally {
+                    if (is != null) {
+                        try { is.close(); } catch (Throwable ignored) {}
+                    }
+                }
+                String text = new String(bodyBytes, "UTF-8");
                 Result parsed = parse(text);
                 if (parsed == null || parsed.versionCode <= 0) continue;
                 okSamples++;
@@ -1091,6 +1148,10 @@ public final class UpdatePrompt {
             }
         } else {
             synchronized (PENDING_CBS) {
+                if (checkingNow) {
+                    if (cb != null) PENDING_CBS.add(cb);
+                    return;
+                }
                 checkingNow = true;
                 lastAttemptAt = now;
             }
@@ -1171,7 +1232,9 @@ public final class UpdatePrompt {
     private static void deliver(Activity act, Result r, boolean banner, CheckCallback cb) {
         LocalVersion local = localVersion(act);
         if (r != null && banner && r.versionCode > local.versionCode
-                && act != null && r.versionCode != dismissed(act)) {
+                && act != null && !act.isFinishing()
+                && !(android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())
+                && r.versionCode != dismissed(act)) {
             showBanner(act, r, local);
         }
         if (cb != null) cb.onResult(r);
@@ -1180,6 +1243,10 @@ public final class UpdatePrompt {
     // ---------- 主页横幅 ----------
 
     private static void showBanner(final Activity act, final Result r, final LocalVersion local) {
+        if (act == null || act.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
         try {
             final ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
             if (content == null) return;
@@ -1238,7 +1305,9 @@ public final class UpdatePrompt {
                 @Override
                 public void run() {
                     try {
-                        if (act.isFinishing() || r.versionCode == dismissed(act)) return;
+                        if (act.isFinishing()
+                                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())
+                                || r.versionCode == dismissed(act)) return;
                         ViewGroup curContent = (ViewGroup) act.findViewById(android.R.id.content);
                         if (curContent == null) return;
                         View curBar = curContent.findViewById(BANNER_ID);

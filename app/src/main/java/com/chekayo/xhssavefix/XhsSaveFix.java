@@ -789,7 +789,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return patchVideoSaveResponse(url, body, response);
         }
 
-        recordDisabledFromApiJson(body);
+        if (UpdatePrompt.isDisabledBadgeEnabledCached()) {
+            recordDisabledFromApiJson(body);
+        }
 
         // 楼中楼子页:has_more=true 时排队下一页(start=本页最后一条子评论id)。
         // 只认自己发起的请求(消费 SELF_PENDING 标记才继续)——宿主 UI 自己翻页的
@@ -959,10 +961,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final ThreadLocal<Boolean> BYPASS_RAW_CDN = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> SUPPRESS_NATIVE_SAVE_UI = new ThreadLocal<>();
+    static final java.util.concurrent.atomic.AtomicInteger sNativeBatchDepth =
+        new java.util.concurrent.atomic.AtomicInteger(0);
     private static volatile long sSuppressNativeSaveUntilMs = 0L;
 
     private static boolean isSuppressingNativeSaveUi() {
         return Boolean.TRUE.equals(SUPPRESS_NATIVE_SAVE_UI.get())
+                || sNativeBatchDepth.get() > 0
                 || System.currentTimeMillis() < sSuppressNativeSaveUntilMs;
     }
     private static final ThreadLocal<Boolean> BYPASS_VIDEO_ALBUM_ASK = new ThreadLocal<>();
@@ -996,9 +1001,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             long cutoff = now - 5L * 60L * 1000L;
             for (int i = 0; i < files.length; i++) {
                 File f = files[i];
-                if (f != null && f.isFile() && f.getName().startsWith("XHS_RAW_")
-                        && f.lastModified() < cutoff) {
-                    LivePhotoMuxer.safeDelete(f);
+                if (f != null && f.isFile() && f.lastModified() < cutoff) {
+                    String n = f.getName();
+                    if (n.startsWith("XHS_RAW_") || n.startsWith("xhs_raw_vid_")
+                            || n.startsWith("xhs_live_") || n.startsWith("xhs_nlive_")) {
+                        LivePhotoMuxer.safeDelete(f);
+                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -1009,7 +1017,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         BatchSaveProgress.postDelayed(new Runnable() {
             @Override
             public void run() {
-                LivePhotoMuxer.safeDelete(f);
+                Thread del = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        LivePhotoMuxer.safeDelete(f);
+                    }
+                }, "xhs-savefix-del");
+                del.setDaemon(true);
+                del.start();
             }
         }, delayMs);
     }
@@ -1081,8 +1096,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             public void run() {
                 try {
                     cleanupStaleRawCache(act.getCacheDir());
-                    String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-                    if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+                    String safeId = makeSafeTokenId(token);
                     final boolean skipDup = saveToGallery && UpdatePrompt.isSkipDuplicateEnabled(act);
 
                     byte[][] outBytes = new byte[1][];
@@ -1097,7 +1111,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         XposedBridge.log("[xhs-savefix] raw-cdn fast-skipped duplicate (4KB): " + safeId
                             + " from " + usedUrl);
                         if (prog != null) {
-                            prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                         }
                         sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
                         final File stubFile = new File(act.getCacheDir(),
@@ -1115,7 +1129,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     XposedBridge.log("[xhs-savefix] raw-cdn fast-dup callback err: " + cbErr);
                                 } finally {
                                     SUPPRESS_NATIVE_SAVE_UI.remove();
-                                    LivePhotoMuxer.safeDelete(stubFile);
+                                    scheduleDeleteFile(stubFile, 3000L);
                                 }
                             }
                         });
@@ -1146,7 +1160,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             XposedBridge.log("[xhs-savefix] raw-cdn skipped duplicate: " + displayName
                                 + " (" + finalBytes.length + "B)");
                             if (prog != null) {
-                                prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
+                                prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                             }
                             sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
                             final File stubFile = new File(act.getCacheDir(),
@@ -1170,6 +1184,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             });
                             return;
                         }
+                        saveBytesToGallery(act, finalBytes, displayName, mime);
                         final File cacheFile = new File(act.getCacheDir(), displayName);
                         FileOutputStream cfos = new FileOutputStream(cacheFile);
                         try {
@@ -1178,7 +1193,6 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } finally {
                             try { cfos.close(); } catch (Throwable ignored) {}
                         }
-                        saveBytesToGallery(act, finalBytes, displayName, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
                         if (prog != null) {
@@ -1219,12 +1233,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         act.runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
+                                boolean invoked = false;
                                 try {
                                     if (origArgs[6] != null) {
                                         XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                        invoked = true;
                                     }
                                 } catch (Throwable cbErr) {
                                     XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                } finally {
+                                    if (!invoked) {
+                                        scheduleDeleteFile(cacheFile, 3000L);
+                                    }
                                 }
                             }
                         });
@@ -1455,7 +1475,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return new java.util.ArrayList<>(ordered);
     }
 
-    private static android.net.Uri saveVideoFileToGallery(android.content.Context ctx, File srcFile,
+    static android.net.Uri saveVideoFileToGallery(android.content.Context ctx, File srcFile,
                                                           String displayName) throws Exception {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             android.content.ContentResolver resolver = ctx.getContentResolver();
@@ -1552,6 +1572,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 long ts = System.currentTimeMillis();
+                cleanupStaleRawCache(appCtx.getCacheDir());
                 File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + ".mp4");
                 try {
                     LivePhotoMuxer.downloadVideoToFile(videoUrls, tmpFile, listener);
@@ -1585,6 +1606,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final Runnable invokeNativeVideo) {
         String mode = UpdatePrompt.getSaveMode(act);
         if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls == null || videoUrls.isEmpty()) {
+            sSuppressNativeSaveUntilMs = 0L;
             invokeNativeVideo.run();
             return;
         }
@@ -1604,6 +1626,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     if (useRaw) {
                         startRawCdnVideoDownload(act, noteId, videoUrls, invokeNativeVideo);
                     } else {
+                        sSuppressNativeSaveUntilMs = 0L;
                         invokeNativeVideo.run();
                     }
                 }
@@ -1694,6 +1717,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             } else {
                                 String mode = UpdatePrompt.getSaveMode(act);
                                 if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls.isEmpty()) {
+                                    sSuppressNativeSaveUntilMs = 0L;
                                     return;
                                 }
                                 param.setResult(null);
@@ -2022,16 +2046,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
                             // 实况照片封面下载(z2==false): 按用户选择走 CDN 原图或原生压缩封面,均不直接单独入相册
                             Boolean liveCoverRaw = LIVE_COVER_USE_RAW.get();
-                            if (liveCoverRaw == null && !Boolean.TRUE.equals(args[8])) {
-                                if (fileId != null && !fileId.isEmpty()) {
-                                    liveCoverRaw = sPendingLiveCoverRaw.remove(fileId);
-                                }
-                                if (liveCoverRaw == null && imageUrl != null && !imageUrl.isEmpty()) {
-                                    liveCoverRaw = sPendingLiveCoverRaw.remove(imageUrl);
+                            if (!Boolean.TRUE.equals(args[8])) {
+                                Boolean removedId = (fileId != null && !fileId.isEmpty())
+                                    ? sPendingLiveCoverRaw.remove(fileId) : null;
+                                Boolean removedUrl = (imageUrl != null && !imageUrl.isEmpty())
+                                    ? sPendingLiveCoverRaw.remove(imageUrl) : null;
+                                if (liveCoverRaw == null) {
+                                    liveCoverRaw = removedId != null ? removedId : removedUrl;
                                 }
                             } else if (liveCoverRaw != null) {
                                 if (fileId != null && !fileId.isEmpty()) sPendingLiveCoverRaw.remove(fileId);
                                 if (imageUrl != null && !imageUrl.isEmpty()) sPendingLiveCoverRaw.remove(imageUrl);
+                            }
+                            if (sPendingLiveCoverRaw.size() > 200) {
+                                sPendingLiveCoverRaw.clear();
                             }
                             if (liveCoverRaw != null) {
                                 if (!liveCoverRaw.booleanValue()) return;
@@ -2144,20 +2172,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static final class NativeSnackbarMirror {
-        BatchSaveProgress.Session session;
-        boolean finished;
-        int lastProgress;
+        volatile BatchSaveProgress.Session session;
+        volatile boolean finished;
+        volatile int lastProgress;
     }
 
-    private static final java.util.WeakHashMap<Object, NativeSnackbarMirror> NATIVE_SNACKBAR_MIRRORS =
+    private static final java.util.WeakHashMap<Object, NativeSnackbarMirror> NATIVE_SNACKBAR_STATES =
         new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field> SNACKBAR_VG_FIELD_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     private static NativeSnackbarMirror getSnackbarMirror(Object snackbarObj) {
-        synchronized (NATIVE_SNACKBAR_MIRRORS) {
-            NativeSnackbarMirror m = NATIVE_SNACKBAR_MIRRORS.get(snackbarObj);
+        synchronized (NATIVE_SNACKBAR_STATES) {
+            NativeSnackbarMirror m = NATIVE_SNACKBAR_STATES.get(snackbarObj);
             if (m == null) {
                 m = new NativeSnackbarMirror();
-                NATIVE_SNACKBAR_MIRRORS.put(snackbarObj, m);
+                NATIVE_SNACKBAR_STATES.put(snackbarObj, m);
             }
             return m;
         }
@@ -2166,25 +2196,41 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static android.app.Activity extractActivityFromSnackbar(Object snackbarObj) {
         if (snackbarObj != null) {
             try {
-                Class<?> c = snackbarObj.getClass();
-                while (c != null && c != Object.class) {
-                    java.lang.reflect.Field[] fs = c.getDeclaredFields();
-                    for (int i = 0; i < fs.length; i++) {
-                        if (android.view.ViewGroup.class.isAssignableFrom(fs[i].getType())) {
-                            fs[i].setAccessible(true);
-                            Object vg = fs[i].get(snackbarObj);
-                            if (vg instanceof android.view.View) {
-                                android.content.Context ctx = ((android.view.View) vg).getContext();
-                                while (ctx instanceof android.content.ContextWrapper) {
-                                    if (ctx instanceof android.app.Activity) {
-                                        return (android.app.Activity) ctx;
+                Class<?> cls = snackbarObj.getClass();
+                java.lang.reflect.Field cachedField = SNACKBAR_VG_FIELD_CACHE.get(cls);
+                if (cachedField != null) {
+                    Object vg = cachedField.get(snackbarObj);
+                    if (vg instanceof android.view.View) {
+                        android.content.Context ctx = ((android.view.View) vg).getContext();
+                        while (ctx instanceof android.content.ContextWrapper) {
+                            if (ctx instanceof android.app.Activity) {
+                                return (android.app.Activity) ctx;
+                            }
+                            ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
+                        }
+                    }
+                } else {
+                    Class<?> c = cls;
+                    while (c != null && c != Object.class) {
+                        java.lang.reflect.Field[] fs = c.getDeclaredFields();
+                        for (int i = 0; i < fs.length; i++) {
+                            if (android.view.ViewGroup.class.isAssignableFrom(fs[i].getType())) {
+                                fs[i].setAccessible(true);
+                                SNACKBAR_VG_FIELD_CACHE.put(cls, fs[i]);
+                                Object vg = fs[i].get(snackbarObj);
+                                if (vg instanceof android.view.View) {
+                                    android.content.Context ctx = ((android.view.View) vg).getContext();
+                                    while (ctx instanceof android.content.ContextWrapper) {
+                                        if (ctx instanceof android.app.Activity) {
+                                            return (android.app.Activity) ctx;
+                                        }
+                                        ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
                                     }
-                                    ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
                                 }
                             }
                         }
+                        c = c.getSuperclass();
                     }
-                    c = c.getSuperclass();
                 }
             } catch (Throwable ignored) {}
         }
@@ -2230,8 +2276,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            m.finished = false;
-                            m.lastProgress = 0;
+                            synchronized (m) {
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
+                                m.finished = false;
+                                m.lastProgress = 0;
+                            }
                         }
                     });
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, "getProgress",
@@ -2239,7 +2291,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            param.setResult(Integer.valueOf(m.lastProgress));
+                            synchronized (m) {
+                                param.setResult(Integer.valueOf(m.lastProgress));
+                            }
                         }
                     });
                 try {
@@ -2264,11 +2318,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (pct < 0) pct = 0;
                             if (pct > 100) pct = 100;
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            m.lastProgress = pct;
-                            if (isSuppressingNativeSaveUi() || m.finished || m.session == null) return;
-                            String title = safeStrField(param.thisObject, "v");
-                            if (title == null || title.isEmpty()) title = "正在保存";
-                            m.session.setStatus(title + " " + pct + "%", pct / 100f);
+                            synchronized (m) {
+                                m.lastProgress = pct;
+                                if (isSuppressingNativeSaveUi() || m.finished) return;
+                                String title = safeStrField(param.thisObject, "v");
+                                if (title == null || title.isEmpty()) title = "正在保存";
+                                if ((m.session == null || m.session.finished.get()) && pct > 0 && pct < 100) {
+                                    m.session = BatchSaveProgress.startNative(
+                                        extractActivityFromSnackbar(param.thisObject), title);
+                                }
+                                if (m.session == null || m.session.finished.get()) return;
+                                m.session.setStatus(title + " " + pct + "%", pct / 100f);
+                            }
                         }
                     });
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, progressSuffixMethod,
@@ -2284,15 +2345,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (pct < 0) pct = 0;
                             if (pct > 100) pct = 100;
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            m.lastProgress = pct;
-                            if (isSuppressingNativeSaveUi() || m.finished || m.session == null) return;
-                            String title = safeStrField(param.thisObject, "v");
-                            if (title == null || title.isEmpty()) title = "正在保存";
-                            String rawSuffix = (param.args.length >= 2 && param.args[1] instanceof String)
-                                ? (String) param.args[1] : null;
-                            String suffix = (rawSuffix != null && !rawSuffix.isEmpty())
-                                ? (" " + rawSuffix) : (" " + pct + "%");
-                            m.session.setStatus(title + suffix, pct / 100f);
+                            synchronized (m) {
+                                m.lastProgress = pct;
+                                if (isSuppressingNativeSaveUi() || m.finished) return;
+                                String title = safeStrField(param.thisObject, "v");
+                                if (title == null || title.isEmpty()) title = "正在保存";
+                                if ((m.session == null || m.session.finished.get()) && pct > 0 && pct < 100) {
+                                    m.session = BatchSaveProgress.startNative(
+                                        extractActivityFromSnackbar(param.thisObject), title);
+                                }
+                                if (m.session == null || m.session.finished.get()) return;
+                                String rawSuffix = (param.args.length >= 2 && param.args[1] instanceof String)
+                                    ? (String) param.args[1] : null;
+                                String suffix = (rawSuffix != null && !rawSuffix.isEmpty())
+                                    ? (" " + rawSuffix) : (" " + pct + "%");
+                                m.session.setStatus(title + suffix, pct / 100f);
+                            }
                         }
                     });
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, successMethod,
@@ -2301,23 +2369,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             param.setResult(null);
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            m.finished = true;
-                            m.lastProgress = 100;
-                            if (isSuppressingNativeSaveUi()) {
-                                if (m.session != null && !m.session.finished) {
-                                    m.session.cancelSilent();
+                            synchronized (m) {
+                                m.finished = true;
+                                m.lastProgress = 100;
+                                if (isSuppressingNativeSaveUi()) {
+                                    if (m.session != null && !m.session.finished.get()) {
+                                        m.session.cancelSilent();
+                                    }
+                                    m.session = null;
+                                    return;
                                 }
-                                m.session = null;
-                                return;
-                            }
-                            String title = safeStrField(param.thisObject, "w");
-                            if (title == null || title.isEmpty()) title = "保存成功";
-                            if (m.session != null && !m.session.finished) {
-                                m.session.finishSingle(true, title);
-                                m.session = null;
-                            } else {
-                                BatchSaveProgress.showTransient(
-                                    extractActivityFromSnackbar(param.thisObject), true, title);
+                                String title = safeStrField(param.thisObject, "w");
+                                if (title == null || title.isEmpty()) title = "保存成功";
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.finishSingle(true, title);
+                                    m.session = null;
+                                } else {
+                                    BatchSaveProgress.showTransient(
+                                        extractActivityFromSnackbar(param.thisObject), true, title);
+                                }
                             }
                         }
                     });
@@ -2326,10 +2396,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             param.setResult(null);
-                            if (isSuppressingNativeSaveUi()) return;
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            if (m.finished) return;
-                            if (m.session == null || m.session.finished) {
+                            synchronized (m) {
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
+                                m.finished = false;
+                                m.lastProgress = 0;
+                                if (isSuppressingNativeSaveUi()) return;
                                 String title = safeStrField(param.thisObject, "v");
                                 m.session = BatchSaveProgress.startNative(
                                     extractActivityFromSnackbar(param.thisObject), title);
@@ -2342,10 +2417,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             param.setResult(null);
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
-                            if (m.session != null && !m.session.finished) {
-                                m.session.cancelSilent();
+                            synchronized (m) {
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
+                                m.finished = false;
                             }
-                            m.session = null;
                         }
                     });
                 XposedBridge.log("[xhs-savefix] hooked " + clsName
@@ -2413,18 +2491,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
-                                String msg = param.args[0].toString().trim();
-                                if ("保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg)) {
+                                String rawMsg = param.args[0].toString().trim();
+                                String msg = rawMsg.replaceAll("[！。!.]+$", "");
+                                boolean isOk = "保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg);
+                                boolean isErr = "保存失败".equals(msg) || "图片保存失败".equals(msg)
+                                        || "视频保存失败".equals(msg) || "下载失败".equals(msg);
+                                if (isOk || isErr) {
+                                    android.app.Activity curAct = BatchSaveProgress.getCurrentActivityOr(null);
+                                    if (curAct == null) return;
                                     param.setResult(null);
                                     if (!isSuppressingNativeSaveUi()) {
-                                        BatchSaveProgress.showTransient(null, true, msg);
-                                    }
-                                } else if ("保存失败".equals(msg) || "图片保存失败".equals(msg)
-                                        || "视频保存失败".equals(msg) || "下载失败".equals(msg)) {
-                                    param.setResult(null);
-                                    if (!isSuppressingNativeSaveUi()) {
-                                        BatchSaveProgress.showTransient(null, false,
-                                            msg + "\n请检查网络或权限后重试");
+                                        BatchSaveProgress.showTransient(
+                                            curAct, isOk, isOk ? msg : (msg + "\n请检查网络或权限后重试"));
                                     }
                                 }
                             }
@@ -2633,6 +2711,24 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return true;
     }
 
+    private static String makeSafeTokenId(String token) {
+        if (token == null || token.isEmpty()) return "";
+        String safe = token.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safe.length() > 70) {
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            try {
+                crc.update(token.getBytes("UTF-8"));
+            } catch (Throwable ignored) {}
+            safe = safe.substring(0, 61) + "_"
+                + String.format(java.util.Locale.US, "%08x", Long.valueOf(crc.getValue()));
+        }
+        return safe;
+    }
+
+    private static String escapeLike(String s) {
+        return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
     /**
      * 快速预检：复用单次 GET 请求的前 4KB 字节与 MediaStore 中已保存的同名 XHS_RAW_* 文件比对，
      * 命中则立即中止后续下载（节省 99%+ 流量）。任意异常均安全降级返回 false。
@@ -2651,27 +2747,30 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
             String selection = android.os.Build.VERSION.SDK_INT >= 29
                 ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
-                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\' AND "
                     + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
                 : (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
-                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?");
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\'");
             String[] selectionArgs = new String[]{
                 String.valueOf(contentLen),
-                "XHS_RAW_%_" + safeId + ".%"
+                "XHS\\_RAW\\_%\\_" + escapeLike(safeId) + ".%"
             };
             String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
             cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
             if (cursor == null) return false;
             int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
             int scanned = 0;
-            while (idCol >= 0 && scanned < MAX_DUP_SCAN && cursor.moveToNext()) {
-                scanned++;
+            int rowCount = 0;
+            while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                rowCount++;
                 long id = cursor.getLong(idCol);
                 android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
                 java.io.InputStream is = null;
                 try {
                     is = resolver.openInputStream(itemUri);
-                    if (is != null && hasPrefixMatch(is, prefix, prefixLen)) {
+                    if (is == null) continue;
+                    scanned++;
+                    if (hasPrefixMatch(is, prefix, prefixLen)) {
                         return true;
                     }
                 } catch (Throwable ignored) {
@@ -2744,14 +2843,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             if (cursor != null) {
                 int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
                 int scanned = 0;
-                while (idCol >= 0 && scanned < MAX_DUP_SCAN && cursor.moveToNext()) {
-                    scanned++;
+                int rowCount = 0;
+                while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                    rowCount++;
                     long id = cursor.getLong(idCol);
                     android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
                     java.io.InputStream is = null;
                     try {
                         is = resolver.openInputStream(itemUri);
                         if (is == null) continue;
+                        scanned++;
                         if (streamMatchesTarget(is, targetBytes, targetHashHolder)) {
                             return true;
                         }
@@ -2820,8 +2921,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         String[] fmt = detectImageFormat(bytes, contentType);
         String ext = fmt[0];
         String mime = fmt[1];
-        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+        String safeId = makeSafeTokenId(token);
         String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
         saveBytesToGallery(ctx, bytes, displayName, mime);
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
@@ -2833,8 +2933,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
                                              BatchSaveProgress.ProgressListener listener,
                                              boolean skipDuplicate) throws Exception {
-        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+        String safeId = makeSafeTokenId(token);
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
         byte[][] outSha256 = skipDuplicate ? new byte[1][] : null;
@@ -2933,6 +3032,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 }
                 long contentLen = android.os.Build.VERSION.SDK_INT >= 24
                     ? conn.getContentLengthLong() : conn.getContentLength();
+                if (contentLen > MAX_RAW_IMAGE_BYTES) {
+                    throw new java.io.IOException("image too large (>" + MAX_RAW_IMAGE_BYTES + "B)");
+                }
                 String ct = conn.getContentType();
                 is = conn.getInputStream();
                 byte[] buf = new byte[16384];
@@ -2999,6 +3101,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 return;
             } catch (Exception e) {
                 lastErr = e;
+                if (e.getMessage() != null && e.getMessage().startsWith("image too large")) {
+                    break;
+                }
             } finally {
                 if (is != null) {
                     try { is.close(); } catch (Throwable ignored) {}
@@ -3518,7 +3623,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         synchronized (sActiveKittViews) {
             snapshot = new java.util.ArrayList<>(sActiveKittViews);
         }
-        if (!snapshot.isEmpty()) {
+        final java.util.List<ActiveTimeSwitchEntry> tsSnapshot;
+        synchronized (sActiveTimeSwitchViews) {
+            tsSnapshot = new java.util.ArrayList<>(sActiveTimeSwitchViews);
+        }
+        if (!snapshot.isEmpty() || !tsSnapshot.isEmpty()) {
             BatchSaveProgress.runOnMain(new Runnable() {
                 @Override
                 public void run() {
@@ -3529,6 +3638,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         if (tv != null && parent != null) {
                             try {
                                 updateKittDisabledBadge(tv, parent, 0);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    for (int i = 0; i < tsSnapshot.size(); i++) {
+                        ActiveTimeSwitchEntry e = tsSnapshot.get(i);
+                        android.widget.TextView tv = e.tvRef.get();
+                        if (tv != null) {
+                            try {
+                                applyTimeSwitchBadge(tv, e.origText, e.j, e.j2, e.ip);
                             } catch (Throwable ignored) {}
                         }
                     }
@@ -3656,11 +3774,31 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return false;
     }
 
+    private static final java.util.regex.Pattern P_REL_NUM = java.util.regex.Pattern.compile("(\\d+)");
+    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_YMD = new ThreadLocal<java.text.SimpleDateFormat>() {
+        @Override protected java.text.SimpleDateFormat initialValue() {
+            return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA);
+        }
+    };
+    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_MD = new ThreadLocal<java.text.SimpleDateFormat>() {
+        @Override protected java.text.SimpleDateFormat initialValue() {
+            return new java.text.SimpleDateFormat("MM-dd", java.util.Locale.CHINA);
+        }
+    };
+    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_HM = new ThreadLocal<java.text.SimpleDateFormat>() {
+        @Override protected java.text.SimpleDateFormat initialValue() {
+            return new java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA);
+        }
+    };
+
     private static String formatEpoch(long sec, String pattern) {
         if (sec <= 0L) return "";
         try {
-            return new java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)
-                .format(new java.util.Date(sec * 1000L));
+            java.text.SimpleDateFormat fmt = "yyyy-MM-dd".equals(pattern) ? TL_FMT_YMD.get()
+                : ("MM-dd".equals(pattern) ? TL_FMT_MD.get()
+                    : ("HH:mm".equals(pattern) ? TL_FMT_HM.get()
+                        : new java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)));
+            return fmt.format(new java.util.Date(sec * 1000L));
         } catch (Throwable ignored) {
             return "";
         }
@@ -3726,7 +3864,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 maxDiff = 900L;
             } else {
                 long n = 1L;
-                java.util.regex.Matcher num = java.util.regex.Pattern.compile("(\\d+)").matcher(timeText);
+                java.util.regex.Matcher num = P_REL_NUM.matcher(timeText);
                 if (num.find()) {
                     try { n = Math.max(1L, Long.parseLong(num.group(1))); } catch (Throwable ignored) {}
                 }
@@ -3755,8 +3893,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
         Object nf = getCurrentNoteFeed();
         if (nf != null && isAuthorDownloadDisabled(nf)) {
+            long nfT = 0L;
+            long nfU = 0L;
+            try {
+                Object v = XposedHelpers.getObjectField(nf, "time");
+                if (v instanceof Number) {
+                    long raw = ((Number) v).longValue();
+                    nfT = raw > 100000000000L ? (raw / 1000L) : raw;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                Object v = XposedHelpers.getObjectField(nf, "lastUpdateTime");
+                if (v instanceof Number) {
+                    long raw = ((Number) v).longValue();
+                    nfU = raw > 100000000000L ? (raw / 1000L) : raw;
+                }
+            } catch (Throwable ignored) {}
             String nfIp = safeStrField(nf, "ipLocation");
-            if (ipMatches(ipText, nfIp)) {
+            DisabledNoteRecord nfRec = new DisabledNoteRecord(nfT, nfU, nfIp == null ? "" : nfIp.trim(), true);
+            if (matchesTimeAndIp(nfRec, timeText, ipText)) {
                 return true;
             }
         }
@@ -3962,7 +4117,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return;
         }
 
-        if (timeTv.getWidth() == 0) {
+        if (timeTv.getWidth() == 0 || timeTv.isLayoutRequested()) {
             if (retryCount < 2) {
                 timeTv.postDelayed(new Runnable() {
                     @Override
@@ -3973,7 +4128,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                 }, retryCount == 0 ? 100L : 250L);
             }
-            return;
+            if (timeTv.getWidth() == 0) return;
         }
 
         if (timeOff == null) return;
@@ -3982,8 +4137,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             rightOff = timeOff;
             rightmostView = timeTv;
         }
-        int[] inKitt = (kittView != null) ? relativeOffset(timeTv, kittView) : null;
-        int baseTimeTop = (inKitt != null) ? (getOrigKittTopMargin(kittView) + inKitt[1]) : timeOff[1];
+        int curTopMargin = 0;
+        if (kittView != null && kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
+            curTopMargin = ((android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams()).topMargin;
+        }
+        int extraTop = kittView != null ? Math.max(0, curTopMargin - getOrigKittTopMargin(kittView)) : 0;
+        int baseTimeTop = timeOff[1] - extraTop;
 
         android.content.Context ctx = timeTv.getContext();
         android.widget.TextView badge;
@@ -4275,6 +4434,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return Math.round(ts * (trailingSpace ? 1.12f : 0.92f));
         }
 
+        private final android.graphics.Paint iconPaint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+
         @Override
         public void draw(android.graphics.Canvas canvas, CharSequence text, int start, int end,
                          float x, int top, int y, int bottom, android.graphics.Paint paint) {
@@ -4286,14 +4448,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             float cy = y + (fm.ascent + fm.descent) / 2f;
             float cx = x + dia / 2f;
 
-            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-            p.setColor(paint.getColor());
-            p.setStyle(android.graphics.Paint.Style.STROKE);
-            p.setStrokeWidth(stroke);
-            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-            canvas.drawCircle(cx, cy, r, p);
+            iconPaint.setColor(paint.getColor());
+            iconPaint.setStyle(android.graphics.Paint.Style.STROKE);
+            iconPaint.setStrokeWidth(stroke);
+            iconPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            canvas.drawCircle(cx, cy, r, iconPaint);
             float d = r * 0.707f;
-            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, p);
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, iconPaint);
         }
     }
 

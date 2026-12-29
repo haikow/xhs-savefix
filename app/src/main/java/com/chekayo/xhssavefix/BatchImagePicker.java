@@ -897,6 +897,7 @@ public final class BatchImagePicker {
         }
         for (String u : urls) {
             HttpURLConnection conn = null;
+            InputStream is = null;
             try {
                 conn = (HttpURLConnection) new URL(u).openConnection();
                 conn.setRequestMethod("GET");
@@ -905,7 +906,7 @@ public final class BatchImagePicker {
                 conn.setReadTimeout(10000);
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                 if (conn.getResponseCode() != 200) continue;
-                InputStream is = conn.getInputStream();
+                is = conn.getInputStream();
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 int n;
@@ -916,6 +917,7 @@ public final class BatchImagePicker {
                     bo.write(buf, 0, n);
                 }
                 is.close();
+                is = null;
                 byte[] data = bo.toByteArray();
                 if (data.length < 64) continue;
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -931,6 +933,9 @@ public final class BatchImagePicker {
                 if (bmp != null) return bmp;
             } catch (Throwable ignored) {
             } finally {
+                if (is != null) {
+                    try { is.close(); } catch (Throwable ignored) {}
+                }
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
@@ -953,11 +958,15 @@ public final class BatchImagePicker {
         if (item.isLivePhoto()) {
             File coverFile = null;
             File videoFile = null;
+            byte[] downloadedRaw = null;
+            String downloadedCt = null;
             try {
                 byte[][] outBytes = new byte[1][];
                 String[] outMeta = new String[2];
                 XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta, listener);
-                byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(outBytes[0]);
+                downloadedRaw = outBytes[0];
+                downloadedCt = outMeta[0];
+                byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(downloadedRaw);
                 long ts = System.currentTimeMillis();
                 int seq = TEMP_FILE_SEQ.getAndIncrement();
                 coverFile = new File(appCtx.getCacheDir(), "xhs_live_cov_" + ts + "_" + seq + "_" + item.index + ".jpg");
@@ -966,7 +975,7 @@ public final class BatchImagePicker {
                     cfos.write(jpegBytes);
                     cfos.flush();
                 } finally {
-                    cfos.close();
+                    try { cfos.close(); } catch (Throwable ignored) {}
                 }
                 videoFile = new File(appCtx.getCacheDir(), "xhs_live_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
                 LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile, listener);
@@ -977,10 +986,22 @@ public final class BatchImagePicker {
                 int res = LivePhotoMuxer.saveLivePhoto(appCtx, optAct, appCl, coverFile, videoFile, baseName);
                 if (res == LivePhotoMuxer.SAVE_LIVE_OK) return 2;
                 if (res == LivePhotoMuxer.SAVE_COVER_ONLY) return 1;
+                if (downloadedRaw != null && downloadedRaw.length > 0) {
+                    String[] fmt = XhsSaveFix.detectImageFormat(downloadedRaw, downloadedCt);
+                    XhsSaveFix.saveBytesToGallery(appCtx, downloadedRaw,
+                            "XHS_RAW_LIVE_COV_" + ts + "_" + item.index + fmt[0], fmt[1]);
+                    return 1;
+                }
             } catch (Throwable err) {
                 XposedBridge.log(TAG + "raw live item " + item.index + " failed (" + err + "), fallback static raw");
                 try {
-                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
+                    if (downloadedRaw != null && downloadedRaw.length > 0) {
+                        String[] fmt = XhsSaveFix.detectImageFormat(downloadedRaw, downloadedCt);
+                        XhsSaveFix.saveBytesToGallery(appCtx, downloadedRaw,
+                                "XHS_RAW_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + fmt[0], fmt[1]);
+                    } else {
+                        XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
+                    }
                     return 1;
                 } catch (Throwable err2) {
                     XposedBridge.log(TAG + "raw live cover fallback failed: " + err2);
@@ -1042,7 +1063,7 @@ public final class BatchImagePicker {
                 }
                 if (singleMode) {
                     if (skipped > 0) {
-                        prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
+                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                     } else if (ok > 0) {
                         String msg = liveOk > 0
                                 ? "已保存实况照片"
@@ -1103,16 +1124,19 @@ public final class BatchImagePicker {
         final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩JPG", total);
         final int[] ok = {0};
         final int[] liveOk = {0};
-        runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, prog);
+        final int[] skipped = {0};
+        XhsSaveFix.sNativeBatchDepth.incrementAndGet();
+        runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped, prog);
     }
 
     private static void runNextNative(final Context appCtx, final Activity seedAct,
                                       final ClassLoader appCl, final List<ImgItem> selected,
                                       final int idx, final int[] ok, final int[] liveOk,
-                                      final BatchSaveProgress.Session prog) {
+                                      final int[] skipped, final BatchSaveProgress.Session prog) {
         final int total = selected.size();
         if (idx >= total) {
-            prog.finish(ok[0], liveOk[0]);
+            XhsSaveFix.sNativeBatchDepth.decrementAndGet();
+            prog.finish(ok[0], liveOk[0], skipped[0]);
             return;
         }
         final ImgItem item = selected.get(idx);
@@ -1127,7 +1151,7 @@ public final class BatchImagePicker {
                         if (advanced[0]) return;
                         advanced[0] = true;
                         prog.step(idx + 1, ok[0]);
-                        runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, prog);
+                        runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog);
                     }
                 });
             }
@@ -1135,8 +1159,12 @@ public final class BatchImagePicker {
         final FileCallback onOk = new FileCallback() {
             @Override
             public void onSaved(final File coverFile) {
-                if (!isLive || coverFile == null || !coverFile.isFile()) {
+                if (!isLive) {
                     ok[0]++;
+                    advance.run();
+                    return;
+                }
+                if (coverFile == null || !coverFile.isFile()) {
                     advance.run();
                     return;
                 }
@@ -1149,6 +1177,7 @@ public final class BatchImagePicker {
                             long ts = System.currentTimeMillis();
                             int seq = TEMP_FILE_SEQ.getAndIncrement();
                             videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
+                            // Note: XHS 9.60.1 pw9.j.f(String, boolean) is presenter-DI bound, so motion video always uses item.liveVideoUrls.
                             LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
                             String baseName = "XHS_LIVE_" + ts + "_" + item.index;
                             res = LivePhotoMuxer.saveLivePhoto(
@@ -1201,8 +1230,12 @@ public final class BatchImagePicker {
                             @Override
                             public void run() {
                                 int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
-                                if (r > 0) ok[0]++;
-                                if (r == 2) liveOk[0]++;
+                                if (r == 3) {
+                                    skipped[0]++;
+                                } else if (r > 0) {
+                                    ok[0]++;
+                                    if (r == 2) liveOk[0]++;
+                                }
                                 advance.run();
                             }
                         }, "xhs-savefix-nfb");

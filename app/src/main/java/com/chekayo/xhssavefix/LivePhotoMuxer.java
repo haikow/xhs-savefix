@@ -50,6 +50,7 @@ public final class LivePhotoMuxer {
 
     private static final String TAG = "[xhs-savefix] ";
     private static final long MAX_VIDEO_BYTES = 250L * 1024 * 1024;
+    private static final long MAX_MEM_READ_BYTES = 64L * 1024 * 1024;
 
     private LivePhotoMuxer() {}
 
@@ -71,7 +72,17 @@ public final class LivePhotoMuxer {
         if (rawBytes == null || rawBytes.length == 0) {
             throw new IOException("empty cover image bytes");
         }
-        Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, bounds);
+        int sample = 1;
+        long pixels = (long) Math.max(0, bounds.outWidth) * (long) Math.max(0, bounds.outHeight);
+        while (pixels > 0L && (pixels / ((long) sample * sample)) > 25000000L) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, opts);
         if (bmp == null) {
             throw new IOException("failed to decode non-JPEG cover image");
         }
@@ -117,11 +128,14 @@ public final class LivePhotoMuxer {
                 }
                 long contentLen = android.os.Build.VERSION.SDK_INT >= 24
                         ? conn.getContentLengthLong() : conn.getContentLength();
+                if (contentLen > MAX_VIDEO_BYTES) {
+                    throw new IOException("video too large (>" + MAX_VIDEO_BYTES + "B)");
+                }
                 File parent = dst.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
                 is = conn.getInputStream();
                 fos = new FileOutputStream(dst);
-                byte[] buf = new byte[16384];
+                byte[] buf = new byte[65536];
                 long total = 0L;
                 int n;
                 if (listener != null) listener.onProgress(0L, contentLen);
@@ -147,6 +161,9 @@ public final class LivePhotoMuxer {
             } catch (Exception e) {
                 lastErr = e;
                 safeDelete(dst);
+                if (e.getMessage() != null && e.getMessage().startsWith("video too large")) {
+                    break;
+                }
             } finally {
                 if (is != null) {
                     try { is.close(); } catch (Throwable ignored) {}
@@ -415,20 +432,18 @@ public final class LivePhotoMuxer {
             }
         }
 
-        // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP
+        // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP（流式写入避免 MP4 OOM）
         try {
             byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
-            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            byte[] combined = buildMotionPhotoBytes(jpegBytes, mp4Bytes);
             String fileName = "MVIMG_" + safeBase + ".jpg";
-            XhsSaveFix.saveBytesToGallery(appCtx, combined, fileName, "image/jpeg");
+            saveMotionPhotoStreaming(appCtx, jpegBytes, mp4VideoFile, fileName);
             XposedBridge.log(TAG + "livephoto muxed via standard MotionPhoto XMP: " + fileName);
             return SAVE_LIVE_OK;
         } catch (Throwable t) {
             XposedBridge.log(TAG + "MotionPhoto XMP fallback err: " + t);
         }
 
-        // Tier 3: 封面与视频分别入相册兜底（独立捕获，避免封面已入相册却返回失败导致重复保存）
+        // Tier 3: 封面与视频分别入相册兜底（独立捕获，视频流式写入）
         Uri coverUri = null;
         Uri videoUri = null;
         try {
@@ -438,8 +453,7 @@ public final class LivePhotoMuxer {
             XposedBridge.log(TAG + "livephoto separate cover save err: " + t);
         }
         try {
-            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            videoUri = XhsSaveFix.saveBytesToGallery(appCtx, mp4Bytes, safeBase + ".mp4", "video/mp4");
+            videoUri = XhsSaveFix.saveVideoFileToGallery(appCtx, mp4VideoFile, safeBase + ".mp4");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "livephoto separate video save err: " + t);
         }
@@ -468,14 +482,17 @@ public final class LivePhotoMuxer {
             Object supported = vlp.getClass().getMethod("isDeviceSupportLivePhoto").invoke(vlp);
             if (!Boolean.TRUE.equals(supported)) return false;
 
-            File dcim = new File("/storage/emulated/0/DCIM/");
+            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (dcim == null) dcim = new File("/storage/emulated/0/DCIM/");
             if (!dcim.exists()) dcim.mkdirs();
+            String dcimPath = dcim.getAbsolutePath();
+            if (!dcimPath.endsWith("/")) dcimPath += "/";
 
             imgIn = new FileInputStream(jpegCoverFile);
             vidIn = new FileInputStream(mp4VideoFile);
             Method encode = vlp.getClass().getMethod("encode",
                     String.class, String.class, InputStream.class, InputStream.class);
-            Object rc = encode.invoke(vlp, "/storage/emulated/0/DCIM/", baseName, imgIn, vidIn);
+            Object rc = encode.invoke(vlp, dcimPath, baseName, imgIn, vidIn);
             if (rc instanceof Integer && ((Integer) rc).intValue() == 0) {
                 XposedBridge.log(TAG + "livephoto muxed via VivoLivePhoto: " + baseName);
                 return true;
@@ -496,26 +513,38 @@ public final class LivePhotoMuxer {
 
     private static boolean trySaveXiaomi(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
+        File outFile = null;
+        boolean useCache = Build.VERSION.SDK_INT >= 29;
         try {
             Class<?> cls = appCl.loadClass("com.xiaomi.livephoto.MiLivePhotoTools");
             Object supported = cls.getMethod("isDeviceSupportLivePhoto").invoke(null);
             if (!Boolean.TRUE.equals(supported)) return false;
-            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
-            if (!dcim.exists()) dcim.mkdirs();
-            File outFile = new File(dcim, baseName + ".jpg");
+            File outDir = useCache
+                    ? ctx.getCacheDir()
+                    : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (outDir == null) outDir = new File("/storage/emulated/0/DCIM/");
+            if (!outDir.exists()) outDir.mkdirs();
+            outFile = new File(outDir, baseName + ".jpg");
             Method mux = cls.getMethod("muxLivephoto",
                     Context.class, String.class, String.class, long.class, String.class);
             Object ok = mux.invoke(null, ctx.getApplicationContext(),
                     jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath(),
                     Long.valueOf(0L), outFile.getAbsolutePath());
             if (Boolean.TRUE.equals(ok) && outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(ctx, outFile);
+                if (useCache) {
+                    saveFileToGalleryStream(ctx, outFile, baseName + ".jpg", "image/jpeg");
+                } else {
+                    scanMediaFile(ctx, outFile);
+                }
                 XposedBridge.log(TAG + "livephoto muxed via MiLivePhotoTools: " + outFile.getName());
                 return true;
             }
             safeDelete(outFile);
         } catch (Throwable t) {
+            safeDelete(outFile);
             XposedBridge.log(TAG + "MiLivePhotoTools err: " + t);
+        } finally {
+            if (useCache) safeDelete(outFile);
         }
         return false;
     }
@@ -523,13 +552,18 @@ public final class LivePhotoMuxer {
     private static boolean trySaveHuawei(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
         FileOutputStream fos = null;
+        File outFile = null;
+        boolean useCache = Build.VERSION.SDK_INT >= 29;
         try {
             Class<?> cls = appCl.loadClass("com.huawei.camerakit.livephotosdk.LivePhotoUtils");
             Object supported = cls.getMethod("isDeviceSupportLivePhoto", Context.class).invoke(null, ctx);
             if (!Boolean.TRUE.equals(supported)) return false;
-            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
-            if (!dcim.exists()) dcim.mkdirs();
-            File outFile = new File(dcim, baseName + ".jpg");
+            File outDir = useCache
+                    ? ctx.getCacheDir()
+                    : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (outDir == null) outDir = new File("/storage/emulated/0/DCIM/");
+            if (!outDir.exists()) outDir.mkdirs();
+            outFile = new File(outDir, baseName + ".jpg");
             fos = new FileOutputStream(outFile);
             Method save = cls.getMethod("saveLivePhoto",
                     Context.class, FileOutputStream.class, String.class, String.class);
@@ -539,16 +573,23 @@ public final class LivePhotoMuxer {
             fos.close();
             fos = null;
             if (outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(ctx, outFile);
+                if (useCache) {
+                    saveFileToGalleryStream(ctx, outFile, baseName + ".jpg", "image/jpeg");
+                } else {
+                    scanMediaFile(ctx, outFile);
+                }
                 XposedBridge.log(TAG + "livephoto muxed via Huawei LivePhotoUtils: " + outFile.getName());
                 return true;
             }
+            safeDelete(outFile);
         } catch (Throwable t) {
+            safeDelete(outFile);
             XposedBridge.log(TAG + "Huawei LivePhotoUtils err: " + t);
         } finally {
             if (fos != null) {
                 try { fos.close(); } catch (Throwable ignored) {}
             }
+            if (useCache) safeDelete(outFile);
         }
         return false;
     }
@@ -596,6 +637,161 @@ public final class LivePhotoMuxer {
             XposedBridge.log(TAG + "MiniToolLivePhotoSaveService err: " + t);
         }
         return false;
+    }
+
+    private static void saveMotionPhotoStreaming(Context ctx, byte[] jpegBytes,
+                                                 File mp4VideoFile, String displayName) throws IOException {
+        if (!isJpeg(jpegBytes)) {
+            throw new IOException("cover is not a valid JPEG");
+        }
+        long mp4Len = mp4VideoFile.length();
+        String xmp =
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">\n"
+                + "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+                + "    <rdf:Description rdf:about=\"\"\n"
+                + "        xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\"\n"
+                + "        xmlns:Camera=\"http://ns.google.com/photos/1.0/camera/\"\n"
+                + "        xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
+                + "        xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
+                + "        GCamera:MicroVideo=\"1\"\n"
+                + "        GCamera:MicroVideoVersion=\"1\"\n"
+                + "        GCamera:MicroVideoOffset=\"" + mp4Len + "\"\n"
+                + "        GCamera:MicroVideoPresentationTimestampUs=\"-1\"\n"
+                + "        Camera:MotionPhoto=\"1\"\n"
+                + "        Camera:MotionPhotoVersion=\"1\"\n"
+                + "        Camera:MotionPhotoPresentationTimestampUs=\"-1\">\n"
+                + "      <Container:Directory>\n"
+                + "        <rdf:Seq>\n"
+                + "          <rdf:li rdf:parseType=\"Resource\">\n"
+                + "            <Container:Item\n"
+                + "                Item:Mime=\"image/jpeg\"\n"
+                + "                Item:Semantic=\"Primary\"\n"
+                + "                Item:Length=\"0\"\n"
+                + "                Item:Padding=\"0\"/>\n"
+                + "          </rdf:li>\n"
+                + "          <rdf:li rdf:parseType=\"Resource\">\n"
+                + "            <Container:Item\n"
+                + "                Item:Mime=\"video/mp4\"\n"
+                + "                Item:Semantic=\"MotionPhoto\"\n"
+                + "                Item:Length=\"" + mp4Len + "\"\n"
+                + "                Item:Padding=\"0\"/>\n"
+                + "          </rdf:li>\n"
+                + "        </rdf:Seq>\n"
+                + "      </Container:Directory>\n"
+                + "    </rdf:Description>\n"
+                + "  </rdf:RDF>\n"
+                + "</x:xmpmeta>";
+        byte[] header = "http://ns.adobe.com/xap/1.0/\0".getBytes(StandardCharsets.US_ASCII);
+        byte[] xmpBytes = xmp.getBytes(StandardCharsets.UTF_8);
+        int app1Len = header.length + xmpBytes.length + 2;
+        if (app1Len > 0xFFFF) {
+            throw new IOException("XMP APP1 segment too large: " + app1Len);
+        }
+        java.io.OutputStream os = null;
+        FileInputStream mp4In = null;
+        android.net.Uri pendingUri = null;
+        File legacyDst = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentResolver resolver = ctx.getContentResolver();
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/");
+                cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+                pendingUri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (pendingUri == null) throw new IOException("MediaStore insert returned null");
+                os = resolver.openOutputStream(pendingUri);
+                if (os == null) throw new IOException("openOutputStream returned null");
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+                if (dir == null) dir = new File("/storage/emulated/0/DCIM/");
+                if (!dir.exists()) dir.mkdirs();
+                legacyDst = new File(dir, displayName);
+                os = new FileOutputStream(legacyDst);
+            }
+            os.write(0xFF);
+            os.write(0xD8);
+            os.write(0xFF);
+            os.write(0xE1);
+            os.write((app1Len >> 8) & 0xFF);
+            os.write(app1Len & 0xFF);
+            os.write(header);
+            os.write(xmpBytes);
+            os.write(jpegBytes, 2, jpegBytes.length - 2);
+            mp4In = new FileInputStream(mp4VideoFile);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = mp4In.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+            os.close();
+            os = null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                ctx.getContentResolver().update(pendingUri, done, null, null);
+                pendingUri = null;
+            } else if (legacyDst != null) {
+                scanMediaFile(ctx, legacyDst);
+                legacyDst = null;
+            }
+        } finally {
+            if (mp4In != null) {
+                try { mp4In.close(); } catch (Throwable ignored) {}
+            }
+            if (os != null) {
+                try { os.close(); } catch (Throwable ignored) {}
+            }
+            if (pendingUri != null) {
+                XhsSaveFix.deleteGalleryUri(ctx, pendingUri);
+            }
+            if (legacyDst != null) {
+                safeDelete(legacyDst);
+            }
+        }
+    }
+
+    private static void saveFileToGalleryStream(Context ctx, File src, String displayName, String mime) throws IOException {
+        android.content.ContentResolver resolver = ctx.getContentResolver();
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+        cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+        cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/");
+        cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new IOException("MediaStore insert returned null");
+        FileInputStream fis = null;
+        java.io.OutputStream os = null;
+        boolean committed = false;
+        try {
+            os = resolver.openOutputStream(uri);
+            if (os == null) throw new IOException("openOutputStream returned null");
+            fis = new FileInputStream(src);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+            os.close();
+            os = null;
+            android.content.ContentValues done = new android.content.ContentValues();
+            done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            committed = true;
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
+            if (os != null) {
+                try { os.close(); } catch (Throwable ignored) {}
+            }
+            if (!committed) {
+                XhsSaveFix.deleteGalleryUri(ctx, uri);
+            }
+        }
     }
 
     /**
@@ -670,12 +866,21 @@ public final class LivePhotoMuxer {
     }
 
     static byte[] readAllBytes(File f) throws IOException {
+        long len = f.length();
+        if (len > MAX_MEM_READ_BYTES) {
+            throw new IOException("file too large for memory read (" + len + "B)");
+        }
         FileInputStream fis = new FileInputStream(f);
         try {
-            ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(f.length(), 1024 * 1024));
-            byte[] buf = new byte[16384];
+            ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(Math.max(len, 0L), 1024 * 1024));
+            byte[] buf = new byte[65536];
+            long total = 0L;
             int n;
             while ((n = fis.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_MEM_READ_BYTES) {
+                    throw new IOException("file too large for memory read (>" + MAX_MEM_READ_BYTES + "B)");
+                }
                 bo.write(buf, 0, n);
             }
             return bo.toByteArray();
