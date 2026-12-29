@@ -226,13 +226,29 @@ public final class BatchSaveProgress {
         }
 
         void finish(int okCount, int liveOkCount) {
-            String finalMsg = liveOkCount > 0
-                    ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
-                    : ("保存完成 " + okCount + "/" + total + " 张");
-            String notifMsg = liveOkCount > 0
-                    ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况，" + modeLabel + "）")
-                    : ("保存成功 " + okCount + "/" + total + " 张（" + modeLabel + "）");
-            finishInternal(okCount > 0, finalMsg, notifMsg, 2400L);
+            finish(okCount, liveOkCount, 0);
+        }
+
+        void finish(int okCount, int liveOkCount, int skippedCount) {
+            String finalMsg;
+            String notifMsg;
+            if (skippedCount > 0 && okCount == 0) {
+                finalMsg = "下载成功 已跳过相册存在的相同的图片";
+                notifMsg = "下载成功，已跳过相册存在的 " + skippedCount + " 张相同图片";
+            } else if (skippedCount > 0) {
+                finalMsg = liveOkCount > 0
+                        ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况，已跳过 " + skippedCount + " 张相同）")
+                        : ("下载成功 " + okCount + " 张，已跳过 " + skippedCount + " 张相同图片");
+                notifMsg = finalMsg + "（" + modeLabel + "）";
+            } else {
+                finalMsg = liveOkCount > 0
+                        ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
+                        : ("保存完成 " + okCount + "/" + total + " 张");
+                notifMsg = liveOkCount > 0
+                        ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况，" + modeLabel + "）")
+                        : ("保存成功 " + okCount + "/" + total + " 张（" + modeLabel + "）");
+            }
+            finishInternal(okCount > 0 || skippedCount > 0, finalMsg, notifMsg, 2400L);
         }
 
         void finishSingle(boolean success, String finalMsg) {
@@ -512,6 +528,7 @@ public final class BatchSaveProgress {
                 labelTv.setTypeface(null, Typeface.BOLD);
                 labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
                 labelTv.setSingleLine(true);
+                labelTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 pill.addView(labelTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -519,6 +536,8 @@ public final class BatchSaveProgress {
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                         Gravity.TOP | Gravity.CENTER_HORIZONTAL);
                 lp.topMargin = statusBarH(act) + dp(act, 64);
+                lp.leftMargin = dp(act, 12);
+                lp.rightMargin = dp(act, 12);
                 content.addView(pill, lp);
             }
 

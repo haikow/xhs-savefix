@@ -159,6 +159,45 @@ public final class UpdatePrompt {
         }
     }
 
+    private static volatile Boolean sSkipDuplicateEnabled = null;
+
+    static boolean isSkipDuplicateEnabled(Context ctx) {
+        Boolean cached = sSkipDuplicateEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = false;
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    fis.close();
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            sSkipDuplicateEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static void setSkipDuplicateEnabled(Context ctx, boolean enabled) {
+        sSkipDuplicateEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+                fos.close();
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist skip duplicate failed: " + t);
+            }
+        }
+    }
+
     private static volatile Boolean sDisabledBadgeEnabled = null;
 
     static boolean isDisabledBadgeEnabled(Context ctx) {
@@ -250,6 +289,7 @@ public final class UpdatePrompt {
                         Activity act = (Activity) param.thisObject;
                         isRemoveWatermarkEnabled(act);
                         isDisabledBadgeEnabled(act);
+                        isSkipDuplicateEnabled(act);
                         runCheck(act, false, true, null);
                     } catch (Throwable ignored) {}
                 }
@@ -267,6 +307,7 @@ public final class UpdatePrompt {
                             Activity act = (Activity) param.thisObject;
                             isRemoveWatermarkEnabled(act);
                             isDisabledBadgeEnabled(act);
+                            isSkipDuplicateEnabled(act);
                             sSettingAct = new WeakReference<>(act);
                             sNativeInjected = false;
                             sInjectedBean = null;
@@ -1497,6 +1538,21 @@ public final class UpdatePrompt {
                         setDisabledBadgeEnabled(act, enabled);
                         Toast.makeText(act,
                                 enabled ? "已开启「⊘禁下载」标签" : "已关闭「⊘禁下载」标签",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        switchCard.addView(makeDivider(act));
+        switchCard.addView(makeSwitchRow(
+                act,
+                "跳过已保存的相同图片",
+                "保存原图前校验本地相册，已有相同图片则跳过（默认关闭）",
+                isSkipDuplicateEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setSkipDuplicateEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启：保存时跳过相同图片" : "已关闭：保存时跳过相同图片",
                                 Toast.LENGTH_SHORT).show();
                     }
                 }));

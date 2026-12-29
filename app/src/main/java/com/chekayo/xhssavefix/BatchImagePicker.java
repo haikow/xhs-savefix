@@ -992,8 +992,9 @@ public final class BatchImagePicker {
             return 0;
         }
         try {
-            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
-            return 1;
+            int res = XhsSaveFix.downloadAndSaveRawCdnCheckDup(
+                    appCtx, item.cdnToken, listener, UpdatePrompt.isSkipDuplicateEnabled(appCtx));
+            return res == 2 ? 3 : 1;
         } catch (Throwable err) {
             XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
             return 0;
@@ -1014,28 +1015,35 @@ public final class BatchImagePicker {
             public void run() {
                 int ok = 0;
                 int liveOk = 0;
+                int skipped = 0;
                 boolean usedNativeFallback = false;
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
                     final int done = i + 1;
                     int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act),
                             appCl, item, prog, singleMode);
-                    boolean saved = r > 0;
-                    if (r == 2) liveOk++;
-                    if (!saved) {
-                        Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
-                        if (liveAct != null) {
-                            saved = invokeNativeSyncFallback(liveAct, appCl, item);
-                            if (saved) usedNativeFallback = true;
+                    if (r == 3) {
+                        skipped++;
+                    } else {
+                        boolean saved = r > 0;
+                        if (r == 2) liveOk++;
+                        if (!saved) {
+                            Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
+                            if (liveAct != null) {
+                                saved = invokeNativeSyncFallback(liveAct, appCl, item);
+                                if (saved) usedNativeFallback = true;
+                            }
                         }
+                        if (saved) ok++;
                     }
-                    if (saved) ok++;
                     if (!singleMode) {
-                        prog.step(done, ok);
+                        prog.step(done, ok + skipped);
                     }
                 }
                 if (singleMode) {
-                    if (ok > 0) {
+                    if (skipped > 0) {
+                        prog.finishSingle(true, "下载成功 已跳过相册存在的相同的图片");
+                    } else if (ok > 0) {
                         String msg = liveOk > 0
                                 ? "已保存实况照片"
                                 : (usedNativeFallback ? "已通过原生保存" : "已保存原图");
@@ -1044,7 +1052,7 @@ public final class BatchImagePicker {
                         prog.finishSingle(false, "保存失败");
                     }
                 } else {
-                    prog.finish(ok, liveOk);
+                    prog.finish(ok, liveOk, skipped);
                 }
             }
         }, "xhs-savefix-batchraw");

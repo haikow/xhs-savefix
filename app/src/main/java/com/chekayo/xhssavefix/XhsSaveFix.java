@@ -1072,6 +1072,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     cfos.close();
 
                     if (saveToGallery) {
+                        if (UpdatePrompt.isSkipDuplicateEnabled(act)
+                                && hasDuplicateImageInGallery(act, finalBytes)) {
+                            XposedBridge.log("[xhs-savefix] raw-cdn skipped duplicate: " + displayName
+                                + " (" + finalBytes.length + "B)");
+                            if (prog != null) {
+                                prog.finishSingle(true, "下载成功 已跳过相册存在的相同的图片");
+                            }
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        if (origArgs[6] != null) {
+                                            XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                        }
+                                    } catch (Throwable cbErr) {
+                                        XposedBridge.log("[xhs-savefix] raw-cdn dup callback err: " + cbErr);
+                                    }
+                                }
+                            });
+                            return;
+                        }
                         saveBytesToGallery(act, finalBytes, displayName, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
@@ -2180,6 +2201,116 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static final int MAX_DUP_SCAN = 20;
+
+    private static byte[] sha256Bytes(byte[] data) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        return md.digest(data);
+    }
+
+    private static byte[] sha256Stream(java.io.InputStream is) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            md.update(buf, 0, n);
+        }
+        return md.digest();
+    }
+
+    /**
+     * 检查系统相册中是否已存在字节级完全相同的图片（先按 SIZE 过滤，再惰性计算 SHA-256）。
+     * 未授权相册、部分授权或任意查询异常均安全降级返回 false，不阻塞正常保存。
+     */
+    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes) {
+        if (ctx == null || targetBytes == null || targetBytes.length == 0) return false;
+        final long targetSize = targetBytes.length;
+        byte[] targetHash = null;
+
+        // 1) MediaStore 精确按文件大小筛选（API 29+ 排除 IS_PENDING=1 的写入中文件）
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=?");
+            String[] selectionArgs = new String[]{String.valueOf(targetSize)};
+            cursor = resolver.query(collection, projection, selection, selectionArgs, null);
+            if (cursor != null) {
+                int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+                int scanned = 0;
+                while (idCol >= 0 && scanned < MAX_DUP_SCAN && cursor.moveToNext()) {
+                    scanned++;
+                    long id = cursor.getLong(idCol);
+                    android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                    java.io.InputStream is = null;
+                    try {
+                        is = resolver.openInputStream(itemUri);
+                        if (is == null) continue;
+                        if (targetHash == null) {
+                            targetHash = sha256Bytes(targetBytes);
+                        }
+                        byte[] candHash = sha256Stream(is);
+                        if (java.security.MessageDigest.isEqual(targetHash, candHash)) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {
+                        // 无权限/部分授权/文件已移除时跳过该候选
+                    } finally {
+                        if (is != null) {
+                            try { is.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 未授权相册或 SecurityException，安全放行
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2) 旧版 Android（API < 29）兜底扫描 DCIM 目录中尚未被 MediaStore 索引的文件
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            try {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DCIM);
+                if (dir != null && dir.isDirectory()) {
+                    File[] files = dir.listFiles();
+                    if (files != null) {
+                        int scanned = 0;
+                        for (int i = 0; i < files.length && scanned < MAX_DUP_SCAN; i++) {
+                            File f = files[i];
+                            if (f == null || !f.isFile() || f.length() != targetSize) continue;
+                            scanned++;
+                            java.io.FileInputStream fis = null;
+                            try {
+                                fis = new java.io.FileInputStream(f);
+                                if (targetHash == null) {
+                                    targetHash = sha256Bytes(targetBytes);
+                                }
+                                byte[] candHash = sha256Stream(fis);
+                                if (java.security.MessageDigest.isEqual(targetHash, candHash)) {
+                                    return true;
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                if (fis != null) {
+                                    try { fis.close(); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     static String downloadAndSaveRawCdn(android.content.Context ctx, String token) throws Exception {
         return downloadAndSaveRawCdn(ctx, token, null);
     }
@@ -2202,6 +2333,33 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
             + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
         return displayName;
+    }
+
+    /** 返回 1=已保存，2=相册已存在相同图片故跳过。 */
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate) throws Exception {
+        byte[][] outBytes = new byte[1][];
+        String[] outMeta = new String[2];
+        downloadRawCdnImage(token, outBytes, outMeta, listener);
+        byte[] bytes = outBytes[0];
+        String contentType = outMeta[0];
+        String usedUrl = outMeta[1];
+        String[] fmt = detectImageFormat(bytes, contentType);
+        String ext = fmt[0];
+        String mime = fmt[1];
+        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+        String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
+        if (skipDuplicate && hasDuplicateImageInGallery(ctx, bytes)) {
+            XposedBridge.log("[xhs-savefix] batch raw-cdn skipped duplicate: " + displayName
+                + " (" + bytes.length + "B)");
+            return 2;
+        }
+        saveBytesToGallery(ctx, bytes, displayName, mime);
+        XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
+            + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
+        return 1;
     }
 
     static String extractCdnToken(String fileId, String imageUrl) {
