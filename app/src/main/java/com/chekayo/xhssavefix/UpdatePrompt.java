@@ -110,9 +110,53 @@ public final class UpdatePrompt {
 
     private static String modeShortLabel(Context ctx) {
         String m = getSaveMode(ctx);
-        if (SAVE_MODE_RAW.equals(m)) return "CDN 原图";
-        if (SAVE_MODE_COMPRESSED.equals(m)) return "原生压缩";
+        if (SAVE_MODE_RAW.equals(m)) return "CDN 直下";
+        if (SAVE_MODE_COMPRESSED.equals(m)) return "原生保存";
         return "每次询问";
+    }
+
+    private static volatile Boolean sRemoveWatermarkEnabled = null;
+
+    static boolean isRemoveWatermarkEnabled(Context ctx) {
+        Boolean cached = sRemoveWatermarkEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = true;
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    fis.close();
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            sRemoveWatermarkEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static boolean isRemoveWatermarkEnabledCached() {
+        Boolean cached = sRemoveWatermarkEnabled;
+        return cached == null ? true : cached.booleanValue();
+    }
+
+    static void setRemoveWatermarkEnabled(Context ctx, boolean enabled) {
+        sRemoveWatermarkEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+                fos.close();
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist remove watermark failed: " + t);
+            }
+        }
     }
 
     private static volatile Boolean sDisabledBadgeEnabled = null;
@@ -203,7 +247,10 @@ public final class UpdatePrompt {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        runCheck((Activity) param.thisObject, false, true, null);
+                        Activity act = (Activity) param.thisObject;
+                        isRemoveWatermarkEnabled(act);
+                        isDisabledBadgeEnabled(act);
+                        runCheck(act, false, true, null);
                     } catch (Throwable ignored) {}
                 }
             });
@@ -218,6 +265,8 @@ public final class UpdatePrompt {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             Activity act = (Activity) param.thisObject;
+                            isRemoveWatermarkEnabled(act);
+                            isDisabledBadgeEnabled(act);
                             sSettingAct = new WeakReference<>(act);
                             sNativeInjected = false;
                             sInjectedBean = null;
@@ -1295,25 +1344,25 @@ public final class UpdatePrompt {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + dp(act, 18));
 
-        // 分组 1：图片保存模式
-        body.addView(makeSectionLabel(act, "图片保存模式（立即生效）"));
+        // 分组 1：保存模式（图片 / 视频）
+        body.addView(makeSectionLabel(act, "保存模式（图片 / 视频，立即生效）"));
         LinearLayout modeCard = makeGroupCard(act);
         final TextView[] checks = new TextView[3];
         final String[] modeKeys = {SAVE_MODE_ASK, SAVE_MODE_RAW, SAVE_MODE_COMPRESSED};
         final String[] modeTitles = {
                 "每次下载时选择",
-                "默认 CDN 原图",
-                "默认原生压缩 JPG"
+                "默认 CDN 原图 / 原画",
+                "默认原生保存"
         };
         final String[] modeSubs = {
-                "保存时弹出清晰度选择抽屉",
-                "保持原始分辨率与格式，无二次压缩",
-                "小红书自带保存格式（已去水印）"
+                "保存图片或视频时弹出清晰度选择抽屉",
+                "直接下载原始文件，跳过二次压缩与加水印",
+                "小红书自带保存流程（受移除水印开关控制）"
         };
         final String[] modeToasts = {
-                "已切换：每次下载时选择清晰度",
-                "已切换：默认 CDN 原图直下",
-                "已切换：默认原生压缩 JPG"
+                "已切换：每次下载时选择",
+                "已切换：默认 CDN 直下",
+                "已切换：默认原生保存"
         };
 
         final Runnable refreshChecks = new Runnable() {
@@ -1381,79 +1430,39 @@ public final class UpdatePrompt {
         body.addView(modeCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 分组 2：帖子标注
-        body.addView(makeSectionLabel(act, "帖子标注"));
-        LinearLayout badgeCard = makeGroupCard(act);
-        LinearLayout badgeRow = new LinearLayout(act);
-        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
-        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
-        badgeRow.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
-        badgeRow.setClickable(true);
-
-        LinearLayout badgeTextCol = new LinearLayout(act);
-        badgeTextCol.setOrientation(LinearLayout.VERTICAL);
-
-        TextView badgeTitle = new TextView(act);
-        badgeTitle.setText("显示「⊘禁下载」标签");
-        badgeTitle.setTextSize(15f);
-        badgeTitle.setTextColor(BatchImagePicker.colorTextPrimary(act));
-        badgeTextCol.addView(badgeTitle);
-
-        TextView badgeSub = new TextView(act);
-        badgeSub.setText("在作者关闭下载的帖子时间旁标注（默认关闭）");
-        badgeSub.setTextSize(12.5f);
-        badgeSub.setTextColor(BatchImagePicker.colorTextMuted(act));
-        badgeSub.setPadding(0, dp(act, 2), 0, 0);
-        badgeTextCol.addView(badgeSub);
-
-        badgeRow.addView(badgeTextCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final boolean nightMode = BatchImagePicker.isNightMode(act);
-        final FrameLayout switchTrack = new FrameLayout(act);
-        final GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setCornerRadius(dp(act, 13));
-        switchTrack.setBackground(trackBg);
-
-        final View switchThumb = new View(act);
-        GradientDrawable thumbBg = new GradientDrawable();
-        thumbBg.setShape(GradientDrawable.OVAL);
-        thumbBg.setColor(Color.WHITE);
-        switchThumb.setBackground(thumbBg);
-        final int thumbInset = dp(act, 2);
-        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 22), dp(act, 22));
-        thumbLp.setMargins(thumbInset, 0, thumbInset, 0);
-        switchTrack.addView(switchThumb, thumbLp);
-
-        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 44), dp(act, 26));
-        trackLp.leftMargin = dp(act, 12);
-        badgeRow.addView(switchTrack, trackLp);
-
-        final Runnable refreshBadgeSwitch = new Runnable() {
-            @Override
-            public void run() {
-                boolean on = isDisabledBadgeEnabled(act);
-                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
-                thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
-                switchThumb.setLayoutParams(thumbLp);
-            }
-        };
-        refreshBadgeSwitch.run();
-
-        badgeRow.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean next = !isDisabledBadgeEnabled(act);
-                setDisabledBadgeEnabled(act, next);
-                refreshBadgeSwitch.run();
-                Toast.makeText(act,
-                        next ? "已开启「⊘禁下载」标签" : "已关闭「⊘禁下载」标签",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
-        badgeCard.addView(badgeRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        body.addView(badgeCard, new LinearLayout.LayoutParams(
+        // 分组 2：功能开关
+        body.addView(makeSectionLabel(act, "功能开关"));
+        LinearLayout switchCard = makeGroupCard(act);
+        switchCard.addView(makeSwitchRow(
+                act,
+                "移除水印",
+                "原生保存图片、实况与视频时去除作者水印与 AI 标签（默认开启）",
+                isRemoveWatermarkEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setRemoveWatermarkEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启移除水印" : "已关闭移除水印",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        switchCard.addView(makeDivider(act));
+        switchCard.addView(makeSwitchRow(
+                act,
+                "显示「⊘禁下载」标签",
+                "在作者关闭下载的帖子时间旁标注（默认关闭）",
+                isDisabledBadgeEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setDisabledBadgeEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启「⊘禁下载」标签" : "已关闭「⊘禁下载」标签",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        body.addView(switchCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 分组 3：更新与关于
@@ -1586,6 +1595,82 @@ public final class UpdatePrompt {
         dialog.show();
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
         runCheck(act, false, false, onUpdateResult);
+    }
+
+    private interface SwitchCallback {
+        void onToggle(boolean enabled);
+    }
+
+    private static LinearLayout makeSwitchRow(Activity act, String title, String subtitle,
+                                              boolean initialOn, final SwitchCallback cb) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+        row.setClickable(true);
+
+        LinearLayout textCol = new LinearLayout(act);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(act);
+        titleTv.setText(title);
+        titleTv.setTextSize(15f);
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        textCol.addView(titleTv);
+
+        TextView subTv = new TextView(act);
+        subTv.setText(subtitle);
+        subTv.setTextSize(12.5f);
+        subTv.setTextColor(BatchImagePicker.colorTextMuted(act));
+        subTv.setPadding(0, dp(act, 2), 0, 0);
+        textCol.addView(subTv);
+
+        row.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final boolean nightMode = BatchImagePicker.isNightMode(act);
+        final FrameLayout switchTrack = new FrameLayout(act);
+        final GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setCornerRadius(dp(act, 13));
+        switchTrack.setBackground(trackBg);
+
+        final View switchThumb = new View(act);
+        GradientDrawable thumbBg = new GradientDrawable();
+        thumbBg.setShape(GradientDrawable.OVAL);
+        thumbBg.setColor(Color.WHITE);
+        switchThumb.setBackground(thumbBg);
+        final int thumbInset = dp(act, 2);
+        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 22), dp(act, 22));
+        thumbLp.setMargins(thumbInset, 0, thumbInset, 0);
+        switchTrack.addView(switchThumb, thumbLp);
+
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 44), dp(act, 26));
+        trackLp.leftMargin = dp(act, 12);
+        row.addView(switchTrack, trackLp);
+
+        final boolean[] state = {initialOn};
+        final Runnable refresh = new Runnable() {
+            @Override
+            public void run() {
+                boolean on = state[0];
+                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
+                thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
+                switchThumb.setLayoutParams(thumbLp);
+            }
+        };
+        refresh.run();
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                state[0] = !state[0];
+                refresh.run();
+                if (cb != null) cb.onToggle(state[0]);
+            }
+        });
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
     }
 
     private static TextView makeSectionLabel(Context ctx, String text) {

@@ -171,7 +171,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(CFG, lpparam.classLoader, "c", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    param.setResult(Boolean.TRUE);
+                    if (UpdatePrompt.isRemoveWatermarkEnabledCached()) {
+                        param.setResult(Boolean.TRUE);
+                    }
                 }
             });
             XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig.c() (disableWaterMark) -> true");
@@ -192,7 +194,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         XposedBridge.hookMethod(m, new XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
-                                if (!Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.TRUE);
+                                if (UpdatePrompt.isRemoveWatermarkEnabledCached()
+                                        && !Boolean.TRUE.equals(param.getResult())) {
+                                    param.setResult(Boolean.TRUE);
+                                }
                             }
                         });
                         XposedBridge.log("[xhs-savefix] hooked ImageBean." + mName + "() (disable_ai) -> true");
@@ -1032,6 +1037,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String descText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
+        showClarityChoiceDialog(act, titleText, descText, "CDN 原图", "原生压缩 JPG", onChoose, onCancel);
+    }
+
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final String rawBtnText,
+                                                final String nativeBtnText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel) {
         if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             onChoose.accept(true);
             return;
@@ -1082,7 +1097,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
-        btnRaw.setText("CDN 原图");
+        btnRaw.setText(rawBtnText);
         android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         rawLp.rightMargin = BatchImagePicker.dp(act, 8);
@@ -1090,7 +1105,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
-        btnCmp.setText("原生压缩 JPG");
+        btnCmp.setText(nativeBtnText);
         android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
             0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
@@ -1167,9 +1182,218 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1.9 图集视频 / 影集帖二级保存选择（独立方法，避免与 PR #5 的 hookVideoDownloadBranch 冲突） ----------
 
+    private static void addHttpVideoUrl(java.util.Set<String> out, String u) {
+        if (u == null) return;
+        String s = u.trim();
+        if (s.startsWith("http://") || s.startsWith("https://")) {
+            out.add(s);
+        }
+    }
+
+    private static List<String> extractNoteVideoCdnUrls(Object noteFeed, String noteId) {
+        java.util.Set<String> ordered = new java.util.LinkedHashSet<>();
+        if (noteFeed != null) {
+            try {
+                Object v2 = XposedHelpers.getObjectField(noteFeed, "videoV2");
+                if (v2 != null) {
+                    Object mediaObj = XposedHelpers.getObjectField(v2, "media");
+                    if (mediaObj != null) {
+                        LivePhotoMuxer.parseMediaJsonUrls(String.valueOf(mediaObj), ordered, true);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            String[] viFields = {"video", "videoV1"};
+            for (String vf : viFields) {
+                try {
+                    Object vi = XposedHelpers.getObjectField(noteFeed, vf);
+                    if (vi == null) continue;
+                    try {
+                        String m2 = safeStrField(vi, "mediaV2");
+                        if (m2 != null && !m2.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(m2, ordered, true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        String vij = safeStrField(vi, "videoInfoJson");
+                        if (vij != null && !vij.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(vij, ordered, true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        addHttpVideoUrl(ordered, safeStrField(vi, "url"));
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, "e0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, "c0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (noteId != null && !noteId.isEmpty()) {
+            addHttpVideoUrl(ordered, VIDEO_URLS.get(noteId));
+        }
+        return new java.util.ArrayList<>(ordered);
+    }
+
+    private static android.net.Uri saveVideoFileToGallery(android.content.Context ctx, File srcFile,
+                                                          String displayName) throws Exception {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                android.os.Environment.DIRECTORY_DCIM);
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            android.net.Uri uri = resolver.insert(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new java.io.IOException("MediaStore video insert returned null");
+            java.io.FileInputStream fis = null;
+            java.io.OutputStream os = null;
+            try {
+                fis = new java.io.FileInputStream(srcFile);
+                os = resolver.openOutputStream(uri);
+                if (os == null) throw new java.io.IOException("openOutputStream returned null");
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = fis.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                }
+                os.flush();
+                os.close();
+                os = null;
+                fis.close();
+                fis = null;
+                values.clear();
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(uri, values, null, null);
+                return uri;
+            } catch (Exception e) {
+                try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
+                throw e;
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+                if (os != null) {
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } else {
+            File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DCIM);
+            if (!dir.exists()) dir.mkdirs();
+            File dst = new File(dir, displayName);
+            java.io.FileInputStream fis = null;
+            FileOutputStream fos = null;
+            try {
+                fis = new java.io.FileInputStream(srcFile);
+                fos = new FileOutputStream(dst);
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = fis.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            }
+            android.net.Uri uri = android.net.Uri.fromFile(dst);
+            ctx.sendBroadcast(new android.content.Intent(
+                android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
+            return uri;
+        }
+    }
+
+    private static void startRawCdnVideoDownload(final android.app.Activity act,
+                                                 final String noteId,
+                                                 final List<String> videoUrls,
+                                                 final Runnable fallbackNative) {
+        final android.content.Context appCtx = act.getApplicationContext() != null
+            ? act.getApplicationContext() : act;
+        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "CDN 视频");
+        final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
+            @Override
+            public void onProgress(long downloadedBytes, long totalBytes) {
+                prog.updateBytes(downloadedBytes, totalBytes);
+            }
+        };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long ts = System.currentTimeMillis();
+                File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + ".mp4");
+                try {
+                    LivePhotoMuxer.downloadVideoToFile(videoUrls, tmpFile, listener);
+                    String safeId = (noteId == null ? "" : noteId.replaceAll("[^A-Za-z0-9._-]", "_"));
+                    if (safeId.length() > 32) safeId = safeId.substring(0, 32);
+                    String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
+                    saveVideoFileToGallery(appCtx, tmpFile, displayName);
+                    long size = tmpFile.length();
+                    XposedBridge.log("[xhs-savefix] raw-cdn video saved: " + displayName + " (" + size + "B)");
+                    String doneMsg = String.format(java.util.Locale.US,
+                        "已保存视频 (%.2f MB)", size / 1048576.0);
+                    prog.finishSingle(true, doneMsg);
+                } catch (Throwable err) {
+                    XposedBridge.log("[xhs-savefix] raw-cdn video failed (" + err + "), fallback native");
+                    prog.finishSingle(false, "视频直下失败，改用原生保存");
+                    if (fallbackNative != null) {
+                        fallbackNative.run();
+                    }
+                } finally {
+                    LivePhotoMuxer.safeDelete(tmpFile);
+                }
+            }
+        }, "xhs-savefix-rawvid");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void handleVideoSaveWithMode(final android.app.Activity act,
+                                                final String noteId,
+                                                final List<String> videoUrls,
+                                                final Runnable invokeNativeVideo) {
+        String mode = UpdatePrompt.getSaveMode(act);
+        if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls == null || videoUrls.isEmpty()) {
+            invokeNativeVideo.run();
+            return;
+        }
+        if (UpdatePrompt.SAVE_MODE_RAW.equals(mode)) {
+            startRawCdnVideoDownload(act, noteId, videoUrls, invokeNativeVideo);
+            return;
+        }
+        showClarityChoiceDialog(
+            act,
+            "选择视频保存方式",
+            "CDN 原画：直接下载 CDN 原始视频流，跳过二次处理\n原生保存：小红书自带视频保存流程",
+            "CDN 直下",
+            "原生保存",
+            new AskConsumer() {
+                @Override
+                public void accept(boolean useRaw) {
+                    if (useRaw) {
+                        startRawCdnVideoDownload(act, noteId, videoUrls, invokeNativeVideo);
+                    } else {
+                        invokeNativeVideo.run();
+                    }
+                }
+            },
+            null);
+    }
+
     private void hookVideoAlbumChoice(final XC_LoadPackage.LoadPackageParam lpparam) {
-        // 图集视频/影集帖（type="video" 且含多张 imageList 或 note_attributes 含 "slides"）：
-        // 拦截 9.60.1 hn9.s1.b / 9.56.0 ts9.r1.b 弹出二级选择（保存为图片 / 保存为视频 -> CDN 原图 / 原生压缩 JPG）
+        // 图集视频/影集帖与普通视频帖：
+        // 拦截 9.60.1 hn9.s1.b / 9.56.0 ts9.r1.b
         String[][] targets = {
             {"hn9.s1", "x9b.f1"},
             {"ts9.r1", "kdb.c1"},
@@ -1192,21 +1416,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 return;
                             }
                             final android.app.Activity act = (android.app.Activity) args[1];
+                            UpdatePrompt.isRemoveWatermarkEnabled(act);
                             final Object noteFeed = args[3];
                             final List<BatchImagePicker.ImgItem> images = BatchImagePicker.extractImages(noteFeed);
                             final boolean isSlides = isSlidesNote(noteFeed);
                             final String noteId = safeStrField(noteFeed, "id");
+                            final List<String> videoUrls = extractNoteVideoCdnUrls(noteFeed, noteId);
                             XposedBridge.log("[xhs-savefix] " + tg[0] + ".b noteId=" + noteId
-                                + " imgs=" + images.size() + " isSlides=" + isSlides);
-                            boolean shouldIntercept = images.size() > 1
+                                + " imgs=" + images.size() + " isSlides=" + isSlides
+                                + " vidUrls=" + videoUrls.size());
+                            boolean isVideoAlbum = images.size() > 1
                                 || (isSlides && (!images.isEmpty() || (noteId != null && !noteId.isEmpty())));
-                            if (!shouldIntercept) return;
 
-                            param.setResult(null);
                             final Object[] origArgs = args.clone();
                             final Object thisObj = param.thisObject;
                             final java.lang.reflect.Member method = param.method;
-                            final Runnable invokeVideo = new Runnable() {
+                            final Runnable invokeNativeVideo = new Runnable() {
                                 @Override
                                 public void run() {
                                     act.runOnUiThread(new Runnable() {
@@ -1224,21 +1449,48 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     });
                                 }
                             };
-                            act.runOnUiThread(new Runnable() {
+                            final Runnable handleVideoSave = new Runnable() {
                                 @Override
                                 public void run() {
-                                    try {
-                                        showVideoOrImageDialog(act, lpparam.classLoader,
-                                            images, isSlides, noteId, invokeVideo);
-                                    } catch (Throwable t) {
-                                        XposedBridge.log("[xhs-savefix] showVideoOrImageDialog err: " + t);
-                                        invokeVideo.run();
-                                    }
+                                    handleVideoSaveWithMode(act, noteId, videoUrls, invokeNativeVideo);
                                 }
-                            });
+                            };
+
+                            if (isVideoAlbum) {
+                                param.setResult(null);
+                                act.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            showVideoOrImageDialog(act, lpparam.classLoader,
+                                                images, isSlides, noteId, handleVideoSave);
+                                        } catch (Throwable t) {
+                                            XposedBridge.log("[xhs-savefix] showVideoOrImageDialog err: " + t);
+                                            handleVideoSave.run();
+                                        }
+                                    }
+                                });
+                            } else {
+                                String mode = UpdatePrompt.getSaveMode(act);
+                                if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls.isEmpty()) {
+                                    return;
+                                }
+                                param.setResult(null);
+                                act.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            handleVideoSave.run();
+                                        } catch (Throwable t) {
+                                            XposedBridge.log("[xhs-savefix] handleVideoSave err: " + t);
+                                            invokeNativeVideo.run();
+                                        }
+                                    }
+                                });
+                            }
                         }
                     });
-                XposedBridge.log("[xhs-savefix] hooked " + tg[0] + ".b (video-album image/video choice)");
+                XposedBridge.log("[xhs-savefix] hooked " + tg[0] + ".b (video-album & video CDN choice)");
                 return;
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + tg[0] + ".b failed (non-fatal): " + t);
@@ -1376,7 +1628,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             : "选择保存方式（检测到图集视频）";
         String descText = "此帖子以视频形式展示，但包含原始图片资源：\n"
             + "· 保存为图片：二级选择 CDN 原图 / 原生压缩 JPG\n"
-            + "· 保存为视频：按小红书原生视频保存（已去限制与水印）";
+            + "· 保存为视频：按保存模式选择 CDN 直下 / 原生保存";
 
         int padH = BatchImagePicker.dp(act, 16);
         android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
@@ -1540,6 +1792,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (args == null || args.length < 11) return;
                             if (!(args[0] instanceof android.app.Activity)) return;
                             final android.app.Activity act = (android.app.Activity) args[0];
+                            UpdatePrompt.isRemoveWatermarkEnabled(act);
                             final String fileId = args[1] instanceof String ? (String) args[1] : null;
                             final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
                             // 有滤镜参数时走原生流程保留滤镜
@@ -1690,6 +1943,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!UpdatePrompt.isRemoveWatermarkEnabledCached()) return;
                             try {
                                 String unwatermarked = LIVE_UNWATERMARKED_VIDEO_URL.get();
                                 if ((unwatermarked == null || unwatermarked.isEmpty())

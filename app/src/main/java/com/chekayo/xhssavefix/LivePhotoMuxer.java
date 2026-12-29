@@ -49,7 +49,7 @@ import de.robv.android.xposed.XposedHelpers;
 public final class LivePhotoMuxer {
 
     private static final String TAG = "[xhs-savefix] ";
-    private static final int MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+    private static final long MAX_VIDEO_BYTES = 250L * 1024 * 1024;
 
     private LivePhotoMuxer() {}
 
@@ -93,7 +93,7 @@ public final class LivePhotoMuxer {
     static File downloadVideoToFile(List<String> urls, File dst,
                                     BatchSaveProgress.ProgressListener listener) throws Exception {
         if (urls == null || urls.isEmpty()) {
-            throw new IOException("no live photo video URLs");
+            throw new IOException("no video URLs");
         }
         Exception lastErr = null;
         for (String urlStr : urls) {
@@ -108,7 +108,7 @@ public final class LivePhotoMuxer {
                 conn.setRequestMethod("GET");
                 conn.setInstanceFollowRedirects(true);
                 conn.setConnectTimeout(8000);
-                conn.setReadTimeout(20000);
+                conn.setReadTimeout(30000);
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                 int code = conn.getResponseCode();
                 if (code != 200) {
@@ -122,13 +122,13 @@ public final class LivePhotoMuxer {
                 is = conn.getInputStream();
                 fos = new FileOutputStream(dst);
                 byte[] buf = new byte[16384];
-                int total = 0;
+                long total = 0L;
                 int n;
                 if (listener != null) listener.onProgress(0L, contentLen);
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_VIDEO_BYTES) {
-                        throw new IOException("live video too large (>50MB)");
+                        throw new IOException("video too large (>250MB)");
                     }
                     fos.write(buf, 0, n);
                     if (listener != null) listener.onProgress(total, contentLen);
@@ -139,7 +139,7 @@ public final class LivePhotoMuxer {
                 is.close();
                 is = null;
                 if (total < 1024) {
-                    lastErr = new IOException("live video too small (" + total + "B)");
+                    lastErr = new IOException("video too small (" + total + "B)");
                     safeDelete(dst);
                     continue;
                 }
@@ -241,7 +241,11 @@ public final class LivePhotoMuxer {
         return new ArrayList<>(ordered);
     }
 
-    private static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
+    static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
+        parseMediaJsonUrls(jsonStr, out, false);
+    }
+
+    static void parseMediaJsonUrls(String jsonStr, Set<String> out, final boolean preferHighest) {
         if (jsonStr == null || jsonStr.isEmpty()) return;
         try {
             JSONObject root = new JSONObject(jsonStr);
@@ -282,6 +286,15 @@ public final class LivePhotoMuxer {
                 Collections.sort(chosen, new Comparator<StreamCandidate>() {
                     @Override
                     public int compare(StreamCandidate a, StreamCandidate b) {
+                        if (preferHighest) {
+                            if (a.pixels != b.pixels) {
+                                return a.pixels > b.pixels ? -1 : 1;
+                            }
+                            if (a.bitrate != b.bitrate) {
+                                return Integer.compare(b.bitrate, a.bitrate);
+                            }
+                            return b.defaultStream - a.defaultStream;
+                        }
                         if (a.defaultStream != b.defaultStream) {
                             return b.defaultStream - a.defaultStream;
                         }

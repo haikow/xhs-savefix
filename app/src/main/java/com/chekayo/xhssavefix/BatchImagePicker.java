@@ -15,10 +15,16 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.AbsListView;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -596,8 +602,201 @@ public final class BatchImagePicker {
         return isNightMode(ctx) ? 0x1AFFFFFF : 0x14000000;
     }
 
+    private static final class BottomSheetSwipeLayout extends LinearLayout {
+        private final int touchSlop;
+        private AlertDialog boundDialog;
+        private float downRawX;
+        private float downRawY;
+        private float dragStartRawY;
+        private boolean dragging = false;
+        private boolean dismissing = false;
+        private View targetScroll = null;
+        private VelocityTracker velocityTracker = null;
+
+        BottomSheetSwipeLayout(Context ctx) {
+            super(ctx);
+            touchSlop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+        }
+
+        void bindDialog(AlertDialog dialog) {
+            this.boundDialog = dialog;
+        }
+
+        private void addRawToVelocityTracker(MotionEvent ev) {
+            if (velocityTracker == null) {
+                velocityTracker = VelocityTracker.obtain();
+            }
+            MotionEvent copy = MotionEvent.obtain(ev);
+            copy.setLocation(ev.getRawX(), ev.getRawY());
+            velocityTracker.addMovement(copy);
+            copy.recycle();
+        }
+
+        private void recycleTracker() {
+            if (velocityTracker != null) {
+                velocityTracker.recycle();
+                velocityTracker = null;
+            }
+        }
+
+        private View findScrollableChildAt(ViewGroup vg, float rawX, float rawY) {
+            int[] loc = new int[2];
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                View child = vg.getChildAt(i);
+                if (child == null || child.getVisibility() != View.VISIBLE) continue;
+                child.getLocationOnScreen(loc);
+                if (rawX >= loc[0] && rawX <= loc[0] + child.getWidth()
+                        && rawY >= loc[1] && rawY <= loc[1] + child.getHeight()) {
+                    if (child instanceof ViewGroup) {
+                        View deeper = findScrollableChildAt((ViewGroup) child, rawX, rawY);
+                        if (deeper != null) return deeper;
+                    }
+                    if (child instanceof ScrollView || child instanceof AbsListView) {
+                        return child;
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (dismissing) return true;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                animate().cancel();
+                downRawX = ev.getRawX();
+                downRawY = ev.getRawY();
+                dragging = false;
+                targetScroll = findScrollableChildAt(this, downRawX, downRawY);
+                recycleTracker();
+                addRawToVelocityTracker(ev);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                addRawToVelocityTracker(ev);
+                if (dragging) return true;
+                float dx = ev.getRawX() - downRawX;
+                float dy = ev.getRawY() - downRawY;
+                if (dy > touchSlop && dy > Math.abs(dx) * 1.15f) {
+                    if (targetScroll != null && targetScroll.canScrollVertically(-1)) {
+                        return false;
+                    }
+                    dragging = true;
+                    dragStartRawY = ev.getRawY() - getTranslationY();
+                    return true;
+                }
+                return false;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (!dragging) {
+                    recycleTracker();
+                    targetScroll = null;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (dismissing) return true;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                animate().cancel();
+                downRawX = ev.getRawX();
+                downRawY = ev.getRawY();
+                dragStartRawY = downRawY - getTranslationY();
+                dragging = false;
+                recycleTracker();
+                addRawToVelocityTracker(ev);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                addRawToVelocityTracker(ev);
+                float dx = ev.getRawX() - downRawX;
+                float dy = ev.getRawY() - downRawY;
+                if (!dragging && dy > touchSlop * 0.5f && dy > Math.abs(dx)) {
+                    dragging = true;
+                    dragStartRawY = ev.getRawY() - getTranslationY();
+                }
+                if (dragging) {
+                    float ty = Math.max(0f, ev.getRawY() - dragStartRawY);
+                    setTranslationY(ty);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                float vy = 0f;
+                if (velocityTracker != null) {
+                    addRawToVelocityTracker(ev);
+                    velocityTracker.computeCurrentVelocity(1000);
+                    vy = velocityTracker.getYVelocity();
+                    recycleTracker();
+                }
+                targetScroll = null;
+                if (dragging) {
+                    dragging = false;
+                    int h = Math.max(getHeight(), dp(getContext(), 200));
+                    float dismissDist = Math.min(h * 0.25f, dp(getContext(), 110));
+                    float flingVel = dp(getContext(), 750);
+                    if (action == MotionEvent.ACTION_UP
+                            && (getTranslationY() >= dismissDist
+                                || (vy >= flingVel && getTranslationY() > dp(getContext(), 18)))) {
+                        dismissing = true;
+                        animate()
+                                .translationY(h)
+                                .setDuration(170L)
+                                .setInterpolator(new AccelerateInterpolator(1.2f))
+                                .withEndAction(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            if (boundDialog != null && boundDialog.isShowing()) {
+                                                Window w = boundDialog.getWindow();
+                                                if (w != null) {
+                                                    w.setWindowAnimations(0);
+                                                }
+                                                boundDialog.cancel();
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    }
+                                })
+                                .start();
+                    } else {
+                        animate()
+                                .translationY(0f)
+                                .setDuration(200L)
+                                .setInterpolator(new DecelerateInterpolator(1.8f))
+                                .start();
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            recycleTracker();
+        }
+    }
+
+    private static BottomSheetSwipeLayout findSwipeLayout(View v) {
+        if (v instanceof BottomSheetSwipeLayout) return (BottomSheetSwipeLayout) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                BottomSheetSwipeLayout found = findSwipeLayout(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     static LinearLayout makeBottomSheetRoot(Activity act, boolean grouped) {
-        LinearLayout root = new LinearLayout(act);
+        BottomSheetSwipeLayout root = new BottomSheetSwipeLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
         float r = dp(act, 16);
         GradientDrawable bg = new GradientDrawable();
@@ -620,6 +819,7 @@ public final class BatchImagePicker {
 
     static void applyBottomSheetWindow(AlertDialog dialog, Activity act) {
         try {
+            dialog.setCanceledOnTouchOutside(true);
             Window w = dialog.getWindow();
             if (w != null) {
                 w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -633,6 +833,10 @@ public final class BatchImagePicker {
                 View decor = w.getDecorView();
                 if (decor != null) {
                     decor.setPadding(0, 0, 0, 0);
+                    BottomSheetSwipeLayout swipe = findSwipeLayout(decor);
+                    if (swipe != null) {
+                        swipe.bindDialog(dialog);
+                    }
                 }
             }
         } catch (Throwable ignored) {}
