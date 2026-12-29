@@ -1020,7 +1020,9 @@ public final class BatchImagePicker {
                                              final ImgItem item, final boolean saveToGallery,
                                              final FileCallback onOk, final Runnable onErr) {
         try {
-            Class<?> helperCls = appCl.loadClass("wu8.i");
+            final String hCls = XhsSaveFix.sImageSaveHelperClass;
+            final String hMethod = XhsSaveFix.sImageSaveHelperMethod;
+            Class<?> helperCls = appCl.loadClass(hCls);
             Field af = helperCls.getDeclaredField("a");
             af.setAccessible(true);
             final Object helper = af.get(null);
@@ -1064,7 +1066,7 @@ public final class BatchImagePicker {
                         }
                     });
 
-            final Method m = helperCls.getMethod("i",
+            final Method m = helperCls.getMethod(hMethod,
                     Activity.class, String.class, String.class, String.class, String.class,
                     boolean.class, fn1Cls, fn1Cls, boolean.class, boolean.class, boolean.class);
             XhsSaveFix.runWithBypassRawCdn(new Runnable() {
@@ -1083,7 +1085,7 @@ public final class BatchImagePicker {
                                 Boolean.FALSE,
                                 Boolean.TRUE);
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "wu8.i.i invoke err: " + t);
+                        XposedBridge.log(TAG + hCls + "." + hMethod + " invoke err: " + t);
                         onErr.run();
                     }
                 }

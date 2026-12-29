@@ -57,6 +57,7 @@ public final class UpdatePrompt {
     private static final int BANNER_ID = 0x7ACC0002;
     private static final int PILL_ID = 0x7ACC0003;
     private static final int TAG_SAVEFIX_ROW = 0x7ACC0021;
+    private static final int TAG_ORIG_BOTTOM_MARGIN = 0x7ACC0022;
     private static final long CHECK_INTERVAL_MS = 2L * 3600 * 1000; // 2h 内复用内存结果并在页面重建时补挂横幅
     private static final long RETRY_INTERVAL_MS = 10L * 60 * 1000;  // 全镜像失败时至少隔 10min 再自动重试
 
@@ -207,7 +208,7 @@ public final class UpdatePrompt {
                             }
                         }
                     });
-            XposedHelpers.findAndHookMethod(SETTING_ACTIVITY, cl, "onDestroy", new XC_MethodHook() {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onDestroy", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (getSettingActivity() == param.thisObject) {
@@ -302,33 +303,51 @@ public final class UpdatePrompt {
             Class<?> cls = sample.getClass();
             String ts = sample.toString();
             if (ts == null || !ts.startsWith("SettingNewBean(") || !ts.endsWith(")")) {
+                XposedBridge.log(TAG + "ensureBeanMeta bad toString: " + ts);
                 return false;
             }
             String inner = ts.substring("SettingNewBean(".length(), ts.length() - 1);
             List<String> names = new ArrayList<>();
             int idx = 0;
-            while (idx < inner.length()) {
+            int len = inner.length();
+            while (idx < len) {
                 int eq = inner.indexOf('=', idx);
                 if (eq <= idx) break;
                 String name = inner.substring(idx, eq).trim();
-                int nextComma = inner.indexOf(", ", eq + 1);
-                while (nextComma >= 0) {
-                    int nextEq = inner.indexOf('=', nextComma + 2);
-                    if (nextEq < 0) {
-                        nextComma = -1;
-                        break;
+                int pos = eq + 1;
+                int depthParen = 0;
+                int depthBracket = 0;
+                int depthBrace = 0;
+                int nextComma = -1;
+                while (pos < len) {
+                    char ch = inner.charAt(pos);
+                    if (ch == '(') depthParen++;
+                    else if (ch == ')' && depthParen > 0) depthParen--;
+                    else if (ch == '[') depthBracket++;
+                    else if (ch == ']' && depthBracket > 0) depthBracket--;
+                    else if (ch == '{') depthBrace++;
+                    else if (ch == '}' && depthBrace > 0) depthBrace--;
+                    else if (ch == ',' && depthParen == 0 && depthBracket == 0 && depthBrace == 0
+                            && pos + 1 < len && inner.charAt(pos + 1) == ' ') {
+                        int lookEq = inner.indexOf('=', pos + 2);
+                        if (lookEq > pos + 2) {
+                            String candidate = inner.substring(pos + 2, lookEq).trim();
+                            if (candidate.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                                nextComma = pos;
+                                break;
+                            }
+                        }
                     }
-                    String candidate = inner.substring(nextComma + 2, nextEq).trim();
-                    if (candidate.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-                        break;
-                    }
-                    nextComma = inner.indexOf(", ", nextComma + 2);
+                    pos++;
                 }
                 names.add(name);
                 if (nextComma < 0) break;
                 idx = nextComma + 2;
             }
-            if (names.size() < 8) return false;
+            if (names.size() < 8) {
+                XposedBridge.log(TAG + "ensureBeanMeta too few names=" + names.size());
+                return false;
+            }
 
             // 查找与字段数量匹配的完整主构造函数
             Constructor<?> bestCtor = null;
@@ -338,7 +357,14 @@ public final class UpdatePrompt {
                     break;
                 }
             }
-            if (bestCtor == null) return false;
+            if (bestCtor == null) {
+                StringBuilder sb = new StringBuilder();
+                for (Constructor<?> c : cls.getDeclaredConstructors()) {
+                    sb.append(c.getParameterTypes().length).append(',');
+                }
+                XposedBridge.log(TAG + "ensureBeanMeta no ctor match names=" + names.size() + " ctors=" + sb + " names=" + names);
+                return false;
+            }
             bestCtor.setAccessible(true);
 
             // 按非静态字段声明顺序映射 leftText / rightText / rightTextColor / type
@@ -353,7 +379,10 @@ public final class UpdatePrompt {
             int rightIdx = names.indexOf("rightText");
             int rightColorIdx = names.indexOf("rightTextColor");
             int typeIdx = names.indexOf("type");
-            if (leftIdx < 0 || rightIdx < 0 || typeIdx < 0) return false;
+            if (leftIdx < 0 || rightIdx < 0 || typeIdx < 0) {
+                XposedBridge.log(TAG + "ensureBeanMeta missing idx left=" + leftIdx + " right=" + rightIdx + " type=" + typeIdx);
+                return false;
+            }
 
             // 按字段类型验证匹配（Kotlin 数据类与 toString 顺序一致）
             Field leftF = findMatchingField(cls, instanceFields, leftIdx, sample, "leftText");
@@ -383,7 +412,12 @@ public final class UpdatePrompt {
                     }
                 }
             }
-            if (leftF == null || rightF == null || typeVal == null) return false;
+            if (leftF == null || rightF == null || typeVal == null) {
+                XposedBridge.log(TAG + "ensureBeanMeta null meta leftF=" + leftF + " rightF=" + rightF
+                        + " typeVal=" + typeVal + " typeCls=" + typeCls.getName()
+                        + " isEnum=" + typeCls.isEnum() + " typeIdx=" + typeIdx);
+                return false;
+            }
 
             sBeanClass = cls;
             sBeanCtor = bestCtor;
@@ -474,9 +508,17 @@ public final class UpdatePrompt {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static void maybeInjectNativeSettingRow(Object[] args) {
         Activity act = getSettingActivity();
-        if (act == null || args == null || args.length < 2 || !(args[1] instanceof List)) return;
+        if (act == null) return;
+        if (args == null || args.length < 2 || !(args[1] instanceof List)) {
+            XposedBridge.log(TAG + "SettingItemDiff called with unexpected args len="
+                    + (args == null ? -1 : args.length));
+            return;
+        }
         List newList = (List) args[1];
-        if (newList.isEmpty()) return;
+        if (newList.isEmpty()) {
+            XposedBridge.log(TAG + "SettingItemDiff newList empty");
+            return;
+        }
 
         Object sample = null;
         for (int i = 0; i < newList.size(); i++) {
@@ -499,10 +541,14 @@ public final class UpdatePrompt {
                 }
             }
         }
-        if (sample == null || !isMainSettingList(newList)) return;
+        if (sample == null) return;
+        if (!isMainSettingList(newList)) return;
 
         Object bean = createSaveFixSettingBean(act, sample);
-        if (bean == null) return;
+        if (bean == null) {
+            XposedBridge.log(TAG + "SettingItemDiff createSaveFixSettingBean returned null");
+            return;
+        }
         newList.add(0, bean);
         sInjectedBean = new WeakReference<>(bean);
         sNativeInjected = true;
@@ -572,8 +618,28 @@ public final class UpdatePrompt {
         if (!isSaveFixSettingBean(item)) {
             if (Boolean.TRUE.equals(itemView.getTag(TAG_SAVEFIX_ROW))) {
                 itemView.setTag(TAG_SAVEFIX_ROW, null);
+                Object origMargin = itemView.getTag(TAG_ORIG_BOTTOM_MARGIN);
+                if (origMargin instanceof Integer
+                        && itemView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) itemView.getLayoutParams();
+                    lp.bottomMargin = ((Integer) origMargin).intValue();
+                    itemView.setLayoutParams(lp);
+                }
+                itemView.setTag(TAG_ORIG_BOTTOM_MARGIN, null);
             }
             return;
+        }
+
+        if (itemView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) itemView.getLayoutParams();
+            if (itemView.getTag(TAG_ORIG_BOTTOM_MARGIN) == null) {
+                itemView.setTag(TAG_ORIG_BOTTOM_MARGIN, Integer.valueOf(lp.bottomMargin));
+            }
+            int gap = dp(act, 12);
+            if (lp.bottomMargin != gap) {
+                lp.bottomMargin = gap;
+                itemView.setLayoutParams(lp);
+            }
         }
 
         sSettingAdapter = new WeakReference<>(adapter);
