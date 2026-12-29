@@ -2345,8 +2345,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1.95 发帖时间旁标注「⊘ 作者已关闭下载」 ----------
 
-    private static final String DISABLED_BADGE_TEXT = "作者已关闭下载";
+    private static final String DISABLED_BADGE_TEXT = "禁下载";
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
+    private static final int TAG_ORIG_BOTTOM_PAD = 0x7ACC0042;
     private static final int MAX_DISABLED_RECORDS = 60;
     private static final int MAX_ACTIVE_KITT_VIEWS = 8;
     private static final java.util.regex.Pattern P_PUBLISH_TIME = java.util.regex.Pattern.compile(
@@ -2617,6 +2618,58 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return null;
     }
 
+    private static void restoreContainerBottomPad(android.view.ViewGroup containerParent) {
+        Object origPad = containerParent.getTag(TAG_ORIG_BOTTOM_PAD);
+        if (origPad instanceof Integer) {
+            containerParent.setPadding(
+                containerParent.getPaddingLeft(),
+                containerParent.getPaddingTop(),
+                containerParent.getPaddingRight(),
+                ((Integer) origPad).intValue());
+            containerParent.setTag(TAG_ORIG_BOTTOM_PAD, null);
+        }
+    }
+
+    private static void expandContainerBottomPad(android.view.ViewGroup containerParent, int extraPx) {
+        int basePad;
+        Object origPad = containerParent.getTag(TAG_ORIG_BOTTOM_PAD);
+        if (origPad instanceof Integer) {
+            basePad = ((Integer) origPad).intValue();
+        } else {
+            basePad = containerParent.getPaddingBottom();
+            containerParent.setTag(TAG_ORIG_BOTTOM_PAD, Integer.valueOf(basePad));
+        }
+        int target = basePad + Math.max(0, extraPx);
+        if (containerParent.getPaddingBottom() != target) {
+            containerParent.setPadding(
+                containerParent.getPaddingLeft(),
+                containerParent.getPaddingTop(),
+                containerParent.getPaddingRight(),
+                target);
+        }
+    }
+
+    private static int findDislikeLeft(android.view.View v, android.view.ViewGroup containerParent, int fallback) {
+        if (v == null || v.getVisibility() != android.view.View.VISIBLE) return fallback;
+        if (v instanceof android.widget.TextView) {
+            CharSequence cs = ((android.widget.TextView) v).getText();
+            if (cs != null && cs.toString().contains("不喜欢")) {
+                int[] off = relativeOffset(v, containerParent);
+                if (off != null && off[0] > 0) {
+                    return Math.min(fallback, off[0]);
+                }
+            }
+            return fallback;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                fallback = findDislikeLeft(vg.getChildAt(i), containerParent, fallback);
+            }
+        }
+        return fallback;
+    }
+
     private static void updateKittDisabledBadge(final android.widget.TextView timeTv,
                                                 final android.view.ViewGroup containerParent,
                                                 final int retryCount) {
@@ -2638,6 +2691,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
         int parentW = containerParent.getWidth();
         int dislikeBoundaryX = parentW > 0 ? (parentW - BatchImagePicker.dp(timeTv.getContext(), 92)) : Integer.MAX_VALUE;
+        int dislikeLeft = findDislikeLeft(containerParent, containerParent,
+            parentW > 0 ? (parentW - BatchImagePicker.dp(timeTv.getContext(), 84)) : Integer.MAX_VALUE);
         if (scanRoot != null) {
             collectVisibleTextSiblings(scanRoot, timeTv, siblings);
         }
@@ -2693,6 +2748,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
         if (!disabled) {
             if (existing != null) existing.setVisibility(android.view.View.GONE);
+            restoreContainerBottomPad(containerParent);
             return;
         }
 
@@ -2738,33 +2794,52 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         badge.setSingleLine(true);
         badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
-        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
-        sb.append("\uFFFC");
-        sb.setSpan(new ProhibitIconSpan(), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        sb.append(DISABLED_BADGE_TEXT);
-        badge.setText(sb);
+        float ts = timeTv.getTextSize();
+        int fullNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_TEXT))
+            + BatchImagePicker.dp(ctx, 2);
+        int iconNeed = Math.round(ts * 0.92f) + BatchImagePicker.dp(ctx, 2);
 
-        int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 8);
-        int rightReserve = BatchImagePicker.dp(ctx, 88); // 避让右侧「不喜欢」胶囊
-        int inlineAvail = parentW > 0 ? (parentW - inlineLeft - rightReserve) : BatchImagePicker.dp(ctx, 180);
-        int minInlineNeed = BatchImagePicker.dp(ctx, 108);
+        int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 6);
+        int rightReserve = BatchImagePicker.dp(ctx, 6);
+        int inlineAvail = (dislikeLeft < Integer.MAX_VALUE)
+            ? (dislikeLeft - inlineLeft - rightReserve)
+            : BatchImagePicker.dp(ctx, 180);
         int lineH = timeTv.getHeight() > 0 ? timeTv.getHeight() : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
         int leftMargin;
         int topMargin;
         int maxW;
-        if (inlineAvail >= minInlineNeed) {
+        if (inlineAvail >= fullNeed) {
+            // 优先同行完整显示「⊘禁下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_TEXT);
             leftMargin = inlineLeft;
             topMargin = timeOff[1];
             maxW = inlineAvail;
+            restoreContainerBottomPad(containerParent);
+        } else if (inlineAvail >= iconNeed) {
+            // 空间略窄时同行仅显示精简「⊘」图标，保持单行整洁
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(false), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            leftMargin = inlineLeft;
+            topMargin = timeOff[1];
+            maxW = inlineAvail;
+            restoreContainerBottomPad(containerParent);
         } else {
-            // 同行已有「已声明原创 / 内容为自主拍摄」等标签导致空间不足时，换行对齐整行最左边缘（如「编辑于」或发帖时间）
+            // 极端双标签占满整行时，换行显示并增加容器底部留白，避免紧贴评论区分割线
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_TEXT);
             leftMargin = leftmostX;
-            topMargin = timeOff[1] + (timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18))
-                + BatchImagePicker.dp(ctx, 2);
-            maxW = parentW > 0 ? Math.max(BatchImagePicker.dp(ctx, 120), parentW - leftMargin - rightReserve)
-                : BatchImagePicker.dp(ctx, 220);
+            int rowH = timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18);
+            topMargin = timeOff[1] + rowH + BatchImagePicker.dp(ctx, 4);
+            maxW = parentW > 0 ? Math.max(BatchImagePicker.dp(ctx, 100), parentW - leftMargin - BatchImagePicker.dp(ctx, 16))
+                : BatchImagePicker.dp(ctx, 200);
+            expandContainerBottomPad(containerParent, rowH + BatchImagePicker.dp(ctx, 10));
         }
+        badge.setText(sb);
 
         android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lineH,
@@ -2967,11 +3042,21 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static final class ProhibitIconSpan extends android.text.style.ReplacementSpan {
+        private final boolean trailingSpace;
+
+        ProhibitIconSpan() {
+            this(true);
+        }
+
+        ProhibitIconSpan(boolean trailingSpace) {
+            this.trailingSpace = trailingSpace;
+        }
+
         @Override
         public int getSize(android.graphics.Paint paint, CharSequence text, int start, int end,
                            android.graphics.Paint.FontMetricsInt fm) {
             float ts = paint.getTextSize();
-            return Math.round(ts * 0.90f + ts * 0.22f);
+            return Math.round(ts * (trailingSpace ? 1.12f : 0.92f));
         }
 
         @Override
