@@ -458,7 +458,11 @@ public final class BatchImagePicker {
                 public void run() {
                     if (closed[0]) return;
                     final Bitmap bmp = fetchThumbnail(item);
-                    if (bmp == null || closed[0]) return;
+                    if (bmp == null) return;
+                    if (closed[0]) {
+                        try { bmp.recycle(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -1087,34 +1091,39 @@ public final class BatchImagePicker {
         final Object lock = new Object();
         final boolean[] done = {false};
         final boolean[] ok = {false};
-        BatchSaveProgress.runOnMain(new Runnable() {
-            @Override
-            public void run() {
-                boolean started = callNativeSaveOne(act, appCl, item, true, new FileCallback() {
-                    @Override
-                    public void onSaved(File file) {
-                        synchronized (lock) { ok[0] = true; done[0] = true; lock.notifyAll(); }
+        XhsSaveFix.sNativeBatchDepth.incrementAndGet();
+        try {
+            BatchSaveProgress.runOnMain(new Runnable() {
+                @Override
+                public void run() {
+                    boolean started = callNativeSaveOne(act, appCl, item, true, new FileCallback() {
+                        @Override
+                        public void onSaved(File file) {
+                            synchronized (lock) { ok[0] = true; done[0] = true; lock.notifyAll(); }
+                        }
+                    }, new Runnable() {
+                        @Override
+                        public void run() {
+                            synchronized (lock) { ok[0] = false; done[0] = true; lock.notifyAll(); }
+                        }
+                    });
+                    if (!started) {
+                        synchronized (lock) { done[0] = true; lock.notifyAll(); }
                     }
-                }, new Runnable() {
-                    @Override
-                    public void run() {
-                        synchronized (lock) { ok[0] = false; done[0] = true; lock.notifyAll(); }
-                    }
-                });
-                if (!started) {
-                    synchronized (lock) { done[0] = true; lock.notifyAll(); }
+                }
+            });
+            synchronized (lock) {
+                long end = System.currentTimeMillis() + 20000L;
+                while (!done[0]) {
+                    long left = end - System.currentTimeMillis();
+                    if (left <= 0) break;
+                    try { lock.wait(left); } catch (InterruptedException ignored) { break; }
                 }
             }
-        });
-        synchronized (lock) {
-            long end = System.currentTimeMillis() + 20000L;
-            while (!done[0]) {
-                long left = end - System.currentTimeMillis();
-                if (left <= 0) break;
-                try { lock.wait(left); } catch (InterruptedException ignored) { break; }
-            }
+            return ok[0];
+        } finally {
+            XhsSaveFix.sNativeBatchDepth.decrementAndGet();
         }
-        return ok[0];
     }
 
     static void downloadBatchNative(final Activity act, final ClassLoader appCl,
@@ -1125,18 +1134,33 @@ public final class BatchImagePicker {
         final int[] ok = {0};
         final int[] liveOk = {0};
         final int[] skipped = {0};
+        final java.util.concurrent.atomic.AtomicBoolean batchDone =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable finishBatchOnce = new Runnable() {
+            @Override
+            public void run() {
+                if (!batchDone.compareAndSet(false, true)) return;
+                XhsSaveFix.sNativeBatchDepth.decrementAndGet();
+                prog.finish(ok[0], liveOk[0], skipped[0]);
+            }
+        };
         XhsSaveFix.sNativeBatchDepth.incrementAndGet();
-        runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped, prog);
+        try {
+            runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped, prog, finishBatchOnce);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "downloadBatchNative fatal err: " + t);
+            finishBatchOnce.run();
+        }
     }
 
     private static void runNextNative(final Context appCtx, final Activity seedAct,
                                       final ClassLoader appCl, final List<ImgItem> selected,
                                       final int idx, final int[] ok, final int[] liveOk,
-                                      final int[] skipped, final BatchSaveProgress.Session prog) {
+                                      final int[] skipped, final BatchSaveProgress.Session prog,
+                                      final Runnable finishBatchOnce) {
         final int total = selected.size();
         if (idx >= total) {
-            XhsSaveFix.sNativeBatchDepth.decrementAndGet();
-            prog.finish(ok[0], liveOk[0], skipped[0]);
+            finishBatchOnce.run();
             return;
         }
         final ImgItem item = selected.get(idx);
@@ -1150,12 +1174,26 @@ public final class BatchImagePicker {
                     public void run() {
                         if (advanced[0]) return;
                         advanced[0] = true;
-                        prog.step(idx + 1, ok[0]);
-                        runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog);
+                        prog.step(idx + 1, ok[0] + skipped[0]);
+                        try {
+                            runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog, finishBatchOnce);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + "runNextNative err: " + t);
+                            finishBatchOnce.run();
+                        }
                     }
                 });
             }
         };
+        BatchSaveProgress.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!advanced[0]) {
+                    XposedBridge.log(TAG + "batch-native item " + item.index + " timed out after 25s, advancing");
+                    advance.run();
+                }
+            }
+        }, 25000L);
         final FileCallback onOk = new FileCallback() {
             @Override
             public void onSaved(final File coverFile) {
@@ -1168,50 +1206,56 @@ public final class BatchImagePicker {
                     advance.run();
                     return;
                 }
-                Thread muxThread = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        File videoFile = null;
-                        int res = LivePhotoMuxer.SAVE_FAILED;
-                        try {
-                            long ts = System.currentTimeMillis();
-                            int seq = TEMP_FILE_SEQ.getAndIncrement();
-                            videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
-                            // Note: XHS 9.60.1 pw9.j.f(String, boolean) is presenter-DI bound, so motion video always uses item.liveVideoUrls.
-                            LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
-                            String baseName = "XHS_LIVE_" + ts + "_" + item.index;
-                            res = LivePhotoMuxer.saveLivePhoto(
-                                    appCtx, BatchSaveProgress.getCurrentActivityOr(seedAct),
-                                    appCl, coverFile, videoFile, baseName);
-                        } catch (Throwable err) {
-                            XposedBridge.log(TAG + "batch-native live item " + item.index + " mux failed (" + err + "), save cover");
-                        } finally {
-                            LivePhotoMuxer.safeDelete(videoFile);
-                        }
-                        if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
-                            LivePhotoMuxer.safeDelete(coverFile);
-                            ok[0]++;
-                            liveOk[0]++;
-                        } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
-                            LivePhotoMuxer.safeDelete(coverFile);
-                            ok[0]++;
-                        } else {
+                try {
+                    Thread muxThread = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            File videoFile = null;
+                            int res = LivePhotoMuxer.SAVE_FAILED;
                             try {
-                                byte[] covBytes = LivePhotoMuxer.ensureJpegBytes(LivePhotoMuxer.readAllBytes(coverFile));
-                                String name = "XHS_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + ".jpg";
-                                XhsSaveFix.saveBytesToGallery(appCtx, covBytes, name, "image/jpeg");
-                                ok[0]++;
-                            } catch (Throwable e2) {
-                                XposedBridge.log(TAG + "batch-native cover fallback err: " + e2);
-                            } finally {
+                                long ts = System.currentTimeMillis();
+                                int seq = TEMP_FILE_SEQ.getAndIncrement();
+                                videoFile = new File(appCtx.getCacheDir(), "xhs_nlive_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
+                                // Note: XHS 9.60.1 pw9.j.f(String, boolean) is presenter-DI bound, so motion video always uses item.liveVideoUrls.
+                                LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
+                                String baseName = "XHS_LIVE_" + ts + "_" + item.index;
+                                res = LivePhotoMuxer.saveLivePhoto(
+                                        appCtx, BatchSaveProgress.getCurrentActivityOr(seedAct),
+                                        appCl, coverFile, videoFile, baseName);
+                                if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
+                                    LivePhotoMuxer.safeDelete(coverFile);
+                                    ok[0]++;
+                                    liveOk[0]++;
+                                } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
+                                    LivePhotoMuxer.safeDelete(coverFile);
+                                    ok[0]++;
+                                } else {
+                                    try {
+                                        byte[] covBytes = LivePhotoMuxer.ensureJpegBytes(LivePhotoMuxer.readAllBytes(coverFile));
+                                        String name = "XHS_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + ".jpg";
+                                        XhsSaveFix.saveBytesToGallery(appCtx, covBytes, name, "image/jpeg");
+                                        ok[0]++;
+                                    } catch (Throwable e2) {
+                                        XposedBridge.log(TAG + "batch-native cover fallback err: " + e2);
+                                    } finally {
+                                        LivePhotoMuxer.safeDelete(coverFile);
+                                    }
+                                }
+                            } catch (Throwable err) {
+                                XposedBridge.log(TAG + "batch-native live item " + item.index + " mux failed: " + err);
                                 LivePhotoMuxer.safeDelete(coverFile);
+                            } finally {
+                                LivePhotoMuxer.safeDelete(videoFile);
+                                advance.run();
                             }
                         }
-                        advance.run();
-                    }
-                }, "xhs-savefix-nlive");
-                muxThread.setDaemon(true);
-                muxThread.start();
+                    }, "xhs-savefix-nlive");
+                    muxThread.setDaemon(true);
+                    muxThread.start();
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "muxThread start err: " + t);
+                    advance.run();
+                }
             }
         };
         final Runnable onErr = new Runnable() {
@@ -1223,31 +1267,41 @@ public final class BatchImagePicker {
         BatchSaveProgress.runOnMain(new Runnable() {
             @Override
             public void run() {
-                Activity liveAct = BatchSaveProgress.getCurrentActivityOr(seedAct);
-                if (liveAct == null) {
-                    if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
-                        Thread fb = new Thread(new Runnable() {
-                            @Override
-                            public void run() {
-                                int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
-                                if (r == 3) {
-                                    skipped[0]++;
-                                } else if (r > 0) {
-                                    ok[0]++;
-                                    if (r == 2) liveOk[0]++;
+                try {
+                    Activity liveAct = BatchSaveProgress.getCurrentActivityOr(seedAct);
+                    if (liveAct == null) {
+                        if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
+                            Thread fb = new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
+                                        if (r == 3) {
+                                            skipped[0]++;
+                                        } else if (r > 0) {
+                                            ok[0]++;
+                                            if (r == 2) liveOk[0]++;
+                                        }
+                                    } catch (Throwable t) {
+                                        XposedBridge.log(TAG + "batch-native fb err: " + t);
+                                    } finally {
+                                        advance.run();
+                                    }
                                 }
-                                advance.run();
-                            }
-                        }, "xhs-savefix-nfb");
-                        fb.setDaemon(true);
-                        fb.start();
-                    } else {
-                        onErr.run();
+                            }, "xhs-savefix-nfb");
+                            fb.setDaemon(true);
+                            fb.start();
+                        } else {
+                            onErr.run();
+                        }
+                        return;
                     }
-                    return;
+                    boolean started = callNativeSaveOne(liveAct, appCl, item, !isLive, onOk, onErr);
+                    if (!started) onErr.run();
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "runNextNative dispatch err: " + t);
+                    advance.run();
                 }
-                boolean started = callNativeSaveOne(liveAct, appCl, item, !isLive, onOk, onErr);
-                if (!started) onErr.run();
             }
         });
     }

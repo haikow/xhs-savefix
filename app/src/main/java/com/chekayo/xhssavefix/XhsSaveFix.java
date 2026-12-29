@@ -1012,21 +1012,28 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    private static final java.util.concurrent.ScheduledExecutorService DELETE_EXECUTOR =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "xhs-savefix-del");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+
     private static void scheduleDeleteFile(final File f, long delayMs) {
         if (f == null) return;
-        BatchSaveProgress.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                Thread del = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        LivePhotoMuxer.safeDelete(f);
-                    }
-                }, "xhs-savefix-del");
-                del.setDaemon(true);
-                del.start();
-            }
-        }, delayMs);
+        try {
+            DELETE_EXECUTOR.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    LivePhotoMuxer.safeDelete(f);
+                }
+            }, Math.max(0L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            LivePhotoMuxer.safeDelete(f);
+        }
     }
 
     private static void invokeNativeSave(java.lang.reflect.Member method, Object thisObj, Object[] origArgs) {
@@ -1178,7 +1185,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         XposedBridge.log("[xhs-savefix] raw-cdn dup callback err: " + cbErr);
                                     } finally {
                                         SUPPRESS_NATIVE_SAVE_UI.remove();
-                                        LivePhotoMuxer.safeDelete(stubFile);
+                                        scheduleDeleteFile(stubFile, 3000L);
                                     }
                                 }
                             });
@@ -2179,7 +2186,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final java.util.WeakHashMap<Object, NativeSnackbarMirror> NATIVE_SNACKBAR_STATES =
         new java.util.WeakHashMap<>();
-    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field> SNACKBAR_VG_FIELD_CACHE =
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field[]> SNACKBAR_VG_FIELD_CACHE =
         new java.util.concurrent.ConcurrentHashMap<>();
 
     private static NativeSnackbarMirror getSnackbarMirror(Object snackbarObj) {
@@ -2197,39 +2204,35 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         if (snackbarObj != null) {
             try {
                 Class<?> cls = snackbarObj.getClass();
-                java.lang.reflect.Field cachedField = SNACKBAR_VG_FIELD_CACHE.get(cls);
-                if (cachedField != null) {
-                    Object vg = cachedField.get(snackbarObj);
-                    if (vg instanceof android.view.View) {
-                        android.content.Context ctx = ((android.view.View) vg).getContext();
-                        while (ctx instanceof android.content.ContextWrapper) {
-                            if (ctx instanceof android.app.Activity) {
-                                return (android.app.Activity) ctx;
-                            }
-                            ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
-                        }
-                    }
-                } else {
+                java.lang.reflect.Field[] fields = SNACKBAR_VG_FIELD_CACHE.get(cls);
+                if (fields == null) {
+                    java.util.List<java.lang.reflect.Field> list = new java.util.ArrayList<>();
                     Class<?> c = cls;
                     while (c != null && c != Object.class) {
                         java.lang.reflect.Field[] fs = c.getDeclaredFields();
                         for (int i = 0; i < fs.length; i++) {
                             if (android.view.ViewGroup.class.isAssignableFrom(fs[i].getType())) {
                                 fs[i].setAccessible(true);
-                                SNACKBAR_VG_FIELD_CACHE.put(cls, fs[i]);
-                                Object vg = fs[i].get(snackbarObj);
-                                if (vg instanceof android.view.View) {
-                                    android.content.Context ctx = ((android.view.View) vg).getContext();
-                                    while (ctx instanceof android.content.ContextWrapper) {
-                                        if (ctx instanceof android.app.Activity) {
-                                            return (android.app.Activity) ctx;
-                                        }
-                                        ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
-                                    }
-                                }
+                                list.add(fs[i]);
                             }
                         }
                         c = c.getSuperclass();
+                    }
+                    fields = list.toArray(new java.lang.reflect.Field[0]);
+                    SNACKBAR_VG_FIELD_CACHE.put(cls, fields);
+                }
+                for (int i = 0; i < fields.length; i++) {
+                    Object vg = fields[i].get(snackbarObj);
+                    if (vg instanceof android.view.View) {
+                        android.content.Context ctx = ((android.view.View) vg).getContext();
+                        int depth = 0;
+                        while (ctx instanceof android.content.ContextWrapper && depth < 12) {
+                            if (ctx instanceof android.app.Activity) {
+                                return (android.app.Activity) ctx;
+                            }
+                            ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
+                            depth++;
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
@@ -2323,7 +2326,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 if (isSuppressingNativeSaveUi() || m.finished) return;
                                 String title = safeStrField(param.thisObject, "v");
                                 if (title == null || title.isEmpty()) title = "正在保存";
-                                if ((m.session == null || m.session.finished.get()) && pct > 0 && pct < 100) {
+                                if (m.session != null && m.session.finished.get()) {
+                                    m.finished = true;
+                                    return;
+                                }
+                                if (m.session == null && pct > 0 && pct < 100) {
                                     m.session = BatchSaveProgress.startNative(
                                         extractActivityFromSnackbar(param.thisObject), title);
                                 }
@@ -2350,7 +2357,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 if (isSuppressingNativeSaveUi() || m.finished) return;
                                 String title = safeStrField(param.thisObject, "v");
                                 if (title == null || title.isEmpty()) title = "正在保存";
-                                if ((m.session == null || m.session.finished.get()) && pct > 0 && pct < 100) {
+                                if (m.session != null && m.session.finished.get()) {
+                                    m.finished = true;
+                                    return;
+                                }
+                                if (m.session == null && pct > 0 && pct < 100) {
                                     m.session = BatchSaveProgress.startNative(
                                         extractActivityFromSnackbar(param.thisObject), title);
                                 }
@@ -4127,6 +4138,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 }, retryCount == 0 ? 100L : 250L);
+                return;
             }
             if (timeTv.getWidth() == 0) return;
         }
@@ -4137,12 +4149,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             rightOff = timeOff;
             rightmostView = timeTv;
         }
-        int curTopMargin = 0;
-        if (kittView != null && kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
-            curTopMargin = ((android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams()).topMargin;
+        int extraTop = 0;
+        if (kittView != null) {
+            final int tagLaidOutExtra = 0x7ACC0043;
+            if (!kittView.isLayoutRequested()) {
+                int curTopMargin = (kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams)
+                    ? ((android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams()).topMargin : 0;
+                extraTop = Math.max(0, curTopMargin - getOrigKittTopMargin(kittView));
+                kittView.setTag(tagLaidOutExtra, Integer.valueOf(extraTop));
+            } else {
+                Object laid = kittView.getTag(tagLaidOutExtra);
+                if (laid instanceof Integer) {
+                    extraTop = Math.max(0, ((Integer) laid).intValue());
+                }
+            }
         }
-        int extraTop = kittView != null ? Math.max(0, curTopMargin - getOrigKittTopMargin(kittView)) : 0;
-        int baseTimeTop = timeOff[1] - extraTop;
+        int baseTimeTop = Math.max(0, timeOff[1] - extraTop);
 
         android.content.Context ctx = timeTv.getContext();
         android.widget.TextView badge;

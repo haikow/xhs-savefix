@@ -264,7 +264,7 @@ public final class UpdatePrompt {
 
     static boolean isDisabledBadgeEnabledCached() {
         Boolean cached = sDisabledBadgeEnabled;
-        return cached == null ? false : cached.booleanValue();
+        return cached == null ? true : cached.booleanValue();
     }
 
     static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
@@ -335,6 +335,7 @@ public final class UpdatePrompt {
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         Activity act = (Activity) param.thisObject;
+                        BatchSaveProgress.trackActivity(act);
                         isRemoveWatermarkEnabled(act);
                         isDisabledBadgeEnabled(act);
                         isSkipDuplicateEnabled(act);
@@ -1160,22 +1161,24 @@ public final class UpdatePrompt {
             @Override
             public void run() {
                 String json = null;
+                Result parsed = null;
+                final List<CheckCallback> waiters;
                 try {
                     json = fetch(force);
                     if (json != null) {
                         latestJson = json;
                         lastCheckAt = System.currentTimeMillis();
                     }
+                    parsed = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
+                } catch (Throwable ignored) {
                 } finally {
-                    // draining happens below under same lock
+                    synchronized (PENDING_CBS) {
+                        checkingNow = false;
+                        waiters = new ArrayList<CheckCallback>(PENDING_CBS);
+                        PENDING_CBS.clear();
+                    }
                 }
-                final Result r = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
-                final List<CheckCallback> waiters;
-                synchronized (PENDING_CBS) {
-                    checkingNow = false;
-                    waiters = new ArrayList<CheckCallback>(PENDING_CBS);
-                    PENDING_CBS.clear();
-                }
+                final Result r = parsed;
                 if (act != null) {
                     act.runOnUiThread(new Runnable() {
                         @Override

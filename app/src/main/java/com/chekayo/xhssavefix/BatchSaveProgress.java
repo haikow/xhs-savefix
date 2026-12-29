@@ -66,7 +66,7 @@ public final class BatchSaveProgress {
     private static final Object STATE_LOCK = new Object();
     private static final List<Session> ACTIVE_SESSIONS = new ArrayList<>();
     private static boolean sChannelCreated = false;
-    private static boolean sPillHiddenByUser = false;
+    private static volatile boolean sPillHiddenByUser = false;
     private static boolean sShowingFinal = false;
     private static boolean sFinalSuccess = true;
     private static String sFinalText = "";
@@ -117,11 +117,17 @@ public final class BatchSaveProgress {
 
     private static void ensureLifecycleHook(Activity act) {
         if (!isAlive(act)) return;
+        Context appCtx = act.getApplicationContext();
+        if (!(appCtx instanceof Application)) {
+            if (!LIFECYCLE_HOOKED.get()) {
+                sResumedAct = new WeakReference<>(act);
+                sHasResumedAct = true;
+            }
+            return;
+        }
+        if (!LIFECYCLE_HOOKED.compareAndSet(false, true)) return;
         sResumedAct = new WeakReference<>(act);
         sHasResumedAct = true;
-        Context appCtx = act.getApplicationContext();
-        if (!(appCtx instanceof Application)) return;
-        if (!LIFECYCLE_HOOKED.compareAndSet(false, true)) return;
         try {
             ((Application) appCtx).registerActivityLifecycleCallbacks(
                     new Application.ActivityLifecycleCallbacks() {
@@ -296,9 +302,9 @@ public final class BatchSaveProgress {
         }
 
         void cancelSilent() {
-            if (!this.finished.compareAndSet(false, true)) return;
             boolean shouldHide;
             synchronized (STATE_LOCK) {
+                if (!this.finished.compareAndSet(false, true)) return;
                 ACTIVE_SESSIONS.remove(this);
                 shouldHide = ACTIVE_SESSIONS.isEmpty() && !sShowingFinal;
             }
@@ -311,18 +317,12 @@ public final class BatchSaveProgress {
         }
 
         private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
-            if (!this.finished.compareAndSet(false, true)) return;
-            this.done = total;
-            if (success) this.ok = total;
-            this.itemFraction = success ? 1f : 0f;
-            this.customStatus = null;
-
-            if (notifPosted && notifId != 0) {
-                boolean isVideo = modeLabel != null && modeLabel.contains("视频");
-                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg, isVideo);
-            }
-
             synchronized (STATE_LOCK) {
+                if (!this.finished.compareAndSet(false, true)) return;
+                this.done = total;
+                if (success) this.ok = total;
+                this.itemFraction = success ? 1f : 0f;
+                this.customStatus = null;
                 ACTIVE_SESSIONS.remove(this);
                 if (ACTIVE_SESSIONS.isEmpty()) {
                     if (sAutoHideTask != null) {
@@ -348,6 +348,10 @@ public final class BatchSaveProgress {
                     sAutoHideTask = hideTask;
                     MAIN.postDelayed(hideTask, hideDelayMs);
                 }
+            }
+            if (notifPosted && notifId != 0) {
+                boolean isVideo = modeLabel != null && modeLabel.contains("视频");
+                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg, isVideo);
             }
             refreshPillOnMain();
         }
@@ -393,7 +397,7 @@ public final class BatchSaveProgress {
                     }
                     if (!allNative) return;
                     for (Session s : ACTIVE_SESSIONS) {
-                        s.finished.set(true);
+                        s.finished.compareAndSet(false, true);
                     }
                     ACTIVE_SESSIONS.clear();
                 } else {
@@ -580,7 +584,16 @@ public final class BatchSaveProgress {
                     text = sFinalText;
                 } else {
                     Activity cur = getCurrentActivityOr(null);
-                    if (cur != null) detachPillFrom(cur);
+                    if (cur != null) {
+                        try {
+                            ViewGroup content = (ViewGroup) cur.findViewById(android.R.id.content);
+                            View existing = content == null ? null : content.findViewById(PILL_ID);
+                            if (existing != null && Boolean.TRUE.equals(existing.getTag(TAG_DISMISSING))) {
+                                return;
+                            }
+                        } catch (Throwable ignored) {}
+                        detachPillFrom(cur);
+                    }
                     return;
                 }
             }
@@ -688,6 +701,7 @@ public final class BatchSaveProgress {
                     public boolean onTouch(View v, android.view.MotionEvent ev) {
                         int action = ev.getActionMasked();
                         if (action == android.view.MotionEvent.ACTION_DOWN) {
+                            v.setTag(TAG_DISMISSING, null);
                             v.animate().setListener(null);
                             v.animate().cancel();
                             downX = ev.getRawX();
@@ -913,6 +927,9 @@ public final class BatchSaveProgress {
         runOnMain(new Runnable() {
             @Override
             public void run() {
+                synchronized (STATE_LOCK) {
+                    if (!ACTIVE_SESSIONS.isEmpty() || sShowingFinal) return;
+                }
                 try {
                     ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
                     if (content == null) return;

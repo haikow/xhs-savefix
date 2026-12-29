@@ -553,6 +553,7 @@ public final class LivePhotoMuxer {
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
         FileOutputStream fos = null;
         File outFile = null;
+        boolean saved = false;
         boolean useCache = Build.VERSION.SDK_INT >= 29;
         try {
             Class<?> cls = appCl.loadClass("com.huawei.camerakit.livephotosdk.LivePhotoUtils");
@@ -578,18 +579,17 @@ public final class LivePhotoMuxer {
                 } else {
                     scanMediaFile(ctx, outFile);
                 }
+                saved = true;
                 XposedBridge.log(TAG + "livephoto muxed via Huawei LivePhotoUtils: " + outFile.getName());
                 return true;
             }
-            safeDelete(outFile);
         } catch (Throwable t) {
-            safeDelete(outFile);
             XposedBridge.log(TAG + "Huawei LivePhotoUtils err: " + t);
         } finally {
             if (fos != null) {
                 try { fos.close(); } catch (Throwable ignored) {}
             }
-            if (useCache) safeDelete(outFile);
+            if (!saved || useCache) safeDelete(outFile);
         }
         return false;
     }
@@ -754,6 +754,9 @@ public final class LivePhotoMuxer {
     }
 
     private static void saveFileToGalleryStream(Context ctx, File src, String displayName, String mime) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) {
+            throw new IOException("saveFileToGalleryStream requires API >= 29");
+        }
         android.content.ContentResolver resolver = ctx.getContentResolver();
         android.content.ContentValues cv = new android.content.ContentValues();
         cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
@@ -792,77 +795,6 @@ public final class LivePhotoMuxer {
                 XhsSaveFix.deleteGalleryUri(ctx, uri);
             }
         }
-    }
-
-    /**
-     * 构造符合 Google Motion Photo V2 + MicroVideo V1 规范的 JPEG+MP4 字节流。
-     */
-    static byte[] buildMotionPhotoBytes(byte[] jpegBytes, byte[] mp4Bytes) throws IOException {
-        if (!isJpeg(jpegBytes)) {
-            throw new IOException("cover is not a valid JPEG");
-        }
-        int mp4Len = mp4Bytes.length;
-        String xmp =
-                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">\n"
-                + "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
-                + "    <rdf:Description rdf:about=\"\"\n"
-                + "        xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\"\n"
-                + "        xmlns:Camera=\"http://ns.google.com/photos/1.0/camera/\"\n"
-                + "        xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
-                + "        xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
-                + "        GCamera:MicroVideo=\"1\"\n"
-                + "        GCamera:MicroVideoVersion=\"1\"\n"
-                + "        GCamera:MicroVideoOffset=\"" + mp4Len + "\"\n"
-                + "        GCamera:MicroVideoPresentationTimestampUs=\"-1\"\n"
-                + "        Camera:MotionPhoto=\"1\"\n"
-                + "        Camera:MotionPhotoVersion=\"1\"\n"
-                + "        Camera:MotionPhotoPresentationTimestampUs=\"-1\">\n"
-                + "      <Container:Directory>\n"
-                + "        <rdf:Seq>\n"
-                + "          <rdf:li rdf:parseType=\"Resource\">\n"
-                + "            <Container:Item\n"
-                + "                Item:Mime=\"image/jpeg\"\n"
-                + "                Item:Semantic=\"Primary\"\n"
-                + "                Item:Length=\"0\"\n"
-                + "                Item:Padding=\"0\"/>\n"
-                + "          </rdf:li>\n"
-                + "          <rdf:li rdf:parseType=\"Resource\">\n"
-                + "            <Container:Item\n"
-                + "                Item:Mime=\"video/mp4\"\n"
-                + "                Item:Semantic=\"MotionPhoto\"\n"
-                + "                Item:Length=\"" + mp4Len + "\"\n"
-                + "                Item:Padding=\"0\"/>\n"
-                + "          </rdf:li>\n"
-                + "        </rdf:Seq>\n"
-                + "      </Container:Directory>\n"
-                + "    </rdf:Description>\n"
-                + "  </rdf:RDF>\n"
-                + "</x:xmpmeta>";
-
-        byte[] header = "http://ns.adobe.com/xap/1.0/\0".getBytes(StandardCharsets.US_ASCII);
-        byte[] xmpBytes = xmp.getBytes(StandardCharsets.UTF_8);
-        int payloadLen = header.length + xmpBytes.length;
-        int app1Len = payloadLen + 2;
-        if (app1Len > 0xFFFF) {
-            throw new IOException("XMP APP1 segment too large: " + app1Len);
-        }
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream(jpegBytes.length + mp4Len + app1Len + 4);
-        // SOI
-        out.write(0xFF);
-        out.write(0xD8);
-        // APP1 XMP
-        out.write(0xFF);
-        out.write(0xE1);
-        out.write((app1Len >> 8) & 0xFF);
-        out.write(app1Len & 0xFF);
-        out.write(header);
-        out.write(xmpBytes);
-        // Remaining JPEG
-        out.write(jpegBytes, 2, jpegBytes.length - 2);
-        // Appended MP4
-        out.write(mp4Bytes);
-        return out.toByteArray();
     }
 
     static byte[] readAllBytes(File f) throws IOException {
