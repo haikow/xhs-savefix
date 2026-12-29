@@ -1636,6 +1636,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 return;
                             }
                             final android.app.Activity act = (android.app.Activity) args[1];
+                            BatchSaveProgress.trackActivity(act);
                             UpdatePrompt.isRemoveWatermarkEnabled(act);
                             final Object noteFeed = args[3];
                             final List<BatchImagePicker.ImgItem> images = BatchImagePicker.extractImages(noteFeed);
@@ -2012,6 +2013,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (args == null || args.length < 11) return;
                             if (!(args[0] instanceof android.app.Activity)) return;
                             final android.app.Activity act = (android.app.Activity) args[0];
+                            BatchSaveProgress.trackActivity(act);
                             UpdatePrompt.isRemoveWatermarkEnabled(act);
                             final String fileId = args[1] instanceof String ? (String) args[1] : null;
                             final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
@@ -2141,20 +2143,74 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class NativeSnackbarMirror {
+        BatchSaveProgress.Session session;
+        boolean finished;
+        int lastProgress;
+    }
+
+    private static final java.util.WeakHashMap<Object, NativeSnackbarMirror> NATIVE_SNACKBAR_MIRRORS =
+        new java.util.WeakHashMap<>();
+
+    private static NativeSnackbarMirror getSnackbarMirror(Object snackbarObj) {
+        synchronized (NATIVE_SNACKBAR_MIRRORS) {
+            NativeSnackbarMirror m = NATIVE_SNACKBAR_MIRRORS.get(snackbarObj);
+            if (m == null) {
+                m = new NativeSnackbarMirror();
+                NATIVE_SNACKBAR_MIRRORS.put(snackbarObj, m);
+            }
+            return m;
+        }
+    }
+
+    private static android.app.Activity extractActivityFromSnackbar(Object snackbarObj) {
+        if (snackbarObj != null) {
+            try {
+                Class<?> c = snackbarObj.getClass();
+                while (c != null && c != Object.class) {
+                    java.lang.reflect.Field[] fs = c.getDeclaredFields();
+                    for (int i = 0; i < fs.length; i++) {
+                        if (android.view.ViewGroup.class.isAssignableFrom(fs[i].getType())) {
+                            fs[i].setAccessible(true);
+                            Object vg = fs[i].get(snackbarObj);
+                            if (vg instanceof android.view.View) {
+                                android.content.Context ctx = ((android.view.View) vg).getContext();
+                                while (ctx instanceof android.content.ContextWrapper) {
+                                    if (ctx instanceof android.app.Activity) {
+                                        return (android.app.Activity) ctx;
+                                    }
+                                    ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
+                                }
+                            }
+                        }
+                    }
+                    c = c.getSuperclass();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return BatchSaveProgress.getCurrentActivityOr(null);
+    }
+
     /**
-     * 1.65 原生底部保存成功栏适配：
-     * - 全局隐藏原生「微信 分享」按钮（setShowShare 置 false，field C 置 false）
-     * - 仅在 CDN 原图/去重跳过回调 origArgs[6] 同步执行期间，抑制重复的原生底部「保存成功」栏及频控居中吐司
+     * 1.65 统一所有保存状态 UI 到底部圆环胶囊：
+     * - 将原生底部 SaveProgressWithShareSnackbar（q6c.j / k9c.j）镜像重定向到 BatchSaveProgress 胶囊
+     * - 全局隐藏原生「微信 分享」按钮，并保留未混淆 ViewBinding 构造函数兜底
+     * - 将频控居中白色「保存成功」吐司（ggd.o.g / hid.o.g）重定向到同一个底部胶囊
      */
     private void hookNativeSaveSnackbar(XC_LoadPackage.LoadPackageParam lpparam) {
         String[][] snackbarCandidates = {
-            {"q6c.j", "Y", "a0"}, // 9.60.1
-            {"k9c.j", "b", "d"}   // 9.56.0
+            // {clsName, showMethod, successMethod, dismissMethod, progressIntMethod, progressSuffixMethod, shareTrackMethod}
+            {"q6c.j", "Y", "a0", "X", "W", "Z", "u"}, // 9.60.1
+            {"k9c.j", "b", "d",  "a", "W", "c", "z"}  // 9.56.0
         };
         for (int i = 0; i < snackbarCandidates.length; i++) {
             final String clsName = snackbarCandidates[i][0];
             final String showMethod = snackbarCandidates[i][1];
             final String successMethod = snackbarCandidates[i][2];
+            final String dismissMethod = snackbarCandidates[i][3];
+            final String progressIntMethod = snackbarCandidates[i][4];
+            final String progressSuffixMethod = snackbarCandidates[i][5];
+            final String shareTrackMethod = snackbarCandidates[i][6];
             try {
                 final Class<?> clsObj = lpparam.classLoader.loadClass(clsName);
                 try {
@@ -2169,32 +2225,131 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             param.args[0] = Boolean.FALSE;
                         }
                     });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, "reset",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            m.finished = false;
+                            m.lastProgress = 0;
+                        }
+                    });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, "getProgress",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            param.setResult(Integer.valueOf(m.lastProgress));
+                        }
+                    });
+                try {
+                    XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, shareTrackMethod,
+                        int.class, "kotlin.jvm.functions.Function0",
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(null);
+                            }
+                        });
+                } catch (Throwable ignored) {}
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, progressIntMethod, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
+                                return;
+                            }
+                            int pct = ((Integer) param.args[0]).intValue();
+                            if (pct < 0) pct = 0;
+                            if (pct > 100) pct = 100;
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            m.lastProgress = pct;
+                            if (isSuppressingNativeSaveUi() || m.finished || m.session == null) return;
+                            String title = safeStrField(param.thisObject, "v");
+                            if (title == null || title.isEmpty()) title = "正在保存";
+                            m.session.setStatus(title + " " + pct + "%", pct / 100f);
+                        }
+                    });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, progressSuffixMethod,
+                    int.class, String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
+                                return;
+                            }
+                            int pct = ((Integer) param.args[0]).intValue();
+                            if (pct < 0) pct = 0;
+                            if (pct > 100) pct = 100;
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            m.lastProgress = pct;
+                            if (isSuppressingNativeSaveUi() || m.finished || m.session == null) return;
+                            String title = safeStrField(param.thisObject, "v");
+                            if (title == null || title.isEmpty()) title = "正在保存";
+                            String rawSuffix = (param.args.length >= 2 && param.args[1] instanceof String)
+                                ? (String) param.args[1] : null;
+                            String suffix = (rawSuffix != null && !rawSuffix.isEmpty())
+                                ? (" " + rawSuffix) : (" " + pct + "%");
+                            m.session.setStatus(title + suffix, pct / 100f);
+                        }
+                    });
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, successMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            m.finished = true;
+                            m.lastProgress = 100;
                             if (isSuppressingNativeSaveUi()) {
-                                param.setResult(null);
+                                if (m.session != null && !m.session.finished) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
                                 return;
                             }
-                            try {
-                                java.lang.reflect.Field cf = clsObj.getDeclaredField("C");
-                                cf.setAccessible(true);
-                                cf.setBoolean(param.thisObject, false);
-                            } catch (Throwable ignored) {}
+                            String title = safeStrField(param.thisObject, "w");
+                            if (title == null || title.isEmpty()) title = "保存成功";
+                            if (m.session != null && !m.session.finished) {
+                                m.session.finishSingle(true, title);
+                                m.session = null;
+                            } else {
+                                BatchSaveProgress.showTransient(
+                                    extractActivityFromSnackbar(param.thisObject), true, title);
+                            }
                         }
                     });
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, showMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            if (isSuppressingNativeSaveUi()) {
-                                param.setResult(null);
+                            param.setResult(null);
+                            if (isSuppressingNativeSaveUi()) return;
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            if (m.finished) return;
+                            if (m.session == null || m.session.finished) {
+                                String title = safeStrField(param.thisObject, "v");
+                                m.session = BatchSaveProgress.startNative(
+                                    extractActivityFromSnackbar(param.thisObject), title);
                             }
                         }
                     });
+                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, dismissMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            if (m.session != null && !m.session.finished) {
+                                m.session.cancelSilent();
+                            }
+                            m.session = null;
+                        }
+                    });
                 XposedBridge.log("[xhs-savefix] hooked " + clsName
-                    + " (hide WeChat share + dedup save snackbar)");
+                    + " (unify save snackbar to bottom capsule + hide WeChat share)");
                 break;
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + clsName + " failed (non-fatal): " + t);
@@ -2257,16 +2412,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!isSuppressingNativeSaveUi()) return;
                             if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
-                                String msg = param.args[0].toString();
-                                if (msg.contains("保存成功")) {
+                                String msg = param.args[0].toString().trim();
+                                if ("保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg)) {
                                     param.setResult(null);
+                                    if (!isSuppressingNativeSaveUi()) {
+                                        BatchSaveProgress.showTransient(null, true, msg);
+                                    }
                                 }
                             }
                         }
                     });
-                XposedBridge.log("[xhs-savefix] hooked " + toastCls + ".g (dedup save toast)");
+                XposedBridge.log("[xhs-savefix] hooked " + toastCls + ".g (unify save-success toast to capsule)");
                 break;
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + toastCls + ".g failed (non-fatal): " + t);
@@ -2353,6 +2510,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             } catch (Throwable ignored) {}
                             if (!(actObj instanceof android.app.Activity)) return;
                             final android.app.Activity act = (android.app.Activity) actObj;
+                            BatchSaveProgress.trackActivity(act);
 
                             final String imgFileId = safeStrField(iVar, "a");
                             final String imgUrl = safeStrField(iVar, "c");

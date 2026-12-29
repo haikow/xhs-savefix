@@ -88,6 +88,10 @@ public final class BatchSaveProgress {
         MAIN.postDelayed(r, Math.max(0L, delayMs));
     }
 
+    static void trackActivity(Activity act) {
+        if (act != null) ensureLifecycleHook(act);
+    }
+
     static Activity getCurrentActivityOr(Activity fallback) {
         WeakReference<Activity> ref = sResumedAct;
         Activity a = ref == null ? null : ref.get();
@@ -192,7 +196,7 @@ public final class BatchSaveProgress {
                 lastUiMs = now;
                 refreshPillOnMain();
             }
-            if (byteMode) {
+            if (byteMode && notifId != 0) {
                 boolean shouldPost = notifPosted
                         || tot >= SINGLE_NOTIF_BYTES_THRESHOLD
                         || (now - startMs) >= SINGLE_NOTIF_TIME_THRESHOLD_MS;
@@ -261,6 +265,22 @@ public final class BatchSaveProgress {
             finishInternal(success, finalMsg, notifMsg, 1900L);
         }
 
+        void cancelSilent() {
+            if (this.finished) return;
+            this.finished = true;
+            boolean shouldHide;
+            synchronized (STATE_LOCK) {
+                ACTIVE_SESSIONS.remove(this);
+                shouldHide = ACTIVE_SESSIONS.isEmpty() && !sShowingFinal;
+            }
+            if (shouldHide) {
+                Activity cur = getCurrentActivityOr(null);
+                if (cur != null) animateDetachPillFrom(cur);
+            } else {
+                refreshPillOnMain();
+            }
+        }
+
         private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
             if (this.finished) return;
             this.finished = true;
@@ -269,7 +289,7 @@ public final class BatchSaveProgress {
             this.itemFraction = success ? 1f : 0f;
             this.customStatus = null;
 
-            if (notifPosted) {
+            if (notifPosted && notifId != 0) {
                 boolean isVideo = modeLabel != null && modeLabel.contains("视频");
                 notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg, isVideo);
             }
@@ -303,6 +323,61 @@ public final class BatchSaveProgress {
             }
             refreshPillOnMain();
         }
+    }
+
+    static Session startNative(Activity act, String initialTitle) {
+        Activity live = isAlive(act) ? act : getCurrentActivityOr(act);
+        if (live != null) ensureLifecycleHook(live);
+        Context appCtx = live != null ? live.getApplicationContext() : null;
+        if (appCtx == null) appCtx = live;
+        Session s = new Session(appCtx, "原生保存", 1, 0, true);
+        s.pillReady = true;
+        s.customStatus = (initialTitle == null || initialTitle.isEmpty()) ? "正在保存…" : initialTitle;
+        s.itemFraction = -1f;
+        synchronized (STATE_LOCK) {
+            if (sAutoHideTask != null) {
+                MAIN.removeCallbacks(sAutoHideTask);
+                sAutoHideTask = null;
+            }
+            sShowingFinal = false;
+            sPillHiddenByUser = false;
+            ACTIVE_SESSIONS.add(s);
+        }
+        refreshPillOnMain();
+        return s;
+    }
+
+    static void showTransient(Activity optAct, boolean success, String msg) {
+        Activity act = isAlive(optAct) ? optAct : getCurrentActivityOr(null);
+        if (act == null) return;
+        ensureLifecycleHook(act);
+        String display = (msg == null || msg.isEmpty()) ? (success ? "保存成功" : "保存失败") : msg;
+        synchronized (STATE_LOCK) {
+            if (!ACTIVE_SESSIONS.isEmpty()) return;
+            if (sAutoHideTask != null) {
+                MAIN.removeCallbacks(sAutoHideTask);
+                sAutoHideTask = null;
+            }
+            sShowingFinal = true;
+            sFinalSuccess = success;
+            sFinalText = display;
+            sPillHiddenByUser = false;
+            final Runnable hideTask = new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (STATE_LOCK) {
+                        if (!ACTIVE_SESSIONS.isEmpty()) return;
+                        sShowingFinal = false;
+                        sAutoHideTask = null;
+                    }
+                    Activity cur = getCurrentActivityOr(null);
+                    if (cur != null) animateDetachPillFrom(cur);
+                }
+            };
+            sAutoHideTask = hideTask;
+            MAIN.postDelayed(hideTask, 1900L);
+        }
+        refreshPillOnMain();
     }
 
     static Session start(Activity act, String modeLabel, int total) {
