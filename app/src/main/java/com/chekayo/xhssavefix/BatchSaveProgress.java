@@ -233,13 +233,13 @@ public final class BatchSaveProgress {
             String finalMsg;
             String notifMsg;
             if (skippedCount > 0 && okCount == 0) {
-                finalMsg = "下载成功 已跳过相册存在的相同的图片";
+                finalMsg = "下载成功\n已跳过相册存在的相同的图片";
                 notifMsg = "下载成功，已跳过相册存在的 " + skippedCount + " 张相同图片";
             } else if (skippedCount > 0) {
                 finalMsg = liveOkCount > 0
-                        ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况，已跳过 " + skippedCount + " 张相同）")
-                        : ("下载成功 " + okCount + " 张，已跳过 " + skippedCount + " 张相同图片");
-                notifMsg = finalMsg + "（" + modeLabel + "）";
+                        ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）\n已跳过 " + skippedCount + " 张相同图片")
+                        : ("下载成功 " + okCount + " 张\n已跳过 " + skippedCount + " 张相同图片");
+                notifMsg = finalMsg.replace('\n', '，') + "（" + modeLabel + "）";
             } else {
                 finalMsg = liveOkCount > 0
                         ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
@@ -252,7 +252,8 @@ public final class BatchSaveProgress {
         }
 
         void finishSingle(boolean success, String finalMsg) {
-            finishInternal(success, finalMsg, finalMsg, 1900L);
+            String notifMsg = finalMsg == null ? "" : finalMsg.replace('\n', ' ');
+            finishInternal(success, finalMsg, notifMsg, 1900L);
         }
 
         private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
@@ -490,10 +491,10 @@ public final class BatchSaveProgress {
                 pill.setId(PILL_ID);
                 pill.setOrientation(LinearLayout.HORIZONTAL);
                 pill.setGravity(Gravity.CENTER_VERTICAL);
-                pill.setPadding(dp(act, 14), dp(act, 8), dp(act, 15), dp(act, 8));
+                pill.setPadding(dp(act, 12), dp(act, 7), dp(act, 13), dp(act, 7));
                 GradientDrawable bg = new GradientDrawable();
                 bg.setColor(night ? 0xF0242426 : 0xF5FFFFFF);
-                bg.setCornerRadius(dp(act, 22));
+                bg.setCornerRadius(dp(act, 18));
                 bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x26FFFFFF : 0x18000000);
                 pill.setBackground(bg);
                 if (Build.VERSION.SDK_INT >= 21) {
@@ -511,12 +512,12 @@ public final class BatchSaveProgress {
                 });
 
                 ring = new RingProgressView(act, night);
-                LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(act, 18), dp(act, 18));
-                ringLp.rightMargin = dp(act, 9);
+                LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(act, 15), dp(act, 15));
+                ringLp.rightMargin = dp(act, 7);
                 pill.addView(ring, ringLp);
 
                 iconTv = new TextView(act);
-                iconTv.setTextSize(13.5f);
+                iconTv.setTextSize(12f);
                 iconTv.setTypeface(null, Typeface.BOLD);
                 LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -524,10 +525,12 @@ public final class BatchSaveProgress {
                 pill.addView(iconTv, iconLp);
 
                 labelTv = new TextView(act);
-                labelTv.setTextSize(13f);
-                labelTv.setTypeface(null, Typeface.BOLD);
+                labelTv.setTextSize(11.5f);
+                labelTv.setTypeface(null, Typeface.NORMAL);
                 labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
-                labelTv.setSingleLine(true);
+                labelTv.setSingleLine(false);
+                labelTv.setMaxLines(2);
+                labelTv.setLineSpacing(dp(act, 1.5f), 1.0f);
                 labelTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 pill.addView(labelTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -549,11 +552,33 @@ public final class BatchSaveProgress {
             } else {
                 ring.setVisibility(View.GONE);
                 iconTv.setVisibility(View.VISIBLE);
+                iconTv.setTextSize(12f);
                 iconTv.setText(success ? "✓" : "✕");
                 iconTv.setTextColor(success ? 0xFF34C759 : BatchImagePicker.COLOR_XHS_RED);
             }
-            labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
-            labelTv.setText(text);
+            int primaryColor = night ? 0xFFF2F2F2 : 0xFF222222;
+            int secondaryColor = night ? 0xFFC2C2C6 : 0xFF666666;
+            labelTv.setTextSize(11.5f);
+            labelTv.setTypeface(null, Typeface.NORMAL);
+            labelTv.setTextColor(primaryColor);
+            if (text != null) {
+                int nl = text.indexOf('\n');
+                android.text.SpannableString ss = new android.text.SpannableString(text);
+                if (nl > 0 && nl < text.length() - 1) {
+                    ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                            0, nl, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ss.setSpan(new android.text.style.RelativeSizeSpan(0.90f),
+                            nl + 1, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ss.setSpan(new android.text.style.ForegroundColorSpan(secondaryColor),
+                            nl + 1, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else {
+                    ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                            0, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                labelTv.setText(ss);
+            } else {
+                labelTv.setText("");
+            }
             pill.bringToFront();
         } catch (Throwable t) {
             XposedBridge.log(TAG + "attachOrUpdatePill err: " + t);

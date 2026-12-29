@@ -1042,7 +1042,7 @@ public final class BatchImagePicker {
                 }
                 if (singleMode) {
                     if (skipped > 0) {
-                        prog.finishSingle(true, "下载成功 已跳过相册存在的相同的图片");
+                        prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
                     } else if (ok > 0) {
                         String msg = liveOk > 0
                                 ? "已保存实况照片"

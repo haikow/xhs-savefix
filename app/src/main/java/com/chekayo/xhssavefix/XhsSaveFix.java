@@ -1077,7 +1077,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             XposedBridge.log("[xhs-savefix] raw-cdn skipped duplicate: " + displayName
                                 + " (" + finalBytes.length + "B)");
                             if (prog != null) {
-                                prog.finishSingle(true, "下载成功 已跳过相册存在的相同的图片");
+                                prog.finishSingle(true, "下载成功\n已跳过相册存在的相同的图片");
                             }
                             act.runOnUiThread(new Runnable() {
                                 @Override
