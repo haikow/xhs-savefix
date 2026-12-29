@@ -632,6 +632,16 @@ public final class BatchImagePicker {
             copy.recycle();
         }
 
+        private void snapBackIfNeeded() {
+            if (!dismissing && getTranslationY() > 0f) {
+                animate()
+                        .translationY(0f)
+                        .setDuration(180L)
+                        .setInterpolator(new DecelerateInterpolator(1.8f))
+                        .start();
+            }
+        }
+
         private void recycleTracker() {
             if (velocityTracker != null) {
                 velocityTracker.recycle();
@@ -692,6 +702,7 @@ public final class BatchImagePicker {
                 if (!dragging) {
                     recycleTracker();
                     targetScroll = null;
+                    snapBackIfNeeded();
                 }
                 return false;
             }
@@ -770,6 +781,8 @@ public final class BatchImagePicker {
                                 .setInterpolator(new DecelerateInterpolator(1.8f))
                                 .start();
                     }
+                } else {
+                    snapBackIfNeeded();
                 }
                 return true;
             }

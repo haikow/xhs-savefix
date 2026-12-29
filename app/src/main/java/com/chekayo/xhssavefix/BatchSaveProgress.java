@@ -518,7 +518,7 @@ public final class BatchSaveProgress {
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                         Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-                lp.topMargin = statusBarH(act) + dp(act, 10);
+                lp.topMargin = statusBarH(act) + dp(act, 64);
                 content.addView(pill, lp);
             }
 

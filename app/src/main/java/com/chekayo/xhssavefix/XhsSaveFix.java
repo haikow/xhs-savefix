@@ -1376,6 +1376,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             File dst = new File(dir, displayName);
             java.io.FileInputStream fis = null;
             FileOutputStream fos = null;
+            boolean copiedOk = false;
             try {
                 fis = new java.io.FileInputStream(srcFile);
                 fos = new FileOutputStream(dst);
@@ -1385,12 +1386,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     fos.write(buf, 0, n);
                 }
                 fos.flush();
+                copiedOk = true;
             } finally {
                 if (fis != null) {
                     try { fis.close(); } catch (Throwable ignored) {}
                 }
                 if (fos != null) {
                     try { fos.close(); } catch (Throwable ignored) {}
+                }
+                if (!copiedOk) {
+                    LivePhotoMuxer.safeDelete(dst);
                 }
             }
             android.net.Uri uri = android.net.Uri.fromFile(dst);
@@ -1460,7 +1465,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         showClarityChoiceDialog(
             act,
             "选择视频保存方式",
-            "CDN下载视频：直接下载 CDN 原始视频流，跳过二次处理\n原生压缩MP4：小红书自带保存流程（去水印可选）",
+            "CDN下载视频：直接下载原始视频流，无二次转码\n原生压缩MP4：小红书自带保存流程（去水印可选）",
             "CDN下载视频",
             "原生压缩MP4",
             new AskConsumer() {
