@@ -5,10 +5,12 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.DialogInterface;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.DisplayMetrics;
@@ -222,7 +224,7 @@ public final class BatchImagePicker {
         final TextView titleTv = new TextView(act);
         titleTv.setTextSize(16f);
         titleTv.setTypeface(null, Typeface.BOLD);
-        titleTv.setTextColor(0xFF222222);
+        titleTv.setTextColor(colorTextPrimary(act));
         header.addView(titleTv, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -268,7 +270,7 @@ public final class BatchImagePicker {
         rawLp.rightMargin = dp(act, 8);
         actionRow.addView(btnRaw, rawLp);
 
-        final TextView btnCmp = makeActionBtn(act, COLOR_DARK_BTN, Color.WHITE, true);
+        final TextView btnCmp = makeActionBtn(act, colorSecondaryFill(act), colorTextPrimary(act), true);
         LinearLayout.LayoutParams cmpLp = new LinearLayout.LayoutParams(
                 0, dp(act, 42), 1f);
         actionRow.addView(btnCmp, cmpLp);
@@ -352,7 +354,7 @@ public final class BatchImagePicker {
             FrameLayout cell = new FrameLayout(act);
             cell.setClickable(true);
             GradientDrawable cellBg = new GradientDrawable();
-            cellBg.setColor(0xFFEFEFEF);
+            cellBg.setColor(colorSecondaryFill(act));
             cellBg.setCornerRadius(dp(act, 6));
             cell.setBackground(cellBg);
             if (Build.VERSION.SDK_INT >= 21) {
@@ -556,12 +558,100 @@ public final class BatchImagePicker {
         tv.setBackground(bg);
     }
 
+    static boolean isNightMode(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            int mode = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            return mode == Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int colorSurface(Context ctx) {
+        return isNightMode(ctx) ? 0xFF1E1E1E : 0xFFFFFFFF;
+    }
+
+    static int colorSheetBg(Context ctx) {
+        return isNightMode(ctx) ? 0xFF121212 : 0xFFF5F5F5;
+    }
+
+    static int colorSecondaryFill(Context ctx) {
+        return isNightMode(ctx) ? 0xFF2C2C2E : 0xFFF2F2F2;
+    }
+
+    static int colorTextPrimary(Context ctx) {
+        return isNightMode(ctx) ? 0xFFEAEAEA : 0xFF222222;
+    }
+
+    static int colorTextSecondary(Context ctx) {
+        return isNightMode(ctx) ? 0xFFA0A0A0 : 0xFF666666;
+    }
+
+    static int colorTextMuted(Context ctx) {
+        return isNightMode(ctx) ? 0xFF777777 : 0xFF999999;
+    }
+
+    static int colorDivider(Context ctx) {
+        return isNightMode(ctx) ? 0x1AFFFFFF : 0x14000000;
+    }
+
+    static LinearLayout makeBottomSheetRoot(Activity act, boolean grouped) {
+        LinearLayout root = new LinearLayout(act);
+        root.setOrientation(LinearLayout.VERTICAL);
+        float r = dp(act, 16);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(grouped ? colorSheetBg(act) : colorSurface(act));
+        bg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+        root.setBackground(bg);
+
+        View handle = new View(act);
+        GradientDrawable hbg = new GradientDrawable();
+        hbg.setColor(isNightMode(act) ? 0x44FFFFFF : 0x22000000);
+        hbg.setCornerRadius(dp(act, 2));
+        handle.setBackground(hbg);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(act, 36), dp(act, 4));
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.topMargin = dp(act, 10);
+        hlp.bottomMargin = dp(act, 6);
+        root.addView(handle, hlp);
+        return root;
+    }
+
+    static void applyBottomSheetWindow(AlertDialog dialog, Activity act) {
+        try {
+            Window w = dialog.getWindow();
+            if (w != null) {
+                w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                w.setGravity(Gravity.BOTTOM);
+                w.setWindowAnimations(android.R.style.Animation_InputMethod);
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+                lp.horizontalMargin = 0f;
+                w.setAttributes(lp);
+                View decor = w.getDecorView();
+                if (decor != null) {
+                    decor.setPadding(0, 0, 0, 0);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static int navBarInset(Context ctx) {
+        try {
+            int id = ctx.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (id > 0) return ctx.getResources().getDimensionPixelSize(id);
+        } catch (Throwable ignored) {}
+        return dp(ctx, 16);
+    }
+
     static LinearLayout makeCardRoot(Activity act, int padH, int padTop, int padBottom) {
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(padH, padTop, padH, padBottom);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.WHITE);
+        bg.setColor(colorSurface(act));
         bg.setCornerRadius(dp(act, 14));
         root.setBackground(bg);
         return root;
@@ -571,7 +661,7 @@ public final class BatchImagePicker {
         TextView tv = new TextView(ctx);
         tv.setText("取消");
         tv.setTextSize(14f);
-        tv.setTextColor(0xFF666666);
+        tv.setTextColor(colorTextSecondary(ctx));
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(0, dp(ctx, 10), 0, dp(ctx, 2));
         tv.setClickable(true);
@@ -586,7 +676,7 @@ public final class BatchImagePicker {
                 lp.width = dialogW;
                 w.setAttributes(lp);
                 GradientDrawable wbg = new GradientDrawable();
-                wbg.setColor(Color.WHITE);
+                wbg.setColor(colorSurface(act));
                 wbg.setCornerRadius(dp(act, 14));
                 w.setBackgroundDrawable(wbg);
             }
@@ -658,15 +748,24 @@ public final class BatchImagePicker {
         return null;
     }
 
-    private static int saveRawLiveOrStatic(Context appCtx, Activity optAct, ClassLoader appCl, ImgItem item) {
+    private static int saveRawLiveOrStatic(Context appCtx, Activity optAct, ClassLoader appCl,
+                                           ImgItem item, final BatchSaveProgress.Session prog,
+                                           final boolean singleMode) {
         if (item == null || item.cdnToken == null || item.cdnToken.isEmpty()) return 0;
+        final BatchSaveProgress.ProgressListener listener = prog == null ? null
+                : new BatchSaveProgress.ProgressListener() {
+                    @Override
+                    public void onProgress(long downloadedBytes, long totalBytes) {
+                        prog.updateBytes(downloadedBytes, totalBytes);
+                    }
+                };
         if (item.isLivePhoto()) {
             File coverFile = null;
             File videoFile = null;
             try {
                 byte[][] outBytes = new byte[1][];
                 String[] outMeta = new String[2];
-                XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta);
+                XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta, listener);
                 byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(outBytes[0]);
                 long ts = System.currentTimeMillis();
                 int seq = TEMP_FILE_SEQ.getAndIncrement();
@@ -679,7 +778,10 @@ public final class BatchImagePicker {
                     cfos.close();
                 }
                 videoFile = new File(appCtx.getCacheDir(), "xhs_live_vid_" + ts + "_" + seq + "_" + item.index + ".mp4");
-                LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile);
+                LivePhotoMuxer.downloadVideoToFile(item.liveVideoUrls, videoFile, listener);
+                if (singleMode && prog != null) {
+                    prog.setStatus("正在合成实况…", 0.95f);
+                }
                 String baseName = "XHS_RAW_LIVE_" + ts + "_" + item.index;
                 int res = LivePhotoMuxer.saveLivePhoto(appCtx, optAct, appCl, coverFile, videoFile, baseName);
                 if (res == LivePhotoMuxer.SAVE_LIVE_OK) return 2;
@@ -687,7 +789,7 @@ public final class BatchImagePicker {
             } catch (Throwable err) {
                 XposedBridge.log(TAG + "raw live item " + item.index + " failed (" + err + "), fallback static raw");
                 try {
-                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
+                    XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
                     return 1;
                 } catch (Throwable err2) {
                     XposedBridge.log(TAG + "raw live cover fallback failed: " + err2);
@@ -699,7 +801,7 @@ public final class BatchImagePicker {
             return 0;
         }
         try {
-            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken);
+            XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
             return 1;
         } catch (Throwable err) {
             XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
@@ -711,7 +813,10 @@ public final class BatchImagePicker {
                                  final List<ImgItem> selected) {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
-        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "CDN 原图", total);
+        final boolean singleMode = (total == 1);
+        final BatchSaveProgress.Session prog = singleMode
+                ? BatchSaveProgress.startSingle(act, "CDN 原图")
+                : BatchSaveProgress.start(act, "CDN 原图", total);
 
         Thread t = new Thread(new Runnable() {
             @Override
@@ -721,7 +826,8 @@ public final class BatchImagePicker {
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
                     final int done = i + 1;
-                    int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act), appCl, item);
+                    int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act),
+                            appCl, item, prog, singleMode);
                     boolean saved = r > 0;
                     if (r == 2) liveOk++;
                     if (!saved) {
@@ -731,9 +837,20 @@ public final class BatchImagePicker {
                         }
                     }
                     if (saved) ok++;
-                    prog.step(done, ok);
+                    if (!singleMode) {
+                        prog.step(done, ok);
+                    }
                 }
-                prog.finish(ok, liveOk);
+                if (singleMode) {
+                    if (ok > 0) {
+                        String msg = liveOk > 0 ? "已保存实况照片" : "已保存原图";
+                        prog.finishSingle(true, msg);
+                    } else {
+                        prog.finishSingle(false, "保存失败");
+                    }
+                } else {
+                    prog.finish(ok, liveOk);
+                }
             }
         }, "xhs-savefix-batchraw");
         t.setDaemon(true);
@@ -880,7 +997,7 @@ public final class BatchImagePicker {
                         Thread fb = new Thread(new Runnable() {
                             @Override
                             public void run() {
-                                int r = saveRawLiveOrStatic(appCtx, null, appCl, item);
+                                int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
                                 if (r > 0) ok[0]++;
                                 if (r == 2) liveOk[0]++;
                                 advance.run();

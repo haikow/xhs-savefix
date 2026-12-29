@@ -9,8 +9,10 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.res.ColorStateList;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -22,30 +24,40 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * 批量保存后台进度控制器：
+ * 后台保存进度控制器（支持多图张数进度与单图 MB 字节进度）：
  * - 非阻塞：不弹出模态 AlertDialog，用户可继续浏览/切换页面
- * - 迷你悬浮窗：在当前小红书 Activity 顶部居中显示紧凑胶囊（无需悬浮窗权限，跨页面自动跟随，点击可收起）
- * - 系统通知栏进度条：若小红书已开启通知权限，同时在通知栏推送低打扰进度通知（完成后可点击跳转相册）
+ * - 圆环进度胶囊：自绘轻量 RingProgressView，灰色底环 + 小红书红顺时针圆弧，适配深浅色模式
+ *   · 多图：显示「正在下载 1/x 张图」，圆环按 (已完成 + 当前张字节占比) / 总张数平滑推进
+ *   · 单图：显示「正在下载 x/总大小 MB」（统一 MB 保留两位小数），未知长度时自动降级
+ * - 系统通知栏进度条：多图即时推送，单图在大文件(>2MB)或耗时较长(>1.2s)时按需推送
  */
 public final class BatchSaveProgress {
+
+    interface ProgressListener {
+        void onProgress(long downloadedBytes, long totalBytes);
+    }
 
     private static final String TAG = "[xhs-savefix] ";
     private static final int PILL_ID = 0x7ACC0031;
     private static final String CHANNEL_ID = "xhs_savefix_batch_progress";
-    private static final String CHANNEL_NAME = "SaveFix 批量保存进度";
+    private static final String CHANNEL_NAME = "SaveFix 下载进度";
     private static final int NOTIF_BASE_ID = 0x7ACC1000;
+    private static final long SINGLE_PILL_DELAY_MS = 120L;
+    private static final long SINGLE_NOTIF_BYTES_THRESHOLD = 2L * 1024 * 1024;
+    private static final long SINGLE_NOTIF_TIME_THRESHOLD_MS = 1200L;
+    private static final double BYTES_PER_MB = 1048576.0;
     private static final AtomicInteger NOTIF_SEQ = new AtomicInteger(1);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean LIFECYCLE_HOOKED = new AtomicBoolean(false);
@@ -132,43 +144,112 @@ public final class BatchSaveProgress {
         final String modeLabel;
         final int total;
         final int notifId;
+        final boolean byteMode;
+        final long startMs;
+
         volatile int done = 0;
         volatile int ok = 0;
+        volatile long bytesDone = 0L;
+        volatile long bytesTotal = -1L;
+        volatile float itemFraction = 0f;
+        volatile String customStatus = null;
         volatile boolean finished = false;
+        volatile boolean notifPosted = false;
+        volatile boolean pillReady = true;
+        long lastUiMs = 0L;
         long lastNotifyMs = 0L;
 
-        Session(Context appCtx, String modeLabel, int total, int notifId) {
+        Session(Context appCtx, String modeLabel, int total, int notifId, boolean byteMode) {
             this.appCtx = appCtx;
             this.modeLabel = modeLabel;
             this.total = total;
             this.notifId = notifId;
+            this.byteMode = byteMode;
+            this.startMs = System.currentTimeMillis();
+            this.pillReady = !byteMode;
+        }
+
+        void updateBytes(long dl, long tot) {
+            if (this.finished) return;
+            this.customStatus = null;
+            this.bytesDone = Math.max(0L, dl);
+            this.bytesTotal = tot;
+            if (tot > 0L) {
+                float f = (float) ((double) this.bytesDone / (double) tot);
+                if (f < 0f) f = 0f;
+                if (f > 1f) f = 1f;
+                this.itemFraction = f;
+            } else {
+                this.itemFraction = -1f;
+            }
+            long now = System.currentTimeMillis();
+            if (this.pillReady && (now - lastUiMs >= 65L || (tot > 0L && dl >= tot))) {
+                lastUiMs = now;
+                refreshPillOnMain();
+            }
+            if (byteMode) {
+                boolean shouldPost = notifPosted
+                        || tot >= SINGLE_NOTIF_BYTES_THRESHOLD
+                        || (now - startMs) >= SINGLE_NOTIF_TIME_THRESHOLD_MS;
+                if (shouldPost && (!notifPosted || now - lastNotifyMs >= 350L || (tot > 0L && dl >= tot))) {
+                    lastNotifyMs = now;
+                    notifPosted = true;
+                    String text = formatSingleByteText(this.bytesDone, this.bytesTotal);
+                    int pct = this.itemFraction >= 0f ? Math.round(this.itemFraction * 1000f) : -1;
+                    notifyByteProgress(appCtx, notifId, modeLabel, text, pct);
+                }
+            }
+        }
+
+        void setStatus(String status, float fraction) {
+            if (this.finished) return;
+            this.customStatus = status;
+            this.itemFraction = fraction;
+            refreshPillOnMain();
         }
 
         void step(int doneCount, int okCount) {
+            if (this.finished) return;
             this.done = doneCount;
             this.ok = okCount;
+            this.bytesDone = 0L;
+            this.bytesTotal = -1L;
+            this.itemFraction = 0f;
+            this.customStatus = null;
             long now = System.currentTimeMillis();
-            if (doneCount == 0 || doneCount >= total || now - lastNotifyMs >= 250L) {
+            if (doneCount == 0 || doneCount >= total || now - lastNotifyMs >= 350L) {
                 lastNotifyMs = now;
-                notifyProgress(appCtx, notifId, modeLabel, doneCount, okCount, total);
+                notifPosted = true;
+                notifyMultiProgress(appCtx, notifId, modeLabel, doneCount, okCount, total);
             }
             refreshPillOnMain();
         }
 
         void finish(int okCount, int liveOkCount) {
+            String finalMsg = liveOkCount > 0
+                    ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
+                    : ("保存完成 " + okCount + "/" + total + " 张");
+            String notifMsg = liveOkCount > 0
+                    ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况，" + modeLabel + "）")
+                    : ("保存成功 " + okCount + "/" + total + " 张（" + modeLabel + "）");
+            finishInternal(okCount > 0, finalMsg, notifMsg, 2400L);
+        }
+
+        void finishSingle(boolean success, String finalMsg) {
+            finishInternal(success, finalMsg, finalMsg, 1900L);
+        }
+
+        private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
             if (this.finished) return;
             this.finished = true;
             this.done = total;
-            this.ok = okCount;
+            if (success) this.ok = total;
+            this.itemFraction = success ? 1f : 0f;
+            this.customStatus = null;
 
-            final String finalMsg = liveOkCount > 0
-                    ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
-                    : ("保存完成 " + okCount + "/" + total + " 张");
-            final String notifMsg = liveOkCount > 0
-                    ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况，" + modeLabel + "）")
-                    : ("保存成功 " + okCount + "/" + total + " 张（" + modeLabel + "）");
-
-            notifyFinished(appCtx, notifId, notifMsg);
+            if (notifPosted) {
+                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg);
+            }
 
             synchronized (STATE_LOCK) {
                 ACTIVE_SESSIONS.remove(this);
@@ -178,7 +259,7 @@ public final class BatchSaveProgress {
                         sAutoHideTask = null;
                     }
                     sShowingFinal = true;
-                    sFinalSuccess = okCount > 0;
+                    sFinalSuccess = success;
                     sFinalText = finalMsg;
                     sPillHiddenByUser = false;
                     final Runnable hideTask = new Runnable() {
@@ -194,7 +275,7 @@ public final class BatchSaveProgress {
                         }
                     };
                     sAutoHideTask = hideTask;
-                    MAIN.postDelayed(hideTask, 2600L);
+                    MAIN.postDelayed(hideTask, hideDelayMs);
                 }
             }
             refreshPillOnMain();
@@ -206,7 +287,7 @@ public final class BatchSaveProgress {
         Context appCtx = act.getApplicationContext();
         if (appCtx == null) appCtx = act;
         int notifId = NOTIF_BASE_ID + (NOTIF_SEQ.incrementAndGet() & 0x7FFF);
-        Session s = new Session(appCtx, modeLabel, total, notifId);
+        Session s = new Session(appCtx, modeLabel, Math.max(1, total), notifId, false);
         synchronized (STATE_LOCK) {
             if (sAutoHideTask != null) {
                 MAIN.removeCallbacks(sAutoHideTask);
@@ -217,12 +298,53 @@ public final class BatchSaveProgress {
             ACTIVE_SESSIONS.add(s);
         }
         s.lastNotifyMs = System.currentTimeMillis();
-        notifyProgress(appCtx, notifId, modeLabel, 0, 0, total);
+        s.notifPosted = true;
+        notifyMultiProgress(appCtx, notifId, modeLabel, 0, 0, s.total);
         refreshPillOnMain();
         return s;
     }
 
-    // ---------- 迷你悬浮窗 ----------
+    static Session startSingle(Activity act, String modeLabel) {
+        ensureLifecycleHook(act);
+        Context appCtx = act.getApplicationContext();
+        if (appCtx == null) appCtx = act;
+        int notifId = NOTIF_BASE_ID + (NOTIF_SEQ.incrementAndGet() & 0x7FFF);
+        final Session s = new Session(appCtx, modeLabel, 1, notifId, true);
+        synchronized (STATE_LOCK) {
+            if (sAutoHideTask != null) {
+                MAIN.removeCallbacks(sAutoHideTask);
+                sAutoHideTask = null;
+            }
+            sShowingFinal = false;
+            sPillHiddenByUser = false;
+            ACTIVE_SESSIONS.add(s);
+        }
+        // 延迟 120ms 再展示下载中胶囊，避免极快小图闪屏
+        MAIN.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (s.finished) return;
+                s.pillReady = true;
+                refreshPillOnMain();
+            }
+        }, SINGLE_PILL_DELAY_MS);
+        return s;
+    }
+
+    private static String formatSingleByteText(long dl, long tot) {
+        double dlMb = dl / BYTES_PER_MB;
+        if (tot > 0L) {
+            double totMb = tot / BYTES_PER_MB;
+            if (dlMb > totMb) dlMb = totMb;
+            return String.format(Locale.US, "正在下载 %.2f/%.2f MB", dlMb, totMb);
+        }
+        if (dl > 0L) {
+            return String.format(Locale.US, "正在下载 %.2f MB", dlMb);
+        }
+        return "正在下载…";
+    }
+
+    // ---------- 迷你圆环悬浮胶囊 ----------
 
     private static void refreshPillOnMain() {
         runOnMain(new Runnable() {
@@ -230,31 +352,77 @@ public final class BatchSaveProgress {
             public void run() {
                 final boolean inProgress;
                 final boolean success;
+                final boolean indeterminate;
+                final float progress;
                 final String text;
                 final boolean hidden;
                 synchronized (STATE_LOCK) {
                     hidden = sPillHiddenByUser;
                     if (!ACTIVE_SESSIONS.isEmpty()) {
-                        inProgress = true;
-                        success = true;
+                        Session readySingle = null;
+                        boolean anyReady = false;
+                        boolean hasMulti = false;
                         int sumTotal = 0;
                         int sumDone = 0;
                         int sumOk = 0;
+                        float curFrac = 0f;
+                        boolean curIndeterminate = false;
+                        int visibleCount = 0;
+
                         for (Session s : ACTIVE_SESSIONS) {
+                            if (s.pillReady) anyReady = true;
+                            if (!s.byteMode || s.total > 1) {
+                                hasMulti = true;
+                            } else if (s.pillReady) {
+                                readySingle = s;
+                            }
+                            if (s.pillReady) visibleCount++;
                             sumTotal += s.total;
                             sumDone += s.done;
                             sumOk += s.ok;
+                            if (s.itemFraction < 0f) {
+                                curIndeterminate = true;
+                            } else if (s.itemFraction > curFrac) {
+                                curFrac = s.itemFraction;
+                            }
                         }
-                        if (sumDone == 0) {
-                            text = "后台保存中 0/" + sumTotal + " 张";
-                        } else if (sumOk == sumDone) {
-                            text = "保存成功 " + sumOk + "/" + sumTotal + " 张";
+
+                        if (!anyReady) {
+                            return;
+                        }
+
+                        inProgress = true;
+                        success = true;
+                        if (!hasMulti && visibleCount == 1 && readySingle != null) {
+                            if (readySingle.customStatus != null) {
+                                text = readySingle.customStatus;
+                                indeterminate = readySingle.itemFraction < 0f;
+                                progress = readySingle.itemFraction < 0f ? 0f : readySingle.itemFraction;
+                            } else {
+                                text = formatSingleByteText(readySingle.bytesDone, readySingle.bytesTotal);
+                                indeterminate = readySingle.bytesTotal <= 0L;
+                                progress = readySingle.itemFraction < 0f ? 0f : readySingle.itemFraction;
+                            }
                         } else {
-                            text = "保存成功 " + sumOk + "/" + sumTotal + " 张（失败 " + (sumDone - sumOk) + "）";
+                            int current = Math.min(sumDone + 1, Math.max(1, sumTotal));
+                            int failed = Math.max(0, sumDone - sumOk);
+                            if (failed == 0) {
+                                text = "正在下载 " + current + "/" + sumTotal + " 张图";
+                            } else {
+                                text = "正在下载 " + current + "/" + sumTotal + " 张图（失败 " + failed + "）";
+                            }
+                            float fracPart = curIndeterminate ? 0f : curFrac;
+                            float overall = sumTotal > 0 ? ((sumDone + fracPart) / (float) sumTotal) : 0f;
+                            if (overall < 0f) overall = 0f;
+                            if (overall > 1f) overall = 1f;
+                            progress = overall;
+                            indeterminate = curIndeterminate && sumDone == 0 && overall <= 0.01f;
                         }
                     } else if (sShowingFinal) {
                         inProgress = false;
                         success = sFinalSuccess;
+                        indeterminate = false;
+                        progress = success ? 1f : 0f;
                         text = sFinalText;
                     } else {
                         Activity cur = getCurrentActivityOr(null);
@@ -268,25 +436,28 @@ public final class BatchSaveProgress {
                     detachPillFrom(cur);
                     return;
                 }
-                attachOrUpdatePill(cur, inProgress, success, text);
+                attachOrUpdatePill(cur, inProgress, success, indeterminate, progress, text);
             }
         });
     }
 
     private static void attachOrUpdatePill(final Activity act, boolean inProgress,
-                                           boolean success, String text) {
+                                           boolean success, boolean indeterminate,
+                                           float progress, String text) {
         if (!isAlive(act)) return;
         try {
             ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
             if (content == null) return;
+            boolean night = BatchImagePicker.isNightMode(act);
             View existing = content.findViewById(PILL_ID);
             LinearLayout pill;
-            ProgressBar pb;
+            RingProgressView ring;
             TextView iconTv;
             TextView labelTv;
-            if (existing instanceof LinearLayout && ((LinearLayout) existing).getChildCount() >= 3) {
+            if (existing instanceof LinearLayout && ((LinearLayout) existing).getChildCount() >= 3
+                    && ((LinearLayout) existing).getChildAt(0) instanceof RingProgressView) {
                 pill = (LinearLayout) existing;
-                pb = (ProgressBar) pill.getChildAt(0);
+                ring = (RingProgressView) pill.getChildAt(0);
                 iconTv = (TextView) pill.getChildAt(1);
                 labelTv = (TextView) pill.getChildAt(2);
             } else {
@@ -295,11 +466,11 @@ public final class BatchSaveProgress {
                 pill.setId(PILL_ID);
                 pill.setOrientation(LinearLayout.HORIZONTAL);
                 pill.setGravity(Gravity.CENTER_VERTICAL);
-                pill.setPadding(dp(act, 14), dp(act, 8), dp(act, 14), dp(act, 8));
+                pill.setPadding(dp(act, 14), dp(act, 8), dp(act, 15), dp(act, 8));
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(0xE61F1F1F);
-                bg.setCornerRadius(dp(act, 20));
-                bg.setStroke(Math.max(1, dp(act, 0.5f)), 0x26FFFFFF);
+                bg.setColor(night ? 0xF0242426 : 0xF5FFFFFF);
+                bg.setCornerRadius(dp(act, 22));
+                bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x26FFFFFF : 0x18000000);
                 pill.setBackground(bg);
                 if (Build.VERSION.SDK_INT >= 21) {
                     pill.setElevation(dp(act, 6));
@@ -315,17 +486,13 @@ public final class BatchSaveProgress {
                     }
                 });
 
-                pb = new ProgressBar(act);
-                pb.setIndeterminate(true);
-                if (Build.VERSION.SDK_INT >= 21) {
-                    pb.setIndeterminateTintList(ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
-                }
-                LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(dp(act, 16), dp(act, 16));
-                pbLp.rightMargin = dp(act, 8);
-                pill.addView(pb, pbLp);
+                ring = new RingProgressView(act, night);
+                LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(act, 18), dp(act, 18));
+                ringLp.rightMargin = dp(act, 9);
+                pill.addView(ring, ringLp);
 
                 iconTv = new TextView(act);
-                iconTv.setTextSize(13f);
+                iconTv.setTextSize(13.5f);
                 iconTv.setTypeface(null, Typeface.BOLD);
                 LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -335,7 +502,7 @@ public final class BatchSaveProgress {
                 labelTv = new TextView(act);
                 labelTv.setTextSize(13f);
                 labelTv.setTypeface(null, Typeface.BOLD);
-                labelTv.setTextColor(Color.WHITE);
+                labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
                 labelTv.setSingleLine(true);
                 pill.addView(labelTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -347,14 +514,18 @@ public final class BatchSaveProgress {
                 content.addView(pill, lp);
             }
 
-            pb.setVisibility(inProgress ? View.VISIBLE : View.GONE);
             if (inProgress) {
+                ring.setVisibility(View.VISIBLE);
+                ring.setTrackNight(night);
+                ring.setState(indeterminate, progress);
                 iconTv.setVisibility(View.GONE);
             } else {
+                ring.setVisibility(View.GONE);
                 iconTv.setVisibility(View.VISIBLE);
                 iconTv.setText(success ? "✓" : "✕");
-                iconTv.setTextColor(success ? 0xFF34C759 : 0xFFFF453A);
+                iconTv.setTextColor(success ? 0xFF34C759 : BatchImagePicker.COLOR_XHS_RED);
             }
+            labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
             labelTv.setText(text);
             pill.bringToFront();
         } catch (Throwable t) {
@@ -375,6 +546,69 @@ public final class BatchSaveProgress {
                 } catch (Throwable ignored) {}
             }
         });
+    }
+
+    /** 轻量自绘圆环进度条：灰底环 + 小红书红顺时针进度弧（支持不确定态旋转）。 */
+    private static final class RingProgressView extends View {
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint progressPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF bounds = new RectF();
+        private final float strokePx;
+        private boolean indeterminate = false;
+        private float progress = 0f;
+        private float sweepStart = -90f;
+
+        RingProgressView(Context ctx, boolean night) {
+            super(ctx);
+            strokePx = Math.max(2f, dp(ctx, 2.4f));
+            trackPaint.setStyle(Paint.Style.STROKE);
+            trackPaint.setStrokeWidth(strokePx);
+            trackPaint.setColor(night ? 0x33FFFFFF : 0x1F000000);
+
+            progressPaint.setStyle(Paint.Style.STROKE);
+            progressPaint.setStrokeWidth(strokePx);
+            progressPaint.setStrokeCap(Paint.Cap.ROUND);
+            progressPaint.setColor(BatchImagePicker.COLOR_XHS_RED);
+        }
+
+        void setTrackNight(boolean night) {
+            trackPaint.setColor(night ? 0x33FFFFFF : 0x1F000000);
+        }
+
+        void setState(boolean indet, float frac) {
+            float clamped = frac < 0f ? 0f : (frac > 1f ? 1f : frac);
+            boolean changed = (this.indeterminate != indet) || Math.abs(this.progress - clamped) > 0.002f;
+            this.indeterminate = indet;
+            this.progress = clamped;
+            if (changed) invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            float half = strokePx / 2f + 0.5f;
+            bounds.set(half, half, w - half, h - half);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (bounds.isEmpty()) return;
+            canvas.drawArc(bounds, 0f, 360f, false, trackPaint);
+            if (indeterminate) {
+                canvas.drawArc(bounds, sweepStart, 95f, false, progressPaint);
+                sweepStart += 8f;
+                if (sweepStart >= 360f) sweepStart -= 360f;
+                if (isShown()) {
+                    postInvalidateOnAnimation();
+                }
+            } else {
+                float sweep = progress * 360f;
+                if (sweep > 0f) {
+                    canvas.drawArc(bounds, -90f, Math.max(8f, sweep), false, progressPaint);
+                }
+            }
+        }
     }
 
     // ---------- 通知栏进度条 ----------
@@ -402,7 +636,7 @@ public final class BatchSaveProgress {
         try {
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("显示 SaveFix 后台批量保存图片与实况照片的进度");
+            ch.setDescription("显示 SaveFix 后台保存图片与实况照片的进度");
             ch.setSound(null, null);
             ch.enableVibration(false);
             ch.setShowBadge(false);
@@ -413,8 +647,8 @@ public final class BatchSaveProgress {
         }
     }
 
-    private static void notifyProgress(Context appCtx, int notifId, String modeLabel,
-                                       int done, int ok, int total) {
+    private static void notifyMultiProgress(Context appCtx, int notifId, String modeLabel,
+                                            int done, int ok, int total) {
         if (!canPostNotification(appCtx)) return;
         try {
             NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -423,26 +657,48 @@ public final class BatchSaveProgress {
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
                     ? new Notification.Builder(appCtx, CHANNEL_ID)
                     : new Notification.Builder(appCtx);
-            String body = done == 0
-                    ? ("准备保存 0/" + total + " 张")
-                    : (ok == done
-                        ? ("保存成功 " + ok + "/" + total + " 张")
-                        : ("保存成功 " + ok + "/" + total + " 张（已处理 " + done + "/" + total + "）"));
+            int cur = Math.min(done + 1, total);
+            String body = (ok == done)
+                    ? ("正在下载 " + cur + "/" + total + " 张图")
+                    : ("正在下载 " + cur + "/" + total + " 张图（失败 " + (done - ok) + "）");
             b.setSmallIcon(android.R.drawable.stat_sys_download)
                     .setContentTitle(modeLabel + " 后台保存中")
                     .setContentText(body)
-                    .setSubText(done + "/" + total)
+                    .setSubText(cur + "/" + total)
                     .setProgress(total, done, false)
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
                     .setAutoCancel(false);
             nm.notify(notifId, b.build());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "notifyProgress err: " + t);
+            XposedBridge.log(TAG + "notifyMultiProgress err: " + t);
         }
     }
 
-    private static void notifyFinished(Context appCtx, int notifId, String finalMsg) {
+    private static void notifyByteProgress(Context appCtx, int notifId, String modeLabel,
+                                           String body, int progressPerMille) {
+        if (!canPostNotification(appCtx)) return;
+        try {
+            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            ensureChannel(nm);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(appCtx, CHANNEL_ID)
+                    : new Notification.Builder(appCtx);
+            b.setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle(modeLabel + " 下载中")
+                    .setContentText(body)
+                    .setProgress(1000, Math.max(0, progressPerMille), progressPerMille < 0)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setAutoCancel(false);
+            nm.notify(notifId, b.build());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "notifyByteProgress err: " + t);
+        }
+    }
+
+    private static void notifyFinished(Context appCtx, int notifId, String title, String finalMsg) {
         if (!canPostNotification(appCtx)) return;
         try {
             NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -452,7 +708,7 @@ public final class BatchSaveProgress {
                     ? new Notification.Builder(appCtx, CHANNEL_ID)
                     : new Notification.Builder(appCtx);
             b.setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle("批量保存完成")
+                    .setContentTitle(title)
                     .setContentText(finalMsg)
                     .setProgress(0, 0, false)
                     .setOngoing(false)

@@ -87,6 +87,11 @@ public final class LivePhotoMuxer {
     }
 
     static File downloadVideoToFile(List<String> urls, File dst) throws Exception {
+        return downloadVideoToFile(urls, dst, null);
+    }
+
+    static File downloadVideoToFile(List<String> urls, File dst,
+                                    BatchSaveProgress.ProgressListener listener) throws Exception {
         if (urls == null || urls.isEmpty()) {
             throw new IOException("no live photo video URLs");
         }
@@ -110,6 +115,8 @@ public final class LivePhotoMuxer {
                     lastErr = new IOException("HTTP " + code + " for " + u);
                     continue;
                 }
+                long contentLen = android.os.Build.VERSION.SDK_INT >= 24
+                        ? conn.getContentLengthLong() : conn.getContentLength();
                 File parent = dst.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
                 is = conn.getInputStream();
@@ -117,12 +124,14 @@ public final class LivePhotoMuxer {
                 byte[] buf = new byte[16384];
                 int total = 0;
                 int n;
+                if (listener != null) listener.onProgress(0L, contentLen);
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_VIDEO_BYTES) {
                         throw new IOException("live video too large (>50MB)");
                     }
                     fos.write(buf, 0, n);
+                    if (listener != null) listener.onProgress(total, contentLen);
                 }
                 fos.flush();
                 fos.close();

@@ -929,13 +929,23 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             final java.lang.reflect.Member method, final Object thisObj,
                                             final Object[] origArgs, final boolean saveToGallery,
                                             final boolean requireJpeg) {
+        final BatchSaveProgress.Session prog = saveToGallery
+            ? BatchSaveProgress.startSingle(act, "CDN 原图")
+            : null;
+        final BatchSaveProgress.ProgressListener listener = prog == null ? null
+            : new BatchSaveProgress.ProgressListener() {
+                @Override
+                public void onProgress(long downloadedBytes, long totalBytes) {
+                    prog.updateBytes(downloadedBytes, totalBytes);
+                }
+            };
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     byte[][] outBytes = new byte[1][];
                     String[] outMeta = new String[2]; // [0]=contentType, [1]=usedUrl
-                    downloadRawCdnImage(token, outBytes, outMeta);
+                    downloadRawCdnImage(token, outBytes, outMeta, listener);
                     byte[] bytes = outBytes[0];
                     final String contentType = outMeta[0];
                     final String usedUrl = outMeta[1];
@@ -968,6 +978,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         saveBytesToGallery(act, finalBytes, displayName, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
+                        if (prog != null) {
+                            String doneMsg = String.format(java.util.Locale.US,
+                                "已保存原图 (%s · %.2f MB)",
+                                ext.substring(1).toUpperCase(java.util.Locale.US),
+                                finalBytes.length / 1048576.0);
+                            prog.finishSingle(true, doneMsg);
+                        }
                     } else {
                         XposedBridge.log("[xhs-savefix] raw-cdn cached (live cover): " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
@@ -979,11 +996,6 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             try {
                                 if (origArgs[6] != null) {
                                     XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
-                                } else if (saveToGallery) {
-                                    android.widget.Toast.makeText(act,
-                                        "已保存原图 (" + ext.substring(1).toUpperCase()
-                                            + " " + (finalBytes.length / 1024) + "KB)",
-                                        android.widget.Toast.LENGTH_SHORT).show();
                                 }
                             } catch (Throwable cbErr) {
                                 XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
@@ -992,6 +1004,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     });
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn failed (" + err + "), fallback to native save");
+                    if (prog != null) {
+                        prog.finishSingle(false, "原图下载失败，改用原生保存");
+                    }
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -1014,36 +1029,33 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             onChoose.accept(true);
             return;
         }
-        int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
-        android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
-            act,
-            BatchImagePicker.dp(act, 16),
-            BatchImagePicker.dp(act, 18),
-            BatchImagePicker.dp(act, 12));
+        int padH = BatchImagePicker.dp(act, 16);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
-        titleTv.setTextSize(16f);
+        titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-        titleTv.setTextColor(0xFF222222);
-        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
         root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         android.widget.TextView desc = new android.widget.TextView(act);
         desc.setText(descText);
-        desc.setTextSize(13.5f);
-        desc.setTextColor(0xFF555555);
+        desc.setTextSize(13f);
+        desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
         root.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final android.widget.CheckBox cbRemember = new android.widget.CheckBox(act);
-        cbRemember.setText("记住为默认（可在 设置 → SaveFix 随时修改）");
+        cbRemember.setText("记住为默认（可在 设置 → XHS SaveFix 随时修改）");
         cbRemember.setTextSize(13f);
-        cbRemember.setTextColor(0xFF444444);
+        cbRemember.setTextColor(BatchImagePicker.colorTextSecondary(act));
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             cbRemember.setButtonTintList(
                 android.content.res.ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
@@ -1051,7 +1063,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         android.widget.LinearLayout.LayoutParams cbLp = new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        cbLp.topMargin = BatchImagePicker.dp(act, 12);
+        cbLp.topMargin = BatchImagePicker.dp(act, 10);
         root.addView(cbRemember, cbLp);
 
         android.widget.LinearLayout btnBox = new android.widget.LinearLayout(act);
@@ -1065,15 +1077,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
         btnRaw.setText("CDN 原图");
         android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         rawLp.rightMargin = BatchImagePicker.dp(act, 8);
         actionRow.addView(btnRaw, rawLp);
 
         android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
-            act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
+            act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
         btnCmp.setText("原生压缩 JPG");
         android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
         btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1143,7 +1155,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         });
 
         dialog.show();
-        BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
     // ---------- 1.9 图集视频 / 影集帖二级保存选择（独立方法，避免与 PR #5 的 hookVideoDownloadBranch 冲突） ----------
@@ -1352,27 +1364,24 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             + "· 保存为图片：二级选择 CDN 原图 / 原生压缩 JPG\n"
             + "· 保存为视频：按小红书原生视频保存（已去限制与水印）";
 
-        int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
-        android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
-            act,
-            BatchImagePicker.dp(act, 16),
-            BatchImagePicker.dp(act, 18),
-            BatchImagePicker.dp(act, 12));
+        int padH = BatchImagePicker.dp(act, 16);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
-        titleTv.setTextSize(16f);
+        titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-        titleTv.setTextColor(0xFF222222);
-        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
         root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         android.widget.TextView desc = new android.widget.TextView(act);
         desc.setText(descText);
-        desc.setTextSize(13.5f);
-        desc.setTextColor(0xFF555555);
+        desc.setTextSize(13f);
+        desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
         root.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1389,15 +1398,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
         btnImg.setText(images.size() > 1 ? "保存为图片 (" + images.size() + ")" : "保存为图片");
         android.widget.LinearLayout.LayoutParams imgLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         imgLp.rightMargin = BatchImagePicker.dp(act, 8);
         actionRow.addView(btnImg, imgLp);
 
         android.widget.TextView btnVid = BatchImagePicker.makeActionBtn(
-            act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
+            act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
         btnVid.setText("保存为视频");
         android.widget.LinearLayout.LayoutParams vidLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnVid, vidLp);
         btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1498,7 +1507,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         });
         dialog.show();
-        BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
     private void hookRawCdnImageSave(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -1797,9 +1806,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     static String downloadAndSaveRawCdn(android.content.Context ctx, String token) throws Exception {
+        return downloadAndSaveRawCdn(ctx, token, null);
+    }
+
+    static String downloadAndSaveRawCdn(android.content.Context ctx, String token,
+                                        BatchSaveProgress.ProgressListener listener) throws Exception {
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
-        downloadRawCdnImage(token, outBytes, outMeta);
+        downloadRawCdnImage(token, outBytes, outMeta, listener);
         byte[] bytes = outBytes[0];
         String contentType = outMeta[0];
         String usedUrl = outMeta[1];
@@ -1851,6 +1865,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta) throws Exception {
+        downloadRawCdnImage(token, outBytes, outMeta, null);
+    }
+
+    static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
+                                    BatchSaveProgress.ProgressListener listener) throws Exception {
         String[] candidates = {
             "https://sns-img-bd.xhscdn.com/" + token,
             "https://ci.xiaohongshu.com/" + token,
@@ -1870,12 +1889,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     lastErr = new java.io.IOException("HTTP " + code + " for " + urlStr);
                     continue;
                 }
+                long contentLen = android.os.Build.VERSION.SDK_INT >= 24
+                    ? conn.getContentLengthLong() : conn.getContentLength();
                 String ct = conn.getContentType();
                 java.io.InputStream is = conn.getInputStream();
                 java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[16384];
                 int total = 0;
                 int n;
+                if (listener != null) listener.onProgress(0L, contentLen);
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_RAW_IMAGE_BYTES) {
@@ -1883,6 +1905,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         throw new java.io.IOException("image too large (>50MB)");
                     }
                     bo.write(buf, 0, n);
+                    if (listener != null) listener.onProgress(total, contentLen);
                 }
                 is.close();
                 byte[] data = bo.toByteArray();
