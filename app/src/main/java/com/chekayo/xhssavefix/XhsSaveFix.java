@@ -2419,6 +2419,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     if (!isSuppressingNativeSaveUi()) {
                                         BatchSaveProgress.showTransient(null, true, msg);
                                     }
+                                } else if ("保存失败".equals(msg) || "图片保存失败".equals(msg)
+                                        || "视频保存失败".equals(msg) || "下载失败".equals(msg)) {
+                                    param.setResult(null);
+                                    if (!isSuppressingNativeSaveUi()) {
+                                        BatchSaveProgress.showTransient(null, false,
+                                            msg + "\n请检查网络或权限后重试");
+                                    }
                                 }
                             }
                         }

@@ -249,6 +249,9 @@ public final class BatchSaveProgress {
                         ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）\n已跳过 " + skippedCount + " 张相同图片")
                         : ("下载成功 " + okCount + " 张\n已跳过 " + skippedCount + " 张相同图片");
                 notifMsg = finalMsg.replace('\n', '，') + "（" + modeLabel + "）";
+            } else if (okCount == 0 && skippedCount == 0) {
+                finalMsg = "保存失败（0/" + total + " 张）\n请检查网络或存储权限后重试";
+                notifMsg = "保存失败（0/" + total + " 张，" + modeLabel + "）";
             } else {
                 finalMsg = liveOkCount > 0
                         ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）")
@@ -257,12 +260,17 @@ public final class BatchSaveProgress {
                         ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况，" + modeLabel + "）")
                         : ("保存成功 " + okCount + "/" + total + " 张（" + modeLabel + "）");
             }
-            finishInternal(okCount > 0 || skippedCount > 0, finalMsg, notifMsg, 2400L);
+            boolean ok = okCount > 0 || skippedCount > 0;
+            finishInternal(ok, finalMsg, notifMsg, ok ? 2400L : 2600L);
         }
 
         void finishSingle(boolean success, String finalMsg) {
-            String notifMsg = finalMsg == null ? "" : finalMsg.replace('\n', ' ');
-            finishInternal(success, finalMsg, notifMsg, 1900L);
+            String msg = finalMsg;
+            if (!success && (msg == null || msg.isEmpty())) {
+                msg = "下载失败\n请稍后重试";
+            }
+            String notifMsg = msg == null ? "" : msg.replace('\n', ' ');
+            finishInternal(success, msg, notifMsg, success ? 1900L : 2600L);
         }
 
         void cancelSilent() {
@@ -351,7 +359,8 @@ public final class BatchSaveProgress {
         Activity act = isAlive(optAct) ? optAct : getCurrentActivityOr(null);
         if (act == null) return;
         ensureLifecycleHook(act);
-        String display = (msg == null || msg.isEmpty()) ? (success ? "保存成功" : "保存失败") : msg;
+        String display = (msg == null || msg.isEmpty())
+                ? (success ? "保存成功" : "下载失败\n请稍后重试") : msg;
         synchronized (STATE_LOCK) {
             if (!ACTIVE_SESSIONS.isEmpty()) return;
             if (sAutoHideTask != null) {
@@ -375,7 +384,7 @@ public final class BatchSaveProgress {
                 }
             };
             sAutoHideTask = hideTask;
-            MAIN.postDelayed(hideTask, 1900L);
+            MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
         }
         refreshPillOnMain();
     }
@@ -554,6 +563,14 @@ public final class BatchSaveProgress {
             ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
             if (content == null) return;
             boolean night = BatchImagePicker.isNightMode(act);
+            boolean isError = !inProgress && !success;
+            int bgColor = isError
+                    ? (night ? 0xD93A1E22 : 0xE6FFF2F3)
+                    : (night ? 0xCC242426 : 0xD8FFFFFF);
+            int strokeColor = isError
+                    ? (night ? 0x66FF4D5E : 0x4DFF2442)
+                    : (night ? 0x33FFFFFF : 0x1F000000);
+            String statePrefix = (night ? "1" : "0") + (isError ? "E:" : "N:");
             View existing = content.findViewById(PILL_ID);
             LinearLayout pill;
             RingProgressView ring;
@@ -574,11 +591,10 @@ public final class BatchSaveProgress {
                 }
                 if (pill.getBackground() instanceof GradientDrawable) {
                     String lastKey = labelTv.getTag() instanceof String ? (String) labelTv.getTag() : "";
-                    boolean wasNight = lastKey.startsWith("1:");
-                    if (wasNight != night) {
+                    if (!lastKey.startsWith(statePrefix)) {
                         GradientDrawable bg = (GradientDrawable) pill.getBackground();
-                        bg.setColor(night ? 0xFC242426 : 0xFCFFFFFF);
-                        bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x2AFFFFFF : 0x1A000000);
+                        bg.setColor(bgColor);
+                        bg.setStroke(Math.max(1, dp(act, 0.5f)), strokeColor);
                     }
                 }
             } else {
@@ -589,9 +605,9 @@ public final class BatchSaveProgress {
                 pill.setGravity(Gravity.CENTER_VERTICAL);
                 pill.setPadding(dp(act, 16), dp(act, 10), dp(act, 18), dp(act, 10));
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(night ? 0xFC242426 : 0xFCFFFFFF);
+                bg.setColor(bgColor);
                 bg.setCornerRadius(dp(act, 22));
-                bg.setStroke(Math.max(1, dp(act, 0.5f)), night ? 0x2AFFFFFF : 0x1A000000);
+                bg.setStroke(Math.max(1, dp(act, 0.5f)), strokeColor);
                 pill.setBackground(bg);
                 if (Build.VERSION.SDK_INT >= 21) {
                     pill.setElevation(dp(act, 8));
@@ -755,13 +771,19 @@ public final class BatchSaveProgress {
                 iconTv.setVisibility(View.VISIBLE);
                 iconTv.setTextSize(14.5f);
                 iconTv.setText(success ? "✓" : "✕");
-                iconTv.setTextColor(success ? 0xFF34C759 : BatchImagePicker.COLOR_XHS_RED);
+                iconTv.setTextColor(success
+                        ? BatchImagePicker.COLOR_XHS_RED
+                        : (night ? 0xFFFF5C6C : 0xFFD91E36));
             }
             String safeText = text == null ? "" : text;
-            String renderKey = (night ? "1:" : "0:") + safeText;
+            String renderKey = statePrefix + safeText;
             if (!renderKey.equals(labelTv.getTag())) {
-                int primaryColor = night ? 0xFFF2F2F2 : 0xFF222222;
-                int secondaryColor = night ? 0xFFC2C2C6 : 0xFF666666;
+                int primaryColor = isError
+                        ? (night ? 0xFFFFE5E7 : 0xFF8C1422)
+                        : (night ? 0xFFF2F2F2 : 0xFF222222);
+                int secondaryColor = isError
+                        ? (night ? 0xFFD9A3A8 : 0xFFA63A46)
+                        : (night ? 0xFFC2C2C6 : 0xFF666666);
                 labelTv.setTextColor(primaryColor);
                 int nl = safeText.indexOf('\n');
                 if (nl > 0 && nl < safeText.length() - 1) {
