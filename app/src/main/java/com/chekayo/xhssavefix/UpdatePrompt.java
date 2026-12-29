@@ -148,6 +148,7 @@ public final class UpdatePrompt {
     private static volatile Field sLeftTextField = null;
     private static volatile Field sRightTextField = null;
     private static volatile Field sRightTextColorField = null;
+    private static volatile Field sLeftIconResField = null;
     private static volatile Object sTypeTextTextArrow = null;
     private static volatile Field sAdapterItemsField = null;
     private static volatile boolean sAdapterItemsSearched = false;
@@ -378,6 +379,7 @@ public final class UpdatePrompt {
             int leftIdx = names.indexOf("leftText");
             int rightIdx = names.indexOf("rightText");
             int rightColorIdx = names.indexOf("rightTextColor");
+            int leftIconIdx = names.indexOf("leftIconRes");
             int typeIdx = names.indexOf("type");
             if (leftIdx < 0 || rightIdx < 0 || typeIdx < 0) {
                 XposedBridge.log(TAG + "ensureBeanMeta missing idx left=" + leftIdx + " right=" + rightIdx + " type=" + typeIdx);
@@ -390,6 +392,10 @@ public final class UpdatePrompt {
             Field rightColorF = rightColorIdx >= 0 && rightColorIdx < instanceFields.size()
                     && instanceFields.get(rightColorIdx).getType() == int.class
                     ? instanceFields.get(rightColorIdx) : null;
+            Field leftIconF = leftIconIdx >= 0 && leftIconIdx < instanceFields.size()
+                    && (instanceFields.get(leftIconIdx).getType() == int.class
+                        || instanceFields.get(leftIconIdx).getType() == Integer.class)
+                    ? instanceFields.get(leftIconIdx) : null;
 
             Class<?> typeCls = bestCtor.getParameterTypes()[typeIdx];
             Object typeVal = null;
@@ -425,6 +431,7 @@ public final class UpdatePrompt {
             sLeftTextField = leftF;
             sRightTextField = rightF;
             sRightTextColorField = rightColorF;
+            sLeftIconResField = leftIconF;
             sTypeTextTextArrow = typeVal;
             return true;
         } catch (Throwable t) {
@@ -471,6 +478,7 @@ public final class UpdatePrompt {
                     sampleRightColor = sRightTextColorField.getInt(sample);
                 } catch (Throwable ignored) {}
             }
+            int sampleLeftIconRes = readLeftIconRes(sample);
             for (int i = 0; i < paramTypes.length; i++) {
                 String n = i < names.length ? names[i] : "";
                 Class<?> t = paramTypes[i];
@@ -480,6 +488,8 @@ public final class UpdatePrompt {
                     ctorArgs[i] = settingRowRightText(act);
                 } else if ("rightTextColor".equals(n) && t == int.class) {
                     ctorArgs[i] = Integer.valueOf(sampleRightColor);
+                } else if ("leftIconRes".equals(n) && (t == int.class || t == Integer.class)) {
+                    ctorArgs[i] = Integer.valueOf(sampleLeftIconRes);
                 } else if ("isTopRadius".equals(n) && t == boolean.class) {
                     ctorArgs[i] = Boolean.TRUE;
                 } else if ("isBottomRadius".equals(n) && t == boolean.class) {
@@ -521,6 +531,7 @@ public final class UpdatePrompt {
         }
 
         Object sample = null;
+        Object sampleWithIcon = null;
         for (int i = 0; i < newList.size(); i++) {
             Object item = newList.get(i);
             if (item == null) continue;
@@ -534,13 +545,15 @@ public final class UpdatePrompt {
                 sNativeInjected = true;
                 return;
             }
-            if (sample == null) {
-                String ts = item.toString();
-                if (ts != null && ts.startsWith("SettingNewBean(")) {
-                    sample = item;
+            String ts = item.toString();
+            if (ts != null && ts.startsWith("SettingNewBean(")) {
+                if (sample == null) sample = item;
+                if (sampleWithIcon == null && parseLeftIconResFromToString(ts) != 0) {
+                    sampleWithIcon = item;
                 }
             }
         }
+        if (sampleWithIcon != null) sample = sampleWithIcon;
         if (sample == null) return;
         if (!isMainSettingList(newList)) return;
 
@@ -656,15 +669,162 @@ public final class UpdatePrompt {
         };
         itemView.setClickable(true);
         itemView.setOnClickListener(clickListener);
+        applySaveFixRowIcon(itemView);
         itemView.post(new Runnable() {
             @Override
             public void run() {
                 if (Boolean.TRUE.equals(itemView.getTag(TAG_SAVEFIX_ROW))) {
                     itemView.setClickable(true);
                     itemView.setOnClickListener(clickListener);
+                    applySaveFixRowIcon(itemView);
                 }
             }
         });
+    }
+
+    private static int readLeftIconRes(Object sample) {
+        if (sample == null) return 0;
+        if (sLeftIconResField != null) {
+            try {
+                Object v = sLeftIconResField.get(sample);
+                if (v instanceof Integer) {
+                    int iv = ((Integer) v).intValue();
+                    if (iv != 0) return iv;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return parseLeftIconResFromToString(sample.toString());
+    }
+
+    private static int parseLeftIconResFromToString(String ts) {
+        if (ts == null) return 0;
+        String key = "leftIconRes=";
+        int idx = ts.indexOf(key);
+        if (idx < 0) return 0;
+        idx += key.length();
+        int end = idx;
+        while (end < ts.length()) {
+            char c = ts.charAt(end);
+            if (c >= '0' && c <= '9') end++;
+            else break;
+        }
+        if (end <= idx) return 0;
+        try {
+            return Integer.parseInt(ts.substring(idx, end));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static TextView findTitleTextView(View v) {
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && ENTRY_TITLE.equals(cs.toString().trim())) {
+                return (TextView) v;
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                TextView found = findTitleTextView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void applySaveFixRowIcon(View itemView) {
+        if (itemView == null) return;
+        try {
+            TextView titleTv = findTitleTextView(itemView);
+            if (titleTv == null) return;
+            android.view.ViewParent p = titleTv.getParent();
+            if (!(p instanceof ViewGroup)) return;
+            ViewGroup row = (ViewGroup) p;
+            int tvIdx = row.indexOfChild(titleTv);
+            android.widget.ImageView iconView = null;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View c = row.getChildAt(i);
+                if (c instanceof android.widget.ImageView) {
+                    iconView = (android.widget.ImageView) c;
+                    if (i < tvIdx) break;
+                }
+            }
+            if (iconView == null) return;
+            iconView.setVisibility(View.VISIBLE);
+            iconView.clearColorFilter();
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                iconView.setImageTintList(null);
+            }
+            iconView.setImageDrawable(new SaveFixIconDrawable(titleTv.getCurrentTextColor()));
+        } catch (Throwable ignored) {}
+    }
+
+    private static final class SaveFixIconDrawable extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path arrowPath = new android.graphics.Path();
+        private final android.graphics.Path trayPath = new android.graphics.Path();
+
+        SaveFixIconDrawable(int color) {
+            paint.setColor(color);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            float s = Math.min(w, h);
+            if (s <= 0f) return;
+
+            float ox = b.left + (w - s) * 0.5f;
+            float oy = b.top + (h - s) * 0.5f;
+            float cx = ox + s * 0.5f;
+            paint.setStrokeWidth(Math.max(2f, s * 0.072f));
+
+            // 垂直下载箭杆
+            canvas.drawLine(cx, oy + s * 0.16f, cx, oy + s * 0.61f, paint);
+
+            // 箭头
+            arrowPath.reset();
+            arrowPath.moveTo(cx - s * 0.17f, oy + s * 0.45f);
+            arrowPath.lineTo(cx, oy + s * 0.62f);
+            arrowPath.lineTo(cx + s * 0.17f, oy + s * 0.45f);
+            canvas.drawPath(arrowPath, paint);
+
+            // 底部圆角托盘
+            float left = ox + s * 0.16f;
+            float right = ox + s * 0.84f;
+            float top = oy + s * 0.60f;
+            float bottom = oy + s * 0.84f;
+            float r = s * 0.10f;
+            trayPath.reset();
+            trayPath.moveTo(left, top);
+            trayPath.lineTo(left, bottom - r);
+            trayPath.quadTo(left, bottom, left + r, bottom);
+            trayPath.lineTo(right - r, bottom);
+            trayPath.quadTo(right, bottom, right, bottom - r);
+            trayPath.lineTo(right, top);
+            canvas.drawPath(trayPath, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
     }
 
     private static void refreshInjectedRowText(Activity act) {
