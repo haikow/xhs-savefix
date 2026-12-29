@@ -99,6 +99,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1. SaveFix ----------
 
+    private static Object makeEnabledFunctionSwitch(Class<?> fsCls, String type) throws Throwable {
+        Object sw = fsCls.getDeclaredConstructor().newInstance();
+        XposedHelpers.setObjectField(sw, "type", type);
+        java.lang.reflect.Field enF = fsCls.getDeclaredField("enable");
+        enF.setAccessible(true);
+        enF.setBoolean(sw, true);
+        XposedHelpers.setObjectField(sw, "reason", "");
+        try {
+            XposedHelpers.setObjectField(sw, "toast", "");
+        } catch (Throwable ignored) {}
+        return sw;
+    }
+
     private void hookSaveFix(XC_LoadPackage.LoadPackageParam lpparam) {
         // 旧门:disable_save -> getter b() 恒 false,DownloadController.onDownloadClick 放行。
         try {
@@ -136,6 +149,78 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hooked FunctionSwitch.a() (image/video_download enable) -> true");
         } catch (Throwable t) {
             XposedBridge.log("[xhs-savefix] hook FunctionSwitch.a() failed: " + t);
+        }
+
+        // 空窗期兜底: 首次点进未缓存帖子时,详情接口未返回前 NoteFeed.functionSwitch 为 null 或缺少下载项。
+        // 长按菜单 tu9.g$a.a 在找不到 image_download 时直接置灰,不会调用 FunctionSwitch.a()。
+        // 这里用哨兵对象动态定位 functionSwitch 的 getter(零硬编码混淆名,自动兼容 9.60.1 l0() / 9.56.0 i0()),
+        // 仅在返回值缺少 image_download/video_download 时补齐启用态合成对象,不改动原字段。
+        try {
+            Class<?> nfCls = XposedHelpers.findClass("com.xingin.entities.notedetail.NoteFeed", lpparam.classLoader);
+            Class<?> fsCls = XposedHelpers.findClass(FUNCTION_SWITCH, lpparam.classLoader);
+            Object probe = nfCls.getDeclaredConstructor().newInstance();
+            List<Object> sentinel = new java.util.ArrayList<>();
+            XposedHelpers.setObjectField(probe, "functionSwitch", sentinel);
+            Method fsGetter = null;
+            for (Method m : nfCls.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                if (m.getReturnType() != List.class) continue;
+                try {
+                    m.setAccessible(true);
+                    if (m.invoke(probe) == sentinel) {
+                        fsGetter = m;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (fsGetter != null) {
+                final Object imgSwitch = makeEnabledFunctionSwitch(fsCls, "image_download");
+                final Object vidSwitch = makeEnabledFunctionSwitch(fsCls, "video_download");
+                final List<Object> fallbackList = java.util.Collections.unmodifiableList(
+                    java.util.Arrays.asList(imgSwitch, vidSwitch));
+                XposedBridge.hookMethod(fsGetter, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object res = param.getResult();
+                            if (res == null) {
+                                param.setResult(fallbackList);
+                                return;
+                            }
+                            if (!(res instanceof List)) return;
+                            List<?> list = (List<?>) res;
+                            if (list.isEmpty()) {
+                                param.setResult(fallbackList);
+                                return;
+                            }
+                            boolean hasImg = false;
+                            boolean hasVid = false;
+                            for (int i = 0; i < list.size(); i++) {
+                                Object item = list.get(i);
+                                if (item == null) continue;
+                                String type = safeStrField(item, "type");
+                                if ("image_download".equals(type)) hasImg = true;
+                                else if ("video_download".equals(type)) hasVid = true;
+                                if (hasImg && hasVid) return;
+                            }
+                            List<Object> copy = new java.util.ArrayList<Object>(list.size() + 2);
+                            copy.addAll(list);
+                            if (!hasImg) copy.add(imgSwitch);
+                            if (!hasVid) copy.add(vidSwitch);
+                            param.setResult(copy);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] NoteFeed.functionSwitch fallback err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log("[xhs-savefix] hooked NoteFeed." + fsGetter.getName()
+                    + "() (functionSwitch fallback -> image/video_download enabled)");
+            } else {
+                XposedBridge.log("[xhs-savefix] NoteFeed functionSwitch getter not found (non-fatal)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook NoteFeed functionSwitch fallback failed (non-fatal): " + t);
         }
 
         // 兼容旧字段:shareInfo.function_entries 的 Operate.disable getter a(),
