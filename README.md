@@ -26,7 +26,8 @@
 
 ## 适用
 
-- 小红书 `com.xingin.xhs`，已在 **v9.33.4 / v9.54.1 / v9.56.0** 验证。
+- 小红书 `com.xingin.xhs`，已在 **v9.33.4 / v9.54.1 / v9.56.0 / v9.60.1 / v9.61.0** 验证。
+- 内置纯 Java 轻量 DEX 索引自动适配引擎（[`DexAutoAdapter.java`](app/src/main/java/com/chekayo/xhssavefix/DexAutoAdapter.java)）：已知版本走静态表 `0ms` 生效，遇到未知新版时后台一次性扫描并按 APK 指纹缓存热挂载，零 native 依赖（后期若遇大重构失效的 DexKit 兜底预案见 [逆向分析与思路.md](逆向分析与思路.md) 第 10 节）。
 - 需要 Android + Root + **LSPosed**（或兼容的 Xposed 框架）。
 - 小红书带反 Frida（`libmsaoaidsec.so`），外部 Frida 注入会被掐断；但 LSPosed 模块在 App 进程内、以 App 身份运行，过反调试。
 

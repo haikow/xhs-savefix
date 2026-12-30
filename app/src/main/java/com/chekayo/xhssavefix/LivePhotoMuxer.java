@@ -233,7 +233,11 @@ public final class LivePhotoMuxer {
                     try {
                         Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
                         if (vi != null) {
-                            for (String gm : new String[]{"g0", "e0", "c0"}) {
+                            String resolved = DexAutoAdapter.sResolvedViUrlGetter;
+                            String[] getters = (resolved != null && !resolved.isEmpty())
+                                    ? new String[]{resolved, "g0", "e0", "c0"}
+                                    : new String[]{"g0", "e0", "c0"};
+                            for (String gm : getters) {
                                 try {
                                     Object u = XposedHelpers.callMethod(vi, gm);
                                     if (u instanceof String) {
