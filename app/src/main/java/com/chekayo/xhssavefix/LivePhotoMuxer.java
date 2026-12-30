@@ -154,6 +154,11 @@ public final class LivePhotoMuxer {
                 fos = null;
                 is.close();
                 is = null;
+                if (contentLen > 0L && total < contentLen) {
+                    lastErr = new IOException("truncated video (" + total + "/" + contentLen + "B)");
+                    safeDelete(dst);
+                    continue;
+                }
                 abortConn = false;
                 if (total < 1024) {
                     lastErr = new IOException("video too small (" + total + "B)");

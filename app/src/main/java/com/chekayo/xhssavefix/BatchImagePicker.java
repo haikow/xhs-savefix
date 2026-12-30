@@ -212,7 +212,9 @@ public final class BatchImagePicker {
 
         DisplayMetrics dm = act.getResources().getDisplayMetrics();
         final int screenW = dm.widthPixels;
-        final int screenH = dm.heightPixels;
+        int decorH = (act.getWindow() != null && act.getWindow().getDecorView() != null)
+                ? act.getWindow().getDecorView().getHeight() : 0;
+        final int screenH = decorH > 0 ? decorH : dm.heightPixels;
         final int cols = (screenW > screenH) ? 5 : COLS;
         final int padH = dp(act, 16);
         final int gap = dp(act, 6);
@@ -264,15 +266,20 @@ public final class BatchImagePicker {
         int rowCount = (items.size() + cols - 1) / cols;
         int desiredGridH = rowCount * cellSize + Math.max(0, rowCount - 1) * gap;
         int maxSheetH = Math.round(screenH * 0.90f);
-        int chromeH = dp(act, 184) + navInset;
-        int maxScrollH = Math.max(dp(act, 84), maxSheetH - chromeH);
+        int chromeH = dp(act, 206) + navInset;
+        int maxScrollH = Math.max(0, maxSheetH - chromeH);
         int capRatioH = (int) (screenH * (screenW > screenH ? 0.45f : 0.52f));
         int scrollHeight = Math.min(desiredGridH, Math.min(maxScrollH, Math.max(capRatioH, cellSize * 3 + gap * 3)));
         if (desiredGridH <= maxScrollH && items.size() <= cols * 2) {
             scrollHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
         }
-        root.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight));
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight);
+        if (scrollHeight != ViewGroup.LayoutParams.WRAP_CONTENT && desiredGridH > maxScrollH) {
+            scrollLp.height = 0;
+            scrollLp.weight = 1f;
+        }
+        root.addView(scroll, scrollLp);
 
         // --- Bottom buttons ---
         LinearLayout btnBox = new LinearLayout(act);
@@ -311,7 +318,8 @@ public final class BatchImagePicker {
                 return t;
             }
         });
-        final boolean[] closed = {false};
+        final java.util.concurrent.atomic.AtomicBoolean closed =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
 
         final int n = items.size();
         int liveCnt = 0;
@@ -474,17 +482,17 @@ public final class BatchImagePicker {
                 pool.execute(new Runnable() {
                     @Override
                     public void run() {
-                        if (closed[0]) return;
+                        if (closed.get()) return;
                         final Bitmap bmp = fetchThumbnail(item, closed);
                         if (bmp == null) return;
                         if (cacheKey != null && !cacheKey.isEmpty()) {
                             THUMB_CACHE.put(cacheKey, bmp);
                         }
-                        if (closed[0]) return;
+                        if (closed.get()) return;
                         act.runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
-                                if (closed[0] || bmp.isRecycled()) return;
+                                if (closed.get() || bmp.isRecycled()) return;
                                 if (Integer.valueOf(item.index).equals(iv.getTag())) {
                                     iv.setImageBitmap(bmp);
                                 }
@@ -510,11 +518,27 @@ public final class BatchImagePicker {
         final AlertDialog dialog = new AlertDialog.Builder(act).create();
         dialog.setView(root, 0, 0, 0, 0);
 
+        final Runnable closePool = new Runnable() {
+            @Override
+            public void run() {
+                if (closed.compareAndSet(false, true)) {
+                    try { pool.shutdownNow(); } catch (Throwable ignored) {}
+                }
+            }
+        };
+        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {}
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                closePool.run();
+            }
+        });
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(DialogInterface d) {
-                closed[0] = true;
-                try { pool.shutdownNow(); } catch (Throwable ignored) {}
+                closePool.run();
             }
         });
 
@@ -564,8 +588,13 @@ public final class BatchImagePicker {
             }
         });
 
-        dialog.show();
-        applyBottomSheetWindow(dialog, act);
+        try {
+            dialog.show();
+            applyBottomSheetWindow(dialog, act);
+        } catch (Throwable showErr) {
+            closePool.run();
+            XposedBridge.log(TAG + "showItems dialog.show failed: " + showErr);
+        }
     }
 
     private static List<ImgItem> collectSelected(List<ImgItem> items) {
@@ -1139,7 +1168,7 @@ public final class BatchImagePicker {
                 }
             };
 
-    private static Bitmap fetchThumbnail(ImgItem item, boolean[] closed) {
+    private static Bitmap fetchThumbnail(ImgItem item, java.util.concurrent.atomic.AtomicBoolean closed) {
         List<String> urls = new ArrayList<>();
         if (item.thumbUrl != null && item.thumbUrl.startsWith("http")) urls.add(item.thumbUrl);
         if (item.url != null && item.url.startsWith("http") && !urls.contains(item.url)) urls.add(item.url);
@@ -1148,7 +1177,7 @@ public final class BatchImagePicker {
             if (!urls.contains(raw)) urls.add(raw);
         }
         for (String u : urls) {
-            if (closed[0] || Thread.currentThread().isInterrupted()) return null;
+            if (closed.get() || Thread.currentThread().isInterrupted()) return null;
             HttpURLConnection conn = null;
             InputStream is = null;
             boolean abortConn = true;
@@ -1168,7 +1197,7 @@ public final class BatchImagePicker {
                 int n;
                 int total = 0;
                 while ((n = is.read(buf)) > 0) {
-                    if (closed[0] || Thread.currentThread().isInterrupted()) return null;
+                    if (closed.get() || Thread.currentThread().isInterrupted()) return null;
                     total += n;
                     if (total > 8 * 1024 * 1024) return null;
                     bo.write(buf, 0, n);
@@ -1551,26 +1580,31 @@ public final class BatchImagePicker {
                     if (liveAct == null) {
                         if (!itemClaimed.compareAndSet(false, true)) return;
                         if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
-                            Thread fb = new Thread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    try {
-                                        int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
-                                        if (r == 3) {
-                                            skipped.incrementAndGet();
-                                        } else if (r > 0) {
-                                            ok.incrementAndGet();
-                                            if (r == 2) liveOk.incrementAndGet();
+                            try {
+                                Thread fb = new Thread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
+                                            if (r == 3) {
+                                                skipped.incrementAndGet();
+                                            } else if (r > 0) {
+                                                ok.incrementAndGet();
+                                                if (r == 2) liveOk.incrementAndGet();
+                                            }
+                                        } catch (Throwable t) {
+                                            XposedBridge.log(TAG + "batch-native fb err: " + t);
+                                        } finally {
+                                            advance.run();
                                         }
-                                    } catch (Throwable t) {
-                                        XposedBridge.log(TAG + "batch-native fb err: " + t);
-                                    } finally {
-                                        advance.run();
                                     }
-                                }
-                            }, "xhs-savefix-nfb");
-                            fb.setDaemon(true);
-                            fb.start();
+                                }, "xhs-savefix-nfb");
+                                fb.setDaemon(true);
+                                fb.start();
+                            } catch (Throwable startErr) {
+                                XposedBridge.log(TAG + "batch-native fb start err: " + startErr);
+                                advance.run();
+                            }
                         } else {
                             advance.run();
                         }
