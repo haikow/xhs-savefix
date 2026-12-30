@@ -1329,9 +1329,13 @@ public final class UpdatePrompt {
     }
 
     private static void openDownloadChoice(final Activity act, final Result r) {
-        if (r == null) return;
-        if (r.downloads == null || r.downloads.size() <= 1 || act == null || act.isFinishing()) {
-            openUrl(act, r.downloadUrl);
+        if (r == null || act == null) return;
+        String fallbackUrl = (r.downloadUrl != null && !r.downloadUrl.isEmpty())
+                ? r.downloadUrl : (REPO_URL + "/releases/latest");
+        boolean dead = act.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed());
+        if (r.downloads == null || r.downloads.size() <= 1 || dead) {
+            openUrl(act, fallbackUrl);
             return;
         }
         final List<String> urls = r.downloads;
@@ -1964,13 +1968,19 @@ public final class UpdatePrompt {
     }
 
     private static void openUrl(Context ctx, String url) {
+        if (ctx == null) return;
+        String target = (url == null || url.trim().isEmpty())
+                ? (REPO_URL + "/releases/latest") : url.trim();
         try {
             android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
-                    android.net.Uri.parse(url));
+                    android.net.Uri.parse(target));
             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(i);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "open url failed: " + url);
+            XposedBridge.log(TAG + "open url failed: " + target + " err=" + t);
+            try {
+                Toast.makeText(ctx, "无法打开链接，请确认已安装浏览器", Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
         }
     }
 

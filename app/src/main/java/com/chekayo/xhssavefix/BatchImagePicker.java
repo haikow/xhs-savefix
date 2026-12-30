@@ -672,10 +672,18 @@ public final class BatchImagePicker {
                     initialPeekApplied = true;
                     expanded = false;
                     setTranslationY(collapsedOffset);
+                } else if (!dragging && !dismissing) {
+                    animate().cancel();
+                    setTranslationY(restTranslationY());
                 }
             } else {
                 collapsedOffset = 0;
                 expanded = true;
+                if (h > 0) initialPeekApplied = true;
+                if (!dragging && !dismissing) {
+                    animate().cancel();
+                    setTranslationY(0f);
+                }
             }
         }
 
@@ -829,49 +837,51 @@ public final class BatchImagePicker {
                     float flingVel = dp(getContext(), 750);
                     float curTy = getTranslationY();
                     if (collapsedOffset > 0) {
-                        boolean doExpand = action == MotionEvent.ACTION_UP
-                                && (vy <= -flingVel
-                                    || (!expanded && curTy < collapsedOffset - dp(getContext(), 40))
-                                    || (expanded && curTy < collapsedOffset * 0.35f && vy < flingVel));
-                        boolean doDismiss = action == MotionEvent.ACTION_UP
-                                && (curTy >= collapsedOffset + dismissDist
-                                    || (vy >= flingVel && curTy > collapsedOffset + dp(getContext(), 18))
-                                    || (vy >= flingVel * 1.4f && curTy > dp(getContext(), 32)));
-                        if (doDismiss) {
-                            dismissing = true;
-                            animate()
-                                    .translationY(h)
-                                    .setDuration(170L)
-                                    .setInterpolator(new AccelerateInterpolator(1.2f))
-                                    .withEndAction(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            try {
-                                                if (boundDialog != null && boundDialog.isShowing()) {
-                                                    Window w = boundDialog.getWindow();
-                                                    if (w != null) {
-                                                        w.setWindowAnimations(0);
-                                                    }
-                                                    boundDialog.cancel();
-                                                }
-                                            } catch (Throwable ignored) {}
-                                        }
-                                    })
-                                    .start();
-                        } else if (doExpand) {
-                            expanded = true;
-                            animate()
-                                    .translationY(0f)
-                                    .setDuration(210L)
-                                    .setInterpolator(new DecelerateInterpolator(1.8f))
-                                    .start();
+                        if (action != MotionEvent.ACTION_UP) {
+                            snapBackIfNeeded();
                         } else {
-                            expanded = false;
-                            animate()
-                                    .translationY(collapsedOffset)
-                                    .setDuration(200L)
-                                    .setInterpolator(new DecelerateInterpolator(1.8f))
-                                    .start();
+                            boolean doExpand = vy <= -flingVel
+                                    || (!expanded && curTy < collapsedOffset - dp(getContext(), 40))
+                                    || (expanded && curTy < collapsedOffset * 0.35f && vy < flingVel);
+                            boolean doDismiss = curTy >= collapsedOffset + dismissDist
+                                    || (vy >= flingVel && curTy > collapsedOffset + dp(getContext(), 18))
+                                    || (vy >= flingVel * 1.4f && curTy > dp(getContext(), 32));
+                            if (doDismiss) {
+                                dismissing = true;
+                                animate()
+                                        .translationY(h)
+                                        .setDuration(170L)
+                                        .setInterpolator(new AccelerateInterpolator(1.2f))
+                                        .withEndAction(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    if (boundDialog != null && boundDialog.isShowing()) {
+                                                        Window w = boundDialog.getWindow();
+                                                        if (w != null) {
+                                                            w.setWindowAnimations(0);
+                                                        }
+                                                        boundDialog.cancel();
+                                                    }
+                                                } catch (Throwable ignored) {}
+                                            }
+                                        })
+                                        .start();
+                            } else if (doExpand) {
+                                expanded = true;
+                                animate()
+                                        .translationY(0f)
+                                        .setDuration(210L)
+                                        .setInterpolator(new DecelerateInterpolator(1.8f))
+                                        .start();
+                            } else {
+                                expanded = false;
+                                animate()
+                                        .translationY(collapsedOffset)
+                                        .setDuration(200L)
+                                        .setInterpolator(new DecelerateInterpolator(1.8f))
+                                        .start();
+                            }
                         }
                     } else if (action == MotionEvent.ACTION_UP
                             && (curTy >= dismissDist
@@ -939,16 +949,18 @@ public final class BatchImagePicker {
         bg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
         root.setBackground(bg);
 
+        FrameLayout handleHit = new FrameLayout(act);
+        handleHit.setPadding(0, dp(act, 10), 0, dp(act, 6));
         View handle = new View(act);
         GradientDrawable hbg = new GradientDrawable();
         hbg.setColor(isNightMode(act) ? 0x44FFFFFF : 0x22000000);
         hbg.setCornerRadius(dp(act, 2));
         handle.setBackground(hbg);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(act, 36), dp(act, 4));
-        hlp.gravity = Gravity.CENTER_HORIZONTAL;
-        hlp.topMargin = dp(act, 10);
-        hlp.bottomMargin = dp(act, 6);
-        root.addView(handle, hlp);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                dp(act, 36), dp(act, 4), Gravity.CENTER);
+        handleHit.addView(handle, hlp);
+        root.addView(handleHit, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return root;
     }
 

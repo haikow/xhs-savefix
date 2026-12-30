@@ -3536,11 +3536,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static boolean hasDisabledBadgeText(CharSequence cs) {
         if (cs == null || cs.length() == 0) return false;
+        if (cs instanceof android.text.Spanned) {
+            ProhibitIconSpan[] spans = ((android.text.Spanned) cs)
+                .getSpans(0, cs.length(), ProhibitIconSpan.class);
+            if (spans != null && spans.length > 0) return true;
+        }
         String s = cs.toString();
         return s.contains(DISABLED_BADGE_FULL_TEXT)
             || s.contains(DISABLED_BADGE_MID_TEXT)
-            || s.contains(DISABLED_BADGE_TEXT)
-            || s.indexOf('\uFFFC') >= 0;
+            || s.contains(DISABLED_BADGE_TEXT);
     }
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
     private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
@@ -3694,8 +3698,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static void applyTimeSwitchBadge(android.widget.TextView tv, CharSequence origText,
-                                             long j, long j2, String ip) {
+    private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
+                                             final long j, final long j2, final String ip) {
+        applyTimeSwitchBadge(tv, origText, j, j2, ip, false);
+    }
+
+    private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
+                                             final long j, final long j2, final String ip, boolean retried) {
         if (tv == null || origText == null || origText.length() == 0) return;
         boolean show = UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())
             && lookupDownloadDisabled(j, j2, ip);
@@ -3706,18 +3715,45 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
             return;
         }
-        String origStr = origText.toString();
-        if (hasDisabledBadgeText(origStr)) return;
+        final String origStr = origText.toString();
+        if (hasDisabledBadgeText(origText)) return;
         String sep = origStr.endsWith(" ") ? " " : "  ";
+        int availHostW = tv.getWidth();
+        android.view.ViewGroup.LayoutParams lp = tv.getLayoutParams();
+        if (lp != null && lp.width == android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                && tv.getParent() instanceof android.view.View) {
+            android.view.View parent = (android.view.View) tv.getParent();
+            if (parent.getWidth() > 0) {
+                int rightMargin = (lp instanceof android.view.ViewGroup.MarginLayoutParams)
+                    ? ((android.view.ViewGroup.MarginLayoutParams) lp).rightMargin : 0;
+                availHostW = parent.getWidth() - parent.getPaddingRight() - tv.getLeft() - rightMargin;
+                int maxW = tv.getMaxWidth();
+                if (maxW > 0 && maxW < Integer.MAX_VALUE && maxW < availHostW) {
+                    availHostW = maxW;
+                }
+            }
+        }
+        if (availHostW <= 0 && !retried) {
+            tv.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        CharSequence cur = tv.getText();
+                        if (cur != null && cur.toString().startsWith(origStr)) {
+                            applyTimeSwitchBadge(tv, origText, j, j2, ip, true);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
         String chosen = DISABLED_BADGE_FULL_TEXT;
         boolean withText = true;
-        int tvW = tv.getWidth();
-        if (tvW > 0) {
+        if (availHostW > 0) {
             android.graphics.Paint p = tv.getPaint();
             float baseW = p.measureText(origStr + sep) + tv.getPaddingLeft() + tv.getPaddingRight();
             float ts = tv.getTextSize();
             float iconW = ts * 1.12f;
-            float avail = tvW - baseW;
+            float avail = availHostW - baseW;
             if (avail >= iconW + p.measureText(DISABLED_BADGE_FULL_TEXT)) {
                 chosen = DISABLED_BADGE_FULL_TEXT;
             } else if (avail >= iconW + p.measureText(DISABLED_BADGE_MID_TEXT)) {
@@ -4651,8 +4687,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             android.widget.TextView tv = (android.widget.TextView) param.thisObject;
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
-                            String curStr = cur.toString();
-                            if (hasDisabledBadgeText(curStr)) return;
+                            if (hasDisabledBadgeText(cur)) return;
                             registerActiveTimeSwitchView(tv, cur, j, j2, ip);
                             applyTimeSwitchBadge(tv, cur, j, j2, ip);
                         } catch (Throwable t) {
