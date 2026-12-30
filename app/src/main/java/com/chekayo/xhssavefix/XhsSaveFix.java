@@ -84,64 +84,343 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!XHS.equals(lpparam.packageName)) return;
+        try {
+            Object proc = XposedHelpers.getObjectField(lpparam, "processName");
+            if (proc instanceof String && !XHS.equals(proc)) return;
+        } catch (Throwable ignored) {}
 
         hookSaveFix(lpparam);
         hookNoWatermark(lpparam);
         hookVideoDownloadBranch(lpparam);
         hookRawCdnImageSave(lpparam);
+        hookNativeSaveSnackbar(lpparam);
         hookLivePhotoSave(lpparam);
         hookBatchSaveLongPress(lpparam);
         hookVideoAlbumChoice(lpparam);
+        hookDownloadDisabledBadge(lpparam);
         UpdatePrompt.install(lpparam);
         hookHarvest(lpparam);
+        maybeRunAutoDexAdapt(lpparam);
+    }
+
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedVideoBranch =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedRawCdn =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedSnackbar =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedToast =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedLiveF =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedLiveC =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedLongPress =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedSharePanel =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean sHookedVideoAlbum =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private boolean hasMissingObfuscatedHooks() {
+        return !sHookedVideoBranch.get()
+            || !sHookedRawCdn.get()
+            || !sHookedSnackbar.get()
+            || !sHookedToast.get()
+            || !sHookedLiveF.get()
+            || !sHookedLiveC.get()
+            || !sHookedLongPress.get()
+            || !sHookedSharePanel.get()
+            || !sHookedVideoAlbum.get();
+    }
+
+    private void maybeRunAutoDexAdapt(final XC_LoadPackage.LoadPackageParam lpparam) {
+        if (!hasMissingObfuscatedHooks()) return;
+        final ClassLoader cl = lpparam.classLoader;
+        DexAutoAdapter.Mapping cached = DexAutoAdapter.loadCachedMapping(lpparam);
+        if (cached != null) {
+            applyAutoMapping(cl, cached);
+        }
+        if (!hasMissingObfuscatedHooks()) return;
+        DexAutoAdapter.scheduleAsyncScan(lpparam, new DexAutoAdapter.Callback() {
+            @Override
+            public void onResolved(DexAutoAdapter.Mapping mapping) {
+                applyAutoMapping(cl, mapping);
+            }
+        });
+    }
+
+    private void applyAutoMapping(ClassLoader cl, DexAutoAdapter.Mapping m) {
+        if (m == null || cl == null) return;
+        if (!sHookedVideoBranch.get() && !m.vidBranchCls.isEmpty() && !m.vidBranchMethod.isEmpty()) {
+            tryHookVideoDownloadBranch(cl, m.vidBranchCls, m.vidBranchMethod,
+                m.vidBranchP1, m.vidBranchP3, m.vidBranchP4, m.vidBranchP7,
+                m.nfVideoGetter, m.viUrlGetter);
+        }
+        if (!sHookedRawCdn.get() && !m.rawImgCls.isEmpty() && !m.rawImgMethod.isEmpty()) {
+            tryHookRawCdnImageSave(cl, m.rawImgCls, m.rawImgMethod);
+        }
+        if (!sHookedSnackbar.get() && !m.snackbarCls.isEmpty()) {
+            tryHookNativeSaveSnackbar(cl, m.snackbarCls,
+                m.sbShow, m.sbSuccess, m.sbDismiss, m.sbProgInt, m.sbProgSuffix, m.sbShareTrack,
+                m.sbTitleV.isEmpty() ? "v" : m.sbTitleV,
+                m.sbTitleW.isEmpty() ? "w" : m.sbTitleW);
+        }
+        if (!sHookedToast.get() && !m.toastCls.isEmpty() && !m.toastMethod.isEmpty()) {
+            tryHookSaveToast(cl, m.toastCls, m.toastMethod);
+        }
+        if (!sHookedLiveF.get() && !m.liveCls.isEmpty() && !m.liveFMethod.isEmpty()) {
+            tryHookLivePhotoF(cl, m.liveCls, m.liveFMethod);
+        }
+        if (!sHookedLiveC.get() && !m.liveCls.isEmpty() && !m.liveCMethod.isEmpty()
+                && !m.liveCArg0.isEmpty() && !m.liveCArg1.isEmpty()) {
+            tryHookLivePhotoC(cl, m.liveCls, m.liveCMethod, m.liveCArg0, m.liveCArg1);
+        }
+        if (!sHookedLongPress.get() && !m.lpCls.isEmpty() && !m.lpBMethod.isEmpty()) {
+            tryHookLongPressPanel(cl, m.lpCls, m.lpCtor1, m.lpCtor2,
+                m.lpBMethod, m.lpBArg0, m.lpBArg2, m.lpBArg3);
+        }
+        if (!sHookedSharePanel.get() && !m.shareTargets.isEmpty()) {
+            int ok = 0;
+            for (int i = 0; i < m.shareTargets.size(); i++) {
+                String entry = m.shareTargets.get(i);
+                int sep = entry.indexOf(':');
+                if (sep <= 0 || sep >= entry.length() - 1) continue;
+                if (tryHookSharePanelTarget(cl, entry.substring(0, sep), entry.substring(sep + 1))) {
+                    ok++;
+                }
+            }
+            if (ok > 0) sHookedSharePanel.set(true);
+        }
+        if (!sHookedVideoAlbum.get() && !m.vidAlbumCls.isEmpty() && !m.vidAlbumMethod.isEmpty()) {
+            tryHookVideoAlbumChoice(cl, m.vidAlbumCls, m.vidAlbumMethod, m.vidAlbumP2);
+        }
     }
 
     // ---------- 1. SaveFix ----------
 
-    private void hookSaveFix(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 旧门:disable_save -> getter b() 恒 false,DownloadController.onDownloadClick 放行。
-        try {
-            XposedHelpers.findAndHookMethod(CFG, lpparam.classLoader, "b", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.FALSE);
+    private static Method probeBooleanGetter(Class<?> cls, String fieldName, String... fallbacks) {
+        if (cls != null && fieldName != null && !fieldName.isEmpty()) {
+            try {
+                java.lang.reflect.Field f = null;
+                Class<?> cur = cls;
+                while (cur != null && cur != Object.class) {
+                    try {
+                        f = cur.getDeclaredField(fieldName);
+                        break;
+                    } catch (NoSuchFieldException ignored) {
+                        cur = cur.getSuperclass();
+                    }
                 }
-            });
-            XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig.b() (disableSaveMedia) -> false");
+                if (f != null && f.getType() == boolean.class) {
+                    f.setAccessible(true);
+                    java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+                    ctor.setAccessible(true);
+                    Object probe = ctor.newInstance();
+                    for (Method m : cls.getDeclaredMethods()) {
+                        if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                        if (m.getParameterTypes().length != 0) continue;
+                        if (m.getReturnType() != boolean.class) continue;
+                        try {
+                            m.setAccessible(true);
+                            f.setBoolean(probe, false);
+                            if (!Boolean.FALSE.equals(m.invoke(probe))) continue;
+                            f.setBoolean(probe, true);
+                            if (Boolean.TRUE.equals(m.invoke(probe))) return m;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (cls != null && fallbacks != null) {
+            for (String name : fallbacks) {
+                if (name == null || name.isEmpty()) continue;
+                try {
+                    Method m = cls.getDeclaredMethod(name);
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == boolean.class) {
+                        m.setAccessible(true);
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethodOrByParams(Class<?> cls, String preferredName, Class<?>... pts) {
+        if (cls == null) return null;
+        if (preferredName != null && !preferredName.isEmpty()) {
+            try {
+                Method m = cls.getDeclaredMethod(preferredName, pts);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
+        }
+        for (Method m : cls.getDeclaredMethods()) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            if (pts.length == 1 && pts[0] == int.class && m.getName().startsWith("set")) continue;
+            Class<?>[] mp = m.getParameterTypes();
+            if (mp.length != pts.length) continue;
+            boolean ok = true;
+            for (int i = 0; i < pts.length; i++) {
+                if (mp[i] != pts[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Object makeEnabledFunctionSwitch(Class<?> fsCls, String type) throws Throwable {
+        Object sw = fsCls.getDeclaredConstructor().newInstance();
+        XposedHelpers.setObjectField(sw, "type", type);
+        java.lang.reflect.Field enF = fsCls.getDeclaredField("enable");
+        enF.setAccessible(true);
+        enF.setBoolean(sw, true);
+        XposedHelpers.setObjectField(sw, "reason", "");
+        try {
+            XposedHelpers.setObjectField(sw, "toast", "");
+        } catch (Throwable ignored) {}
+        return sw;
+    }
+
+    private void hookSaveFix(XC_LoadPackage.LoadPackageParam lpparam) {
+        // 旧门:disable_save -> 动态哨兵探测 getter(回退 b()),恒 false,DownloadController.onDownloadClick 放行。
+        try {
+            Class<?> cfgCls = lpparam.classLoader.loadClass(CFG);
+            Method mDisableSave = probeBooleanGetter(cfgCls, "disableSaveMedia", "b");
+            if (mDisableSave != null) {
+                XposedBridge.hookMethod(mDisableSave, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.FALSE);
+                    }
+                });
+                XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig." + mDisableSave.getName()
+                    + "() (disableSaveMedia) -> false");
+            } else {
+                XposedBridge.log("[xhs-savefix] MediaSaveConfig disableSaveMedia getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook b() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook MediaSaveConfig disableSaveMedia failed: " + t);
         }
 
         // 新门(issue #2):服务端权限数组 FunctionSwitch[type/enable/reason(/toast)]。
-        // enable getter 恒为 a();type getter 在 9.56.0 因新增 toast 字段由 c() 变为 d(),
-        // 直接读未混淆字段 "type" 以兼容各版本。仅对图片/视频下载类型强制 enable=true,
-        // 不动 edit/privacy 等作者自己的管理开关。
+        // enable getter 动态哨兵探测(回退 a());直接读未混淆字段 "type" 以兼容各版本。
+        // 仅对图片/视频下载类型强制 enable=true,不动 edit/privacy 等作者自己的管理开关。
         try {
-            XposedHelpers.findAndHookMethod(FUNCTION_SWITCH, lpparam.classLoader, "a",
-                new XC_MethodHook() {
+            Class<?> fsCls = lpparam.classLoader.loadClass(FUNCTION_SWITCH);
+            Method mEnable = probeBooleanGetter(fsCls, "enable", "a");
+            if (mEnable != null) {
+                XposedBridge.hookMethod(mEnable,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (Boolean.TRUE.equals(param.getResult())) return;
+                                Object type = XposedHelpers.getObjectField(param.thisObject, "type");
+                                if ("image_download".equals(type) || "video_download".equals(type)) {
+                                    param.setResult(Boolean.TRUE);
+                                }
+                            } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
+                                XposedBridge.log("[xhs-savefix] FunctionSwitch enable cb err: " + t);
+                            }
+                        }
+                    });
+                XposedBridge.log("[xhs-savefix] hooked FunctionSwitch." + mEnable.getName()
+                    + "() (image/video_download enable) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] FunctionSwitch enable getter not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook FunctionSwitch enable failed: " + t);
+        }
+
+        // 空窗期兜底: 首次点进未缓存帖子时,详情接口未返回前 NoteFeed.functionSwitch 为 null 或缺少下载项。
+        // 长按菜单 tu9.g$a.a 在找不到 image_download 时直接置灰,不会调用 FunctionSwitch.a()。
+        // 这里用哨兵对象动态定位 functionSwitch 的 getter(零硬编码混淆名,自动兼容 9.60.1 l0() / 9.56.0 i0()),
+        // 仅在返回值缺少 image_download/video_download 时补齐启用态合成对象,不改动原字段。
+        try {
+            Class<?> nfCls = XposedHelpers.findClass("com.xingin.entities.notedetail.NoteFeed", lpparam.classLoader);
+            Class<?> fsCls = XposedHelpers.findClass(FUNCTION_SWITCH, lpparam.classLoader);
+            Object probe = nfCls.getDeclaredConstructor().newInstance();
+            List<Object> sentinel = new java.util.ArrayList<>();
+            XposedHelpers.setObjectField(probe, "functionSwitch", sentinel);
+            Method fsGetter = null;
+            for (Method m : nfCls.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                if (m.getReturnType() != List.class) continue;
+                try {
+                    m.setAccessible(true);
+                    if (m.invoke(probe) == sentinel) {
+                        fsGetter = m;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (fsGetter != null) {
+                final Object imgSwitch = makeEnabledFunctionSwitch(fsCls, "image_download");
+                final Object vidSwitch = makeEnabledFunctionSwitch(fsCls, "video_download");
+                final List<Object> fallbackList = java.util.Collections.unmodifiableList(
+                    java.util.Arrays.asList(imgSwitch, vidSwitch));
+                XposedBridge.hookMethod(fsGetter, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
-                            if (Boolean.TRUE.equals(param.getResult())) return;
-                            Object type = XposedHelpers.getObjectField(param.thisObject, "type");
-                            if ("image_download".equals(type) || "video_download".equals(type)) {
-                                param.setResult(Boolean.TRUE);
+                            Object res = param.getResult();
+                            if (res == null) {
+                                param.setResult(fallbackList);
+                                return;
                             }
-                        } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
-                            XposedBridge.log("[xhs-savefix] FunctionSwitch.a() cb err: " + t);
+                            if (!(res instanceof List)) return;
+                            List<?> list = (List<?>) res;
+                            if (list.isEmpty()) {
+                                param.setResult(fallbackList);
+                                return;
+                            }
+                            boolean hasImg = false;
+                            boolean hasVid = false;
+                            for (int i = 0; i < list.size(); i++) {
+                                Object item = list.get(i);
+                                if (item == null) continue;
+                                String type = safeStrField(item, "type");
+                                if ("image_download".equals(type)) hasImg = true;
+                                else if ("video_download".equals(type)) hasVid = true;
+                                if (hasImg && hasVid) return;
+                            }
+                            List<Object> copy = new java.util.ArrayList<Object>(list.size() + 2);
+                            copy.addAll(list);
+                            if (!hasImg) copy.add(imgSwitch);
+                            if (!hasVid) copy.add(vidSwitch);
+                            param.setResult(copy);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] NoteFeed.functionSwitch fallback err: " + t);
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked FunctionSwitch.a() (image/video_download enable) -> true");
+                XposedBridge.log("[xhs-savefix] hooked NoteFeed." + fsGetter.getName()
+                    + "() (functionSwitch fallback -> image/video_download enabled)");
+            } else {
+                XposedBridge.log("[xhs-savefix] NoteFeed functionSwitch getter not found (non-fatal)");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook FunctionSwitch.a() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook NoteFeed functionSwitch fallback failed (non-fatal): " + t);
         }
 
-        // 兼容旧字段:shareInfo.function_entries 的 Operate.disable getter a(),
-        // type getter 在 9.56.0 由 g() 变为 h()(g() 现返回 tag);直接读未混淆字段 "type" 以兼容各版本。
+        // 兼容旧字段:shareInfo.function_entries 的 Operate.disable 动态哨兵探测(回退 a()),
+        // 直接读未混淆字段 "type" 以兼容各版本。
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.ShareInfoDetail$Operate",
-                lpparam.classLoader, "a", new XC_MethodHook() {
+            Class<?> opCls = lpparam.classLoader.loadClass("com.xingin.entities.ShareInfoDetail$Operate");
+            Method mDisable = probeBooleanGetter(opCls, "disable", "a");
+            if (mDisable != null) {
+                XposedBridge.hookMethod(mDisable, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -151,57 +430,64 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 param.setResult(Boolean.FALSE);
                             }
                         } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
-                            XposedBridge.log("[xhs-savefix] Operate.a() cb err: " + t);
+                            XposedBridge.log("[xhs-savefix] Operate disable cb err: " + t);
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked ShareInfoDetail$Operate.a() (image/video_download disable) -> false");
+                XposedBridge.log("[xhs-savefix] hooked ShareInfoDetail$Operate." + mDisable.getName()
+                    + "() (image/video_download disable) -> false");
+            } else {
+                XposedBridge.log("[xhs-savefix] ShareInfoDetail$Operate disable getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook Operate.a() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook Operate disable failed: " + t);
         }
     }
 
     // ---------- 1.5 去水印 ----------
 
     private void hookNoWatermark(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 作者水印:disable_watermark -> getter c() 恒 true(=不画水印)。
+        // 作者水印:disable_watermark -> 动态哨兵探测 getter(回退 c()),恒 true(=不画水印)。
         // 合成器判定 if(!disableWaterMark && wm!=null) draw,见 jm7.j.a()。
         try {
-            XposedHelpers.findAndHookMethod(CFG, lpparam.classLoader, "c", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    param.setResult(Boolean.TRUE);
-                }
-            });
-            XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig.c() (disableWaterMark) -> true");
+            Class<?> cfgCls = lpparam.classLoader.loadClass(CFG);
+            Method mDisableWm = probeBooleanGetter(cfgCls, "disableWaterMark", "c");
+            if (mDisableWm != null) {
+                XposedBridge.hookMethod(mDisableWm, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (UpdatePrompt.isRemoveWatermarkEnabledCached()) {
+                            param.setResult(Boolean.TRUE);
+                        }
+                    }
+                });
+                XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig." + mDisableWm.getName()
+                    + "() (disableWaterMark) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] MediaSaveConfig disableWaterMark getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook c() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook MediaSaveConfig disableWaterMark failed: " + t);
         }
 
-        // AI生成标签:disable_ai -> 9.33.x/9.54.x 为 ImageBean.u(),9.56.0 偏移为 w()
-        // (9.56.0 的 u() 返回 CoProduceNoteInfo)。校验返回类型为 boolean.class 后再 hook,
-        // 避免版本错位时返回 Boolean 触发 ClassCastException。
+        // AI生成标签:disable_ai -> 动态哨兵探测 getter(回退 getDisableAi/w/u)。
         try {
-            Class<?> imgCls = XposedHelpers.findClass("com.xingin.entities.ImageBean", lpparam.classLoader);
-            boolean hookedAi = false;
-            for (String mName : new String[]{"w", "u"}) {
-                try {
-                    Method m = imgCls.getDeclaredMethod(mName);
-                    if (m.getReturnType() == boolean.class) {
-                        XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
-                                if (!Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.TRUE);
-                            }
-                        });
-                        XposedBridge.log("[xhs-savefix] hooked ImageBean." + mName + "() (disable_ai) -> true");
-                        hookedAi = true;
-                        break;
+            Class<?> imgCls = lpparam.classLoader.loadClass("com.xingin.entities.ImageBean");
+            Method mAi = probeBooleanGetter(imgCls, "disableAi", "getDisableAi", "w", "u");
+            if (mAi != null) {
+                XposedBridge.hookMethod(mAi, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (UpdatePrompt.isRemoveWatermarkEnabledCached()
+                                && !Boolean.TRUE.equals(param.getResult())) {
+                            param.setResult(Boolean.TRUE);
+                        }
                     }
-                } catch (NoSuchMethodException ignored) {}
-            }
-            if (!hookedAi) {
-                XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: no boolean getter in {w,u}");
+                });
+                XposedBridge.log("[xhs-savefix] hooked ImageBean." + mAi.getName()
+                    + "() (disable_ai) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: no boolean getter found");
             }
         } catch (Throwable t) {
             XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: " + t);
@@ -225,6 +511,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return;
         }
 
+        // 缓存 OkHttp 反射句柄，消除每次 HTTP 请求的重复方法查找开销
+        final java.lang.reflect.Method[] okMethods = new java.lang.reflect.Method[8];
+        // [0]=chain.request, [1]=chain.call, [2]=chain.proceed, [3]=req.url, [4]=req.method, [5]=resp.code, [6]=resp.peekBody, [7]=body.string
+        final java.lang.reflect.Field[] callClientField = new java.lang.reflect.Field[1];
+
         // 反射代理实现 okhttp3.Interceptor,插进每个 OkHttpClient 的 application interceptors。
         final Object interceptorProxy = Proxy.newProxyInstance(cl,
             new Class<?>[]{interceptorCls}, new InvocationHandler() {
@@ -240,37 +531,95 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     Object chain = args[0];
                     Object request;
                     try {
-                        request = XposedHelpers.callMethod(chain, "request");
-                    } catch (XposedHelpers.InvocationTargetError e) {
+                        Method mReq = okMethods[0];
+                        if (mReq == null) {
+                            mReq = chain.getClass().getMethod("request");
+                            okMethods[0] = mReq;
+                        }
+                        request = mReq.invoke(chain);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
                         throw e.getCause() == null ? e : e.getCause(); // 还原原始异常
                     }
                     if (sApiClient == null) {
                         try { // 记下真正服务 API 请求的 client(带鉴权链),楼中楼自动展开要用
-                            Object callObj = XposedHelpers.callMethod(chain, "call");
-                            Object cl = XposedHelpers.getObjectField(callObj, "client");
-                            if (cl != null) sApiClient = cl;
+                            Method mCall = okMethods[1];
+                            if (mCall == null) {
+                                mCall = chain.getClass().getMethod("call");
+                                okMethods[1] = mCall;
+                            }
+                            Object callObj = mCall.invoke(chain);
+                            java.lang.reflect.Field cf = callClientField[0];
+                            if (cf == null) {
+                                cf = callObj.getClass().getDeclaredField("client");
+                                cf.setAccessible(true);
+                                callClientField[0] = cf;
+                            }
+                            Object clObj = cf.get(callObj);
+                            if (clObj != null) sApiClient = clObj;
                         } catch (Throwable ignored) {}
                     }
                     Object response;
                     try {
-                        response = XposedHelpers.callMethod(chain, "proceed", request);
-                    } catch (XposedHelpers.InvocationTargetError e) {
-                        // 11-12 崩溃日志实锤:IOException(Canceled/超时/断网等网络抖动)被
-                        // callMethod 包成 InvocationTargetError(Error 子类)穿透 okhttp——
-                        // App 同步调用只 catch IOException,协程/RxJava2 把 Error 视为 fatal
-                        // 直接闪退。这里还原底层异常原样抛出,与无模块时语义一致。
+                        Method mProc = okMethods[2];
+                        if (mProc == null) {
+                            mProc = chain.getClass().getMethod("proceed", request.getClass());
+                            okMethods[2] = mProc;
+                        }
+                        response = mProc.invoke(chain, request);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
                         Throwable c = e.getCause() == null ? e : e.getCause();
                         if (c instanceof java.io.IOException || c instanceof RuntimeException
                                 || c instanceof Error) throw c;
-                        throw new RuntimeException(c); // 少见受检异常兜底,避免 UndeclaredThrowable
+                        throw new RuntimeException(c);
+                    }
+                    String reqUrl = null;
+                    String peekedBody = null;
+                    int respCode = -1;
+                    try {
+                        Method mUrl = okMethods[3];
+                        if (mUrl == null) {
+                            mUrl = request.getClass().getMethod("url");
+                            okMethods[3] = mUrl;
+                        }
+                        reqUrl = String.valueOf(mUrl.invoke(request));
+                    } catch (Throwable ignored) {}
+                    if (reqUrl != null && reqUrl.contains("/api/sns/")) {
+                        try {
+                            Method mCode = okMethods[5];
+                            if (mCode == null) {
+                                mCode = response.getClass().getMethod("code");
+                                okMethods[5] = mCode;
+                            }
+                            respCode = ((Integer) mCode.invoke(response)).intValue();
+                        } catch (Throwable ignored) {}
+                        if (respCode >= 200 && respCode < 300) {
+                            try {
+                                Method mPeek = okMethods[6];
+                                if (mPeek == null) {
+                                    mPeek = response.getClass().getMethod("peekBody", long.class);
+                                    okMethods[6] = mPeek;
+                                }
+                                Object peek = mPeek.invoke(response, Long.valueOf(MAX_BODY));
+                                if (peek != null) {
+                                    Method mStr = okMethods[7];
+                                    if (mStr == null) {
+                                        mStr = peek.getClass().getMethod("string");
+                                        okMethods[7] = mStr;
+                                    }
+                                    peekedBody = (String) mStr.invoke(peek);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        try {
+                            response = maybeVideoSaveFix(reqUrl, peekedBody, response);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] video fix err: " + t);
+                        }
                     }
                     try {
-                        response = maybeVideoSaveFix(request, response);
-                    } catch (Throwable t) {
-                        XposedBridge.log("[xhs-savefix] video fix err: " + t);
-                    }
-                    try {
-                        maybeCapture(request, response);
+                        if (reqUrl != null && !isOff()) {
+                            maybeCapture(request, response, reqUrl, respCode, peekedBody, okMethods);
+                        }
                     } catch (Throwable t) {
                         XposedBridge.log("[xhs-harvest] capture err: " + t);
                     }
@@ -356,9 +705,21 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static volatile int sPauseCounter = 0;
     private static volatile int sPauseAt = 5 + (int) (Math.random() * 5); // 每 5-9 个请求插一次阅读停顿
 
+    private static volatile long sFastModeCacheMs = 0L;
+    private static volatile boolean sFastModeCacheVal = false;
+    private static volatile long sOffCacheMs = 0L;
+    private static volatile boolean sOffCacheVal = false;
+    private static volatile long sProbeCacheMs = 0L;
+    private static volatile boolean sProbeCacheVal = false;
+
     private static boolean fastMode() {
-        return new File(OUT_DIR_PRIMARY, "FAST").exists()
+        long now = System.currentTimeMillis();
+        if (now - sFastModeCacheMs < 5000L) return sFastModeCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "FAST").exists()
             || new File(OUT_DIR_FALLBACK, "FAST").exists();
+        sFastModeCacheVal = v;
+        sFastModeCacheMs = now;
+        return v;
     }
 
     /** 下一个请求前要等的毫秒数:verify 0.8-1.5s;stealth 2-6s,每 5-9 个请求加 8-20s 阅读停顿 */
@@ -591,7 +952,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     /** Retrofit 服务注册表单例。9.33.x=kr9.c,9.54.x=i0b.c,9.56.0=q8b.c;
      *  静态字段名随混淆轮换(f236068a/a),一律用"静态自类型字段"扫描兜底。 */
     private static Object serviceRegistry(ClassLoader cl) throws Throwable {
-        for (String name : new String[]{"q8b.c", "i0b.c", "kr9.c"}) {
+        java.util.List<String> cands = new java.util.ArrayList<String>();
+        String resolved = DexAutoAdapter.sResolvedSvcRegistry;
+        if (resolved != null && !resolved.isEmpty()) cands.add(resolved);
+        cands.add("r6b.c");
+        cands.add("q8b.c");
+        cands.add("i0b.c");
+        cands.add("kr9.c");
+        for (int ci = 0; ci < cands.size(); ci++) {
+            String name = cands.get(ci);
             try {
                 Class<?> kls = cl.loadClass(name);
                 for (Class<?> c = kls; c != null; c = c.getSuperclass()) {
@@ -683,18 +1052,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static final java.util.regex.Pattern P_NOTE_ID = java.util.regex.Pattern.compile(
         "\"(?:id|note_id)\"\\s*:\\s*\"([0-9a-f]{16,32})\"");
 
-    private Object maybeVideoSaveFix(Object request, Object response) throws Throwable {
-        if (request == null || response == null) return response;
-        String url = String.valueOf(XposedHelpers.callMethod(request, "url"));
-        // 只看 API 响应,CDN 媒体流(*.xhscdn.com)不进这里
-        if (!url.contains("/api/sns/")) return response;
-
-        Object peek = XposedHelpers.callMethod(response, "peekBody", MAX_BODY);
-        String body = (String) XposedHelpers.callMethod(peek, "string");
-        if (body == null || body.isEmpty()) return response;
+    private Object maybeVideoSaveFix(String url, String body, Object response) throws Throwable {
+        if (url == null || response == null || body == null || body.isEmpty()) return response;
 
         if (url.contains("/note/video/save")) {
             return patchVideoSaveResponse(url, body, response);
+        }
+
+        if (UpdatePrompt.isDisabledBadgeEnabledCached()) {
+            recordDisabledFromApiJson(body);
         }
 
         // 楼中楼子页:has_more=true 时排队下一页(start=本页最后一条子评论id)。
@@ -813,53 +1179,79 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         // 9.56.0=ts9.r1(z2()/c0(), 参数 k9c.a/an7.f/kdb.c1/zq6.o)。
         // 分支结构不变:if(z) 用 NoteFeed 视频自身 url else 用响应模型 download_url(fVar.b())。
         String[][] targets = {
+            {"bp9.t1", "u8c.a", "lh7.h", "zbb.f1", "ew6.o", "I2", "g0"},
+            {"hn9.s1", "q6c.a", "yf7.h", "x9b.f1", "yu6.o", "F2", "e0"},
             {"ts9.r1", "k9c.a", "an7.f", "kdb.c1", "zq6.o", "z2", "c0"},
             {"gl9.q1", "m1c.a", "tj7.f", "c5b.z0", "jp6.o", "y2", "f0"},
             {"wh8.o1", "jra.a", "wj6.f", "sv9.w0", "y06.o", "s2", "Z"},
         };
         for (String[] tg : targets) {
-            try {
-                final String urlGetter = tg[6];
-                XposedHelpers.findAndHookMethod(tg[0], lpparam.classLoader, "a",
-                    "android.app.Activity", tg[1], "com.xingin.entities.notedetail.NoteFeed",
-                    tg[2], tg[3], int.class, boolean.class, tg[4],
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            Object[] a = param.args;
-                            if (a == null || a.length < 8 || !Boolean.TRUE.equals(a[6])) return;
-                            String z = null;
-                            try {
-                                Object vi = XposedHelpers.callMethod(a[2], tg[5]);
-                                if (vi != null) {
-                                    Object r = XposedHelpers.callMethod(vi, urlGetter);
-                                    z = r == null ? null : String.valueOf(r);
-                                }
-                            } catch (Throwable ignored) {}
-                            if (z != null && !z.isEmpty()) return; // 自己的视频:有值,保持原分支
-                            String dl = null;
-                            try {
-                                Object r = XposedHelpers.callMethod(a[3], "b");
-                                dl = r == null ? null : String.valueOf(r);
-                            } catch (Throwable ignored) {}
-                            if (dl != null && !dl.isEmpty()) {
-                                a[6] = Boolean.FALSE;
-                                XposedBridge.log("[xhs-savefix] " + tg[0]
-                                        + ".a: url empty, use download_url=" + dl);
-                            }
-                        }
-                    });
-                XposedBridge.log("[xhs-savefix] hooked " + tg[0] + ".a (video download branch)");
-                return; // 命中当前版本的类即止
-            } catch (Throwable t) {
-                XposedBridge.log("[xhs-savefix] hook " + tg[0] + ".a failed (non-fatal): " + t);
+            if (tryHookVideoDownloadBranch(lpparam.classLoader, tg[0], "a",
+                    tg[1], tg[2], tg[3], tg[4], tg[5], tg[6])) {
+                return;
             }
+        }
+    }
+
+    private boolean tryHookVideoDownloadBranch(ClassLoader cl, final String clsName, final String methodName,
+                                               String p1, String p3, String p4, String p7,
+                                               final String nfVideoGetter, final String viUrlGetter) {
+        if (sHookedVideoBranch.get()) return true;
+        try {
+            XposedHelpers.findAndHookMethod(clsName, cl, methodName,
+                "android.app.Activity", p1, "com.xingin.entities.notedetail.NoteFeed",
+                p3, p4, int.class, boolean.class, p7,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        Object[] a = param.args;
+                        if (a == null || a.length < 8 || !Boolean.TRUE.equals(a[6])) return;
+                        String z = null;
+                        try {
+                            Object vi = XposedHelpers.callMethod(a[2], nfVideoGetter);
+                            if (vi != null) {
+                                Object r = XposedHelpers.callMethod(vi, viUrlGetter);
+                                z = r == null ? null : String.valueOf(r);
+                            }
+                        } catch (Throwable ignored) {}
+                        if (z != null && !z.isEmpty()) return; // 自己的视频:有值,保持原分支
+                        String dl = null;
+                        try {
+                            Object r = XposedHelpers.callMethod(a[3], "b");
+                            dl = r == null ? null : String.valueOf(r);
+                        } catch (Throwable ignored) {}
+                        if (dl != null && !dl.isEmpty()) {
+                            a[6] = Boolean.FALSE;
+                            XposedBridge.log("[xhs-savefix] " + clsName
+                                    + "." + methodName + ": url empty, use download_url=" + dl);
+                        }
+                    }
+                });
+            sHookedVideoBranch.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + "." + methodName + " (video download branch)");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook " + clsName + "." + methodName + " failed (non-fatal): " + t);
+            return false;
         }
     }
 
     // ---------- 1.6 CDN 原图直下(跳过客户端解码+Canvas+JPEG重编码,可在 SaveFix 面板切换回原生压缩 JPG) ----------
 
+    static volatile String sImageSaveHelperClass = "pq8.i";
+    static volatile String sImageSaveHelperMethod = "i";
+
     private static final ThreadLocal<Boolean> BYPASS_RAW_CDN = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> SUPPRESS_NATIVE_SAVE_UI = new ThreadLocal<>();
+    static final java.util.concurrent.atomic.AtomicInteger sNativeBatchDepth =
+        new java.util.concurrent.atomic.AtomicInteger(0);
+    private static volatile long sSuppressNativeSaveUntilMs = 0L;
+
+    private static boolean isSuppressingNativeSaveUi() {
+        return Boolean.TRUE.equals(SUPPRESS_NATIVE_SAVE_UI.get())
+                || sNativeBatchDepth.get() > 0
+                || System.currentTimeMillis() < sSuppressNativeSaveUntilMs;
+    }
     private static final ThreadLocal<Boolean> BYPASS_VIDEO_ALBUM_ASK = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> BYPASS_LIVE_ASK = new ThreadLocal<>();
     private static final ThreadLocal<String> LIVE_UNWATERMARKED_VIDEO_URL = new ThreadLocal<>();
@@ -875,10 +1267,118 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final Object ASK_LOCK = new Object();
     private static boolean sAskDialogOpen = false;
+    private static long sAskGen = 0L;
+    private static java.lang.ref.WeakReference<android.app.AlertDialog> sActiveAskDialog = null;
+    private static java.lang.ref.WeakReference<android.app.Activity> sActiveAskAct = null;
     private static final java.util.List<AskConsumer> sAskWaiters = new java.util.ArrayList<>();
     private static final java.util.List<Runnable> sAskCancels = new java.util.ArrayList<>();
 
+    static void onHostActivityDestroyed(android.app.Activity act) {
+        if (act == null) return;
+        android.app.AlertDialog toDismiss = null;
+        java.util.List<Runnable> toCancel = null;
+        synchronized (ASK_LOCK) {
+            android.app.Activity askAct = sActiveAskAct == null ? null : sActiveAskAct.get();
+            if (askAct == act) {
+                toDismiss = sActiveAskDialog == null ? null : sActiveAskDialog.get();
+                sActiveAskDialog = null;
+                sActiveAskAct = null;
+                sAskDialogOpen = false;
+                sAskGen++;
+                toCancel = new java.util.ArrayList<>(sAskCancels);
+                sAskWaiters.clear();
+                sAskCancels.clear();
+            }
+        }
+        if (toDismiss != null) {
+            try { toDismiss.setOnDismissListener(null); } catch (Throwable ignored) {}
+            try { toDismiss.setOnCancelListener(null); } catch (Throwable ignored) {}
+            try { toDismiss.dismiss(); } catch (Throwable ignored) {}
+        }
+        if (toCancel != null) {
+            for (Runnable r : toCancel) {
+                try { r.run(); } catch (Throwable t) {
+                    XposedBridge.log("[xhs-savefix] ask cancel err: " + t);
+                }
+            }
+        }
+    }
+
+    private static volatile long sLastCacheCleanupMs = 0L;
+    private static final java.util.Set<String> sActiveTempFiles =
+        java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final class RawWaiter {
+        final android.app.Activity act;
+        final Object okCb;
+        final Object errCb;
+
+        RawWaiter(android.app.Activity act, Object okCb, Object errCb) {
+            this.act = act;
+            this.okCb = okCb;
+            this.errCb = errCb;
+        }
+    }
+
+    private static final java.util.Map<String, java.util.List<RawWaiter>> IN_FLIGHT_RAW_WAITERS =
+        new java.util.HashMap<>();
+
+    static void registerActiveTemp(File f) {
+        if (f != null) sActiveTempFiles.add(f.getName());
+    }
+
+    static void unregisterActiveTemp(File f) {
+        if (f != null) sActiveTempFiles.remove(f.getName());
+    }
+
+    private static void cleanupStaleRawCache(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        long now = System.currentTimeMillis();
+        if (now - sLastCacheCleanupMs < 60000L) return;
+        sLastCacheCleanupMs = now;
+        try {
+            File[] files = cacheDir.listFiles();
+            if (files == null) return;
+            long cutoff = now - 5L * 60L * 1000L;
+            for (int i = 0; i < files.length; i++) {
+                File f = files[i];
+                if (f != null && f.isFile() && f.lastModified() < cutoff) {
+                    String n = f.getName();
+                    if (sActiveTempFiles.contains(n)) continue;
+                    if (n.startsWith("XHS_RAW_") || n.startsWith("xhs_raw_vid_")
+                            || n.startsWith("xhs_live_") || n.startsWith("xhs_nlive_")) {
+                        LivePhotoMuxer.safeDelete(f);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static final java.util.concurrent.ScheduledExecutorService DELETE_EXECUTOR =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "xhs-savefix-del");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+
+    private static void scheduleDeleteFile(final File f, long delayMs) {
+        if (f == null) return;
+        try {
+            DELETE_EXECUTOR.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    LivePhotoMuxer.safeDelete(f);
+                }
+            }, Math.max(0L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            LivePhotoMuxer.safeDelete(f);
+        }
+    }
+
     private static void invokeNativeSave(java.lang.reflect.Member method, Object thisObj, Object[] origArgs) {
+        sSuppressNativeSaveUntilMs = 0L;
         BYPASS_RAW_CDN.set(Boolean.TRUE);
         try {
             XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
@@ -889,10 +1389,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static void resolveAskWaiters(boolean raw) {
+    private static void resolveAskWaiters(long expectedGen, boolean raw) {
         java.util.List<AskConsumer> toRun;
         synchronized (ASK_LOCK) {
+            if (sAskGen != expectedGen) return;
             sAskDialogOpen = false;
+            sActiveAskDialog = null;
+            sActiveAskAct = null;
+            sAskGen++;
             toRun = new java.util.ArrayList<>(sAskWaiters);
             sAskWaiters.clear();
             sAskCancels.clear();
@@ -904,10 +1408,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static void cancelAskWaiters() {
+    private static void cancelAskWaiters(long expectedGen) {
         java.util.List<Runnable> toCancel;
         synchronized (ASK_LOCK) {
+            if (sAskGen != expectedGen) return;
             sAskDialogOpen = false;
+            sActiveAskDialog = null;
+            sActiveAskAct = null;
+            sAskGen++;
             toCancel = new java.util.ArrayList<>(sAskCancels);
             sAskWaiters.clear();
             sAskCancels.clear();
@@ -929,23 +1437,69 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             final java.lang.reflect.Member method, final Object thisObj,
                                             final Object[] origArgs, final boolean saveToGallery,
                                             final boolean requireJpeg) {
+        final boolean trackToken = saveToGallery && token != null && !token.isEmpty();
+        if (trackToken) {
+            synchronized (IN_FLIGHT_RAW_WAITERS) {
+                java.util.List<RawWaiter> existing = IN_FLIGHT_RAW_WAITERS.get(token);
+                if (existing != null) {
+                    existing.add(new RawWaiter(act, origArgs[6], origArgs[7]));
+                    XposedBridge.log("[xhs-savefix] raw-cdn duplicate tap coalesced (in-flight): " + token);
+                    return;
+                }
+                IN_FLIGHT_RAW_WAITERS.put(token, new java.util.ArrayList<RawWaiter>());
+            }
+        }
+        final BatchSaveProgress.Session prog = saveToGallery
+            ? BatchSaveProgress.startSingle(act, "CDN 原图")
+            : null;
+        final BatchSaveProgress.ProgressListener listener = prog == null ? null
+            : new BatchSaveProgress.ProgressListener() {
+                @Override
+                public void onProgress(long downloadedBytes, long totalBytes) {
+                    prog.updateBytes(downloadedBytes, totalBytes);
+                }
+            };
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
+                File sharedCallbackFile = null;
+                boolean sharedOk = false;
                 try {
+                    cleanupStaleRawCache(act.getCacheDir());
+                    String safeId = makeSafeTokenId(token);
+                    final boolean skipDup = saveToGallery && UpdatePrompt.isSkipDuplicateEnabled(act);
+
                     byte[][] outBytes = new byte[1][];
                     String[] outMeta = new String[2]; // [0]=contentType, [1]=usedUrl
-                    downloadRawCdnImage(token, outBytes, outMeta);
-                    byte[] bytes = outBytes[0];
+                    byte[][] outSha256 = skipDup ? new byte[1][] : null;
+                    downloadRawCdnImage(token, outBytes, outMeta, listener,
+                        skipDup ? act : null, skipDup ? safeId : null, outSha256);
                     final String contentType = outMeta[0];
                     final String usedUrl = outMeta[1];
 
+                    if (skipDup && "DUP_FAST".equals(contentType)) {
+                        XposedBridge.log("[xhs-savefix] raw-cdn fast-skipped duplicate (4KB): " + safeId
+                            + " from " + usedUrl);
+                        if (prog != null) {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
+                        }
+                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                        File stubFile = new File(act.getCacheDir(),
+                            "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
+                        try { stubFile.createNewFile(); } catch (Throwable ignored) {}
+                        sharedCallbackFile = stubFile;
+                        sharedOk = true;
+                        return;
+                    }
+
+                    byte[] bytes = outBytes[0];
                     final String ext;
                     final String mime;
                     if (requireJpeg) {
                         bytes = LivePhotoMuxer.ensureJpegBytes(bytes);
                         ext = ".jpg";
                         mime = "image/jpeg";
+                        outSha256 = null; // 转为 JPEG 后哈希已变化，惰性重算
                     } else {
                         String[] fmt = detectImageFormat(bytes, contentType);
                         ext = fmt[0];
@@ -953,56 +1507,191 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                     final byte[] finalBytes = bytes;
 
-                    String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-                    if (safeId.length() > 80) safeId = safeId.substring(0, 80);
                     final String prefix = saveToGallery ? "XHS_RAW_" : "XHS_RAW_LIVE_";
                     final String displayName = prefix + System.currentTimeMillis() + "_" + safeId + ext;
 
-                    final File cacheFile = new File(act.getCacheDir(), displayName);
-                    FileOutputStream cfos = new FileOutputStream(cacheFile);
-                    cfos.write(finalBytes);
-                    cfos.flush();
-                    cfos.close();
-
                     if (saveToGallery) {
-                        saveBytesToGallery(act, finalBytes, displayName, mime);
+                        if (skipDup
+                                && hasDuplicateImageInGallery(act, finalBytes, outSha256 != null ? outSha256[0] : null)) {
+                            XposedBridge.log("[xhs-savefix] raw-cdn skipped duplicate: " + displayName
+                                + " (" + finalBytes.length + "B)");
+                            if (prog != null) {
+                                prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
+                            }
+                            sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                            File stubFile = new File(act.getCacheDir(),
+                                "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
+                            try { stubFile.createNewFile(); } catch (Throwable ignored) {}
+                            sharedCallbackFile = stubFile;
+                            sharedOk = true;
+                            return;
+                        }
+                        android.net.Uri savedUri = saveBytesToGallery(act, finalBytes, displayName, mime);
+                        if (prog != null) prog.setSavedMedia(savedUri, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
+                        if (prog != null) {
+                            String doneMsg = String.format(java.util.Locale.US,
+                                "已保存原图 (%s · %.2f MB)",
+                                ext.substring(1).toUpperCase(java.util.Locale.US),
+                                finalBytes.length / 1048576.0);
+                            prog.finishSingle(true, doneMsg);
+                        }
+                        sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                        sharedOk = true;
+                        try {
+                            File cacheFile = new File(act.getCacheDir(), displayName);
+                            FileOutputStream cfos = new FileOutputStream(cacheFile);
+                            try {
+                                cfos.write(finalBytes);
+                                cfos.flush();
+                            } finally {
+                                try { cfos.close(); } catch (Throwable ignored) {}
+                            }
+                            sharedCallbackFile = cacheFile;
+                        } catch (Throwable cacheErr) {
+                            XposedBridge.log("[xhs-savefix] raw-cdn post-commit cache err (gallery saved): " + cacheErr);
+                        }
                     } else {
+                        final File cacheFile = new File(act.getCacheDir(), displayName);
+                        FileOutputStream cfos = new FileOutputStream(cacheFile);
+                        try {
+                            cfos.write(finalBytes);
+                            cfos.flush();
+                        } finally {
+                            try { cfos.close(); } catch (Throwable ignored) {}
+                        }
                         XposedBridge.log("[xhs-savefix] raw-cdn cached (live cover): " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
-                    }
-
-                    act.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                if (origArgs[6] != null) {
-                                    XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
-                                } else if (saveToGallery) {
-                                    android.widget.Toast.makeText(act,
-                                        "已保存原图 (" + ext.substring(1).toUpperCase()
-                                            + " " + (finalBytes.length / 1024) + "KB)",
-                                        android.widget.Toast.LENGTH_SHORT).show();
+                        act.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                boolean invoked = false;
+                                try {
+                                    if (origArgs[6] != null) {
+                                        XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                        invoked = true;
+                                    }
+                                } catch (Throwable cbErr) {
+                                    XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                } finally {
+                                    if (!invoked) {
+                                        scheduleDeleteFile(cacheFile, 3000L);
+                                    }
                                 }
-                            } catch (Throwable cbErr) {
-                                XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
                             }
-                        }
-                    });
+                        });
+                    }
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn failed (" + err + "), fallback to native save");
+                    if (prog != null) {
+                        prog.finishFallback("原图下载失败，改用原生保存");
+                    }
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             invokeNativeSave(method, thisObj, origArgs);
                         }
                     });
+                } finally {
+                    final java.util.List<RawWaiter> waiters;
+                    if (trackToken) {
+                        synchronized (IN_FLIGHT_RAW_WAITERS) {
+                            waiters = IN_FLIGHT_RAW_WAITERS.remove(token);
+                        }
+                    } else {
+                        waiters = null;
+                    }
+                    if (trackToken) {
+                        final File cbFile = sharedCallbackFile;
+                        final boolean isOk = sharedOk;
+                        BatchSaveProgress.runOnMain(new Runnable() {
+                            @Override
+                            public void run() {
+                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
+                                try {
+                                    if (isOk) {
+                                        if (origArgs[6] != null && cbFile != null) {
+                                            try {
+                                                XposedHelpers.callMethod(origArgs[6], "invoke", cbFile);
+                                            } catch (Throwable cbErr) {
+                                                XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                            }
+                                        } else if (origArgs[7] != null) {
+                                            try {
+                                                XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
+                                            } catch (Throwable ignored) {}
+                                        }
+                                        if (waiters != null) {
+                                            for (RawWaiter w : waiters) {
+                                                try {
+                                                    if (w.okCb != null && cbFile != null) {
+                                                        XposedHelpers.callMethod(w.okCb, "invoke", cbFile);
+                                                    } else if (w.errCb != null) {
+                                                        XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                                    }
+                                                } catch (Throwable wErr) {
+                                                    XposedBridge.log("[xhs-savefix] raw-cdn waiter cb err: " + wErr);
+                                                }
+                                            }
+                                        }
+                                    } else if (waiters != null) {
+                                        for (RawWaiter w : waiters) {
+                                            try {
+                                                if (w.errCb != null) {
+                                                    XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                                }
+                                            } catch (Throwable wErr) {
+                                                XposedBridge.log("[xhs-savefix] raw-cdn waiter err cb err: " + wErr);
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    SUPPRESS_NATIVE_SAVE_UI.remove();
+                                    if (cbFile != null) {
+                                        scheduleDeleteFile(cbFile, 3000L);
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }, "xhs-savefix-rawcdn");
         t.setDaemon(true);
-        t.start();
+        try {
+            t.start();
+        } catch (Throwable startErr) {
+            final java.util.List<RawWaiter> waiters;
+            if (trackToken) {
+                synchronized (IN_FLIGHT_RAW_WAITERS) {
+                    waiters = IN_FLIGHT_RAW_WAITERS.remove(token);
+                }
+            } else {
+                waiters = null;
+            }
+            if (prog != null) prog.finishSingle(false, "原图下载启动失败");
+            BatchSaveProgress.runOnMain(new Runnable() {
+                @Override
+                public void run() {
+                    if (origArgs[7] != null) {
+                        try {
+                            XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
+                        } catch (Throwable ignored) {}
+                    }
+                    if (waiters != null) {
+                        for (RawWaiter w : waiters) {
+                            if (w.errCb != null) {
+                                try {
+                                    XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                }
+            });
+            XposedBridge.log("[xhs-savefix] raw-cdn thread start err: " + startErr);
+        }
     }
 
     private static void showClarityChoiceDialog(final android.app.Activity act,
@@ -1010,40 +1699,62 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String descText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
+        showClarityChoiceDialog(act, titleText, descText, "CDN下载原图", "原生压缩JPG", onChoose, onCancel, -1L);
+    }
+
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final String rawBtnText,
+                                                final String nativeBtnText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel) {
+        showClarityChoiceDialog(act, titleText, descText, rawBtnText, nativeBtnText, onChoose, onCancel, -1L);
+    }
+
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final String rawBtnText,
+                                                final String nativeBtnText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel,
+                                                final long trackedAskGen) {
         if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
-            onChoose.accept(true);
+            if (trackedAskGen >= 0L) {
+                cancelAskWaiters(trackedAskGen);
+            } else {
+                onChoose.accept(true);
+            }
             return;
         }
-        int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
-        android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
-            act,
-            BatchImagePicker.dp(act, 16),
-            BatchImagePicker.dp(act, 18),
-            BatchImagePicker.dp(act, 12));
+        int padH = BatchImagePicker.dp(act, 16);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
-        titleTv.setTextSize(16f);
+        titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-        titleTv.setTextColor(0xFF222222);
-        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
         root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         android.widget.TextView desc = new android.widget.TextView(act);
         desc.setText(descText);
-        desc.setTextSize(13.5f);
-        desc.setTextColor(0xFF555555);
+        desc.setTextSize(13f);
+        desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
         root.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final android.widget.CheckBox cbRemember = new android.widget.CheckBox(act);
-        cbRemember.setText("记住为默认（可在 设置 → SaveFix 随时修改）");
+        cbRemember.setText("记住为默认（可在 设置 → XHS SaveFix 随时修改）");
         cbRemember.setTextSize(13f);
-        cbRemember.setTextColor(0xFF444444);
+        cbRemember.setTextColor(BatchImagePicker.colorTextSecondary(act));
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             cbRemember.setButtonTintList(
                 android.content.res.ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
@@ -1051,7 +1762,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         android.widget.LinearLayout.LayoutParams cbLp = new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        cbLp.topMargin = BatchImagePicker.dp(act, 12);
+        cbLp.topMargin = BatchImagePicker.dp(act, 10);
         root.addView(cbRemember, cbLp);
 
         android.widget.LinearLayout btnBox = new android.widget.LinearLayout(act);
@@ -1063,17 +1774,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.widget.TextView btnRaw = BatchImagePicker.makeActionBtn(
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
-        btnRaw.setText("CDN 原图");
+        btnRaw.setText(rawBtnText);
         android.widget.LinearLayout.LayoutParams rawLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         rawLp.rightMargin = BatchImagePicker.dp(act, 8);
         actionRow.addView(btnRaw, rawLp);
 
         android.widget.TextView btnCmp = BatchImagePicker.makeActionBtn(
-            act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
-        btnCmp.setText("原生压缩 JPG");
+            act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
+        btnCmp.setText(nativeBtnText);
         android.widget.LinearLayout.LayoutParams cmpLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnCmp, cmpLp);
         btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1087,9 +1798,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
-            .setView(root)
-            .create();
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         final boolean[] handled = {false};
 
         btnRaw.setOnClickListener(new android.view.View.OnClickListener() {
@@ -1143,17 +1853,271 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         });
 
         dialog.show();
-        BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+        if (trackedAskGen >= 0L) {
+            synchronized (ASK_LOCK) {
+                if (sAskGen == trackedAskGen) {
+                    sActiveAskDialog = new java.lang.ref.WeakReference<>(dialog);
+                    sActiveAskAct = new java.lang.ref.WeakReference<>(act);
+                }
+            }
+        }
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
     // ---------- 1.9 图集视频 / 影集帖二级保存选择（独立方法，避免与 PR #5 的 hookVideoDownloadBranch 冲突） ----------
 
+    private static void addHttpVideoUrl(java.util.Set<String> out, String u) {
+        if (u == null) return;
+        String s = u.trim();
+        if (s.startsWith("http://") || s.startsWith("https://")) {
+            out.add(s);
+        }
+    }
+
+    private static List<String> extractNoteVideoCdnUrls(Object noteFeed, String noteId) {
+        java.util.Set<String> ordered = new java.util.LinkedHashSet<>();
+        if (noteFeed != null) {
+            try {
+                Object v2 = XposedHelpers.getObjectField(noteFeed, "videoV2");
+                if (v2 != null) {
+                    Object mediaObj = XposedHelpers.getObjectField(v2, "media");
+                    if (mediaObj != null) {
+                        LivePhotoMuxer.parseMediaJsonUrls(String.valueOf(mediaObj), ordered, true);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            String[] viFields = {"video", "videoV1"};
+            for (String vf : viFields) {
+                try {
+                    Object vi = XposedHelpers.getObjectField(noteFeed, vf);
+                    if (vi == null) continue;
+                    try {
+                        String m2 = safeStrField(vi, "mediaV2");
+                        if (m2 != null && !m2.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(m2, ordered, true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        String vij = safeStrField(vi, "videoInfoJson");
+                        if (vij != null && !vij.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(vij, ordered, true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        addHttpVideoUrl(ordered, safeStrField(vi, "url"));
+                    } catch (Throwable ignored) {}
+                    String resolvedViGetter = DexAutoAdapter.sResolvedViUrlGetter;
+                    if (resolvedViGetter != null && !resolvedViGetter.isEmpty()) {
+                        try {
+                            Object u = XposedHelpers.callMethod(vi, resolvedViGetter);
+                            if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                        } catch (Throwable ignored) {}
+                    }
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, "g0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, "e0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, "c0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (noteId != null && !noteId.isEmpty()) {
+            addHttpVideoUrl(ordered, VIDEO_URLS.get(noteId));
+        }
+        return new java.util.ArrayList<>(ordered);
+    }
+
+    static android.net.Uri saveVideoFileToGallery(android.content.Context ctx, File srcFile,
+                                                          String displayName) throws Exception {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                android.os.Environment.DIRECTORY_DCIM);
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            android.net.Uri uri = resolver.insert(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new java.io.IOException("MediaStore video insert returned null");
+            java.io.FileInputStream fis = null;
+            java.io.OutputStream os = null;
+            try {
+                fis = new java.io.FileInputStream(srcFile);
+                os = resolver.openOutputStream(uri);
+                if (os == null) throw new java.io.IOException("openOutputStream returned null");
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = fis.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                }
+                os.flush();
+                os.close();
+                os = null;
+                fis.close();
+                fis = null;
+                values.clear();
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(uri, values, null, null);
+                return uri;
+            } catch (Exception e) {
+                try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
+                throw e;
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+                if (os != null) {
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } else {
+            File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DCIM);
+            if (!dir.exists()) dir.mkdirs();
+            File dst = new File(dir, displayName);
+            java.io.FileInputStream fis = null;
+            FileOutputStream fos = null;
+            boolean copiedOk = false;
+            try {
+                fis = new java.io.FileInputStream(srcFile);
+                fos = new FileOutputStream(dst);
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = fis.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+                copiedOk = true;
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+                if (!copiedOk) {
+                    LivePhotoMuxer.safeDelete(dst);
+                }
+            }
+            android.net.Uri uri = android.net.Uri.fromFile(dst);
+            ctx.sendBroadcast(new android.content.Intent(
+                android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
+            return uri;
+        }
+    }
+
+    private static void startRawCdnVideoDownload(final android.app.Activity act,
+                                                 final String noteId,
+                                                 final List<String> videoUrls,
+                                                 final Runnable fallbackNative) {
+        final android.content.Context appCtx = act.getApplicationContext() != null
+            ? act.getApplicationContext() : act;
+        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "CDN 视频");
+        final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
+            @Override
+            public void onProgress(long downloadedBytes, long totalBytes) {
+                prog.updateBytes(downloadedBytes, totalBytes);
+            }
+        };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long ts = System.currentTimeMillis();
+                cleanupStaleRawCache(appCtx.getCacheDir());
+                File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + ".mp4");
+                try {
+                    LivePhotoMuxer.downloadVideoToFile(videoUrls, tmpFile, listener);
+                    String safeId = (noteId == null ? "" : P_SAFE_ID.matcher(noteId).replaceAll("_"));
+                    if (safeId.length() > 32) safeId = safeId.substring(0, 32);
+                    String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
+                    android.net.Uri savedUri = saveVideoFileToGallery(appCtx, tmpFile, displayName);
+                    prog.setSavedMedia(savedUri, "video/mp4");
+                    long size = tmpFile.length();
+                    XposedBridge.log("[xhs-savefix] raw-cdn video saved: " + displayName + " (" + size + "B)");
+                    String doneMsg = String.format(java.util.Locale.US,
+                        "已保存视频 (%.2f MB)", size / 1048576.0);
+                    prog.finishSingle(true, doneMsg);
+                } catch (Throwable err) {
+                    XposedBridge.log("[xhs-savefix] raw-cdn video failed (" + err + "), fallback native");
+                    if (fallbackNative != null) {
+                        prog.finishFallback("视频直下失败，改用原生保存");
+                        fallbackNative.run();
+                    } else {
+                        prog.finishSingle(false, "视频直下失败");
+                    }
+                } finally {
+                    LivePhotoMuxer.safeDelete(tmpFile);
+                }
+            }
+        }, "xhs-savefix-rawvid");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void handleVideoSaveWithMode(final android.app.Activity act,
+                                                final String noteId,
+                                                final List<String> videoUrls,
+                                                final Runnable invokeNativeVideo) {
+        String mode = UpdatePrompt.getSaveMode(act);
+        if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls == null || videoUrls.isEmpty()) {
+            sSuppressNativeSaveUntilMs = 0L;
+            invokeNativeVideo.run();
+            return;
+        }
+        if (UpdatePrompt.SAVE_MODE_RAW.equals(mode)) {
+            startRawCdnVideoDownload(act, noteId, videoUrls, invokeNativeVideo);
+            return;
+        }
+        showClarityChoiceDialog(
+            act,
+            "选择视频保存方式",
+            "CDN下载视频：直接下载原始视频流，无二次转码\n原生压缩MP4：小红书自带保存流程（去水印可选）",
+            "CDN下载视频",
+            "原生压缩MP4",
+            new AskConsumer() {
+                @Override
+                public void accept(boolean useRaw) {
+                    if (useRaw) {
+                        startRawCdnVideoDownload(act, noteId, videoUrls, invokeNativeVideo);
+                    } else {
+                        sSuppressNativeSaveUntilMs = 0L;
+                        invokeNativeVideo.run();
+                    }
+                }
+            },
+            null);
+    }
+
     private void hookVideoAlbumChoice(final XC_LoadPackage.LoadPackageParam lpparam) {
-        // 图集视频/影集帖（type="video" 且含多张 imageList 或 note_attributes 含 "slides"）：
-        // 拦截 ts9.r1.b 弹出二级选择（保存为图片 / 保存为视频 -> CDN 原图 / 原生压缩 JPG）
+        // 图集视频/影集帖与普通视频帖：
+        // 拦截 9.61.0 bp9.t1.b / 9.60.1 hn9.s1.b / 9.56.0 ts9.r1.b
+        String[][] targets = {
+            {"bp9.t1", "zbb.f1"},
+            {"hn9.s1", "x9b.f1"},
+            {"ts9.r1", "kdb.c1"},
+        };
+        for (final String[] tg : targets) {
+            if (tryHookVideoAlbumChoice(lpparam.classLoader, tg[0], "b", tg[1])) {
+                return;
+            }
+        }
+    }
+
+    private boolean tryHookVideoAlbumChoice(final ClassLoader cl, final String clsName,
+                                            final String methodName, String p2) {
+        if (sHookedVideoAlbum.get()) return true;
         try {
-            XposedHelpers.findAndHookMethod("ts9.r1", lpparam.classLoader, "b",
-                boolean.class, "android.app.Activity", "kdb.c1",
+            XposedHelpers.findAndHookMethod(clsName, cl, methodName,
+                boolean.class, "android.app.Activity", p2,
                 "com.xingin.entities.notedetail.NoteFeed", int.class, boolean.class,
                 "android.view.ViewGroup", "kotlin.jvm.functions.Function1",
                 "kotlin.jvm.functions.Function0",
@@ -1168,21 +2132,23 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             return;
                         }
                         final android.app.Activity act = (android.app.Activity) args[1];
+                        BatchSaveProgress.trackActivity(act);
+                        UpdatePrompt.isRemoveWatermarkEnabled(act);
                         final Object noteFeed = args[3];
                         final List<BatchImagePicker.ImgItem> images = BatchImagePicker.extractImages(noteFeed);
                         final boolean isSlides = isSlidesNote(noteFeed);
                         final String noteId = safeStrField(noteFeed, "id");
-                        XposedBridge.log("[xhs-savefix] ts9.r1.b noteId=" + noteId
-                            + " imgs=" + images.size() + " isSlides=" + isSlides);
-                        boolean shouldIntercept = images.size() > 1
+                        final List<String> videoUrls = extractNoteVideoCdnUrls(noteFeed, noteId);
+                        XposedBridge.log("[xhs-savefix] " + clsName + "." + methodName + " noteId=" + noteId
+                            + " imgs=" + images.size() + " isSlides=" + isSlides
+                            + " vidUrls=" + videoUrls.size());
+                        boolean isVideoAlbum = images.size() > 1
                             || (isSlides && (!images.isEmpty() || (noteId != null && !noteId.isEmpty())));
-                        if (!shouldIntercept) return;
 
-                        param.setResult(null);
                         final Object[] origArgs = args.clone();
                         final Object thisObj = param.thisObject;
                         final java.lang.reflect.Member method = param.method;
-                        final Runnable invokeVideo = new Runnable() {
+                        final Runnable invokeNativeVideo = new Runnable() {
                             @Override
                             public void run() {
                                 act.runOnUiThread(new Runnable() {
@@ -1192,7 +2158,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         try {
                                             XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
                                         } catch (Throwable t) {
-                                            XposedBridge.log("[xhs-savefix] ts9.r1.b invokeVideo err: " + t);
+                                            XposedBridge.log("[xhs-savefix] " + clsName + "." + methodName + " invokeVideo err: " + t);
                                         } finally {
                                             BYPASS_VIDEO_ALBUM_ASK.remove();
                                         }
@@ -1200,23 +2166,54 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 });
                             }
                         };
-                        act.runOnUiThread(new Runnable() {
+                        final Runnable handleVideoSave = new Runnable() {
                             @Override
                             public void run() {
-                                try {
-                                    showVideoOrImageDialog(act, lpparam.classLoader,
-                                        images, isSlides, noteId, invokeVideo);
-                                } catch (Throwable t) {
-                                    XposedBridge.log("[xhs-savefix] showVideoOrImageDialog err: " + t);
-                                    invokeVideo.run();
-                                }
+                                handleVideoSaveWithMode(act, noteId, videoUrls, invokeNativeVideo);
                             }
-                        });
+                        };
+
+                        if (isVideoAlbum) {
+                            param.setResult(null);
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        showVideoOrImageDialog(act, cl,
+                                            images, isSlides, noteId, handleVideoSave);
+                                    } catch (Throwable t) {
+                                        XposedBridge.log("[xhs-savefix] showVideoOrImageDialog err: " + t);
+                                        handleVideoSave.run();
+                                    }
+                                }
+                            });
+                        } else {
+                            String mode = UpdatePrompt.getSaveMode(act);
+                            if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls.isEmpty()) {
+                                sSuppressNativeSaveUntilMs = 0L;
+                                return;
+                            }
+                            param.setResult(null);
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        handleVideoSave.run();
+                                    } catch (Throwable t) {
+                                        XposedBridge.log("[xhs-savefix] handleVideoSave err: " + t);
+                                        invokeNativeVideo.run();
+                                    }
+                                }
+                            });
+                        }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked ts9.r1.b (video-album image/video choice)");
+            sHookedVideoAlbum.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + "." + methodName + " (video-album & video CDN choice)");
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook ts9.r1.b failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook " + clsName + "." + methodName + " failed (non-fatal): " + t);
+            return false;
         }
     }
 
@@ -1312,6 +2309,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 }
                 int w = im.optInt("width", 0);
                 int h = im.optInt("height", 0);
+                java.util.Set<String> liveSet = new java.util.LinkedHashSet<String>();
+                try {
+                    org.json.JSONObject lpObj = im.optJSONObject("live_photo");
+                    if (lpObj != null) {
+                        String mStr = lpObj.optString("media", "");
+                        if (mStr != null && !mStr.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(mStr, liveSet);
+                        } else {
+                            LivePhotoMuxer.parseMediaJsonUrls(lpObj.toString(), liveSet);
+                        }
+                    }
+                    String lpu = firstNonEmptyJsonStr(im, "live_photo_url", "livePhotoUrl");
+                    if (lpu != null && (lpu.startsWith("http://") || lpu.startsWith("https://"))) {
+                        liveSet.add(lpu);
+                    }
+                    if (im.optJSONObject("stream") != null) {
+                        LivePhotoMuxer.parseMediaJsonUrls(im.toString(), liveSet);
+                    }
+                } catch (Throwable ignored) {}
                 out.add(new BatchImagePicker.ImgItem(
                     idx++,
                     fid == null ? "" : fid,
@@ -1320,7 +2336,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     token,
                     w,
                     h,
-                    new java.util.ArrayList<String>()));
+                    new java.util.ArrayList<String>(liveSet)));
             }
             XposedBridge.log("[xhs-savefix] fetchNoteImagesViaApi noteId=" + noteId
                 + " got " + out.size() + " images");
@@ -1349,30 +2365,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 + (liveCnt > 0 ? " · 含 " + liveCnt + " 张实况" : "") + "）"
             : "选择保存方式（检测到图集视频）";
         String descText = "此帖子以视频形式展示，但包含原始图片资源：\n"
-            + "· 保存为图片：二级选择 CDN 原图 / 原生压缩 JPG\n"
-            + "· 保存为视频：按小红书原生视频保存（已去限制与水印）";
+            + "· 保存为图片：二级选择 CDN下载原图 / 原生压缩JPG\n"
+            + "· 保存为视频：按保存模式选择 CDN下载视频 / 原生压缩MP4";
 
-        int dialogW = (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f);
-        android.widget.LinearLayout root = BatchImagePicker.makeCardRoot(
-            act,
-            BatchImagePicker.dp(act, 16),
-            BatchImagePicker.dp(act, 18),
-            BatchImagePicker.dp(act, 12));
+        int padH = BatchImagePicker.dp(act, 16);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
-        titleTv.setTextSize(16f);
+        titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-        titleTv.setTextColor(0xFF222222);
-        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 10));
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
         root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
         android.widget.TextView desc = new android.widget.TextView(act);
         desc.setText(descText);
-        desc.setTextSize(13.5f);
-        desc.setTextColor(0xFF555555);
+        desc.setTextSize(13f);
+        desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
         root.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1389,15 +2402,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             act, BatchImagePicker.COLOR_XHS_RED, android.graphics.Color.WHITE, true);
         btnImg.setText(images.size() > 1 ? "保存为图片 (" + images.size() + ")" : "保存为图片");
         android.widget.LinearLayout.LayoutParams imgLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         imgLp.rightMargin = BatchImagePicker.dp(act, 8);
         actionRow.addView(btnImg, imgLp);
 
         android.widget.TextView btnVid = BatchImagePicker.makeActionBtn(
-            act, BatchImagePicker.COLOR_DARK_BTN, android.graphics.Color.WHITE, true);
+            act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
         btnVid.setText("保存为视频");
         android.widget.LinearLayout.LayoutParams vidLp = new android.widget.LinearLayout.LayoutParams(
-            0, BatchImagePicker.dp(act, 42), 1f);
+            0, BatchImagePicker.dp(act, 44), 1f);
         actionRow.addView(btnVid, vidLp);
         btnBox.addView(actionRow, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1411,9 +2424,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
-            .setView(root)
-            .create();
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         final boolean[] handled = {false};
 
         btnImg.setOnClickListener(new android.view.View.OnClickListener() {
@@ -1426,12 +2438,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     BatchImagePicker.showItems(act, appCl, images);
                     return;
                 }
+                final BatchSaveProgress.Session fetchProg = BatchSaveProgress.startNative(act, "正在获取图集…");
                 Thread ft = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         List<BatchImagePicker.ImgItem> fetched = null;
-                        if (noteId != null && !noteId.isEmpty()) {
-                            fetched = fetchNoteImagesViaApi(noteId);
+                        try {
+                            if (noteId != null && !noteId.isEmpty()) {
+                                fetched = fetchNoteImagesViaApi(noteId);
+                            }
+                        } finally {
+                            fetchProg.cancelSilent();
                         }
                         final List<BatchImagePicker.ImgItem> finalItems =
                             (fetched != null && fetched.size() > images.size()) ? fetched : images;
@@ -1452,8 +2469,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     } else {
                                         showClarityChoiceDialog(
                                             act,
-                                            "选择图片保存清晰度",
-                                            "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
+                                            "选择图片保存方式",
+                                            "CDN下载原图：保持原始分辨率与格式，无二次压缩\n原生压缩JPG：小红书自带保存流程（去水印可选）",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -1498,143 +2515,594 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         });
         dialog.show();
-        BatchImagePicker.applyCardWindow(dialog, act, dialogW);
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
     private void hookRawCdnImageSave(XC_LoadPackage.LoadPackageParam lpparam) {
+        String[] helperCandidates = {"pq8.i", "bp8.i", "wu8.i"};
+        for (final String helperCls : helperCandidates) {
+            if (tryHookRawCdnImageSave(lpparam.classLoader, helperCls, "i")) {
+                return;
+            }
+        }
+    }
+
+    private boolean tryHookRawCdnImageSave(ClassLoader cl, final String helperCls, final String methodName) {
+        if (sHookedRawCdn.get()) return true;
         try {
-            XposedHelpers.findAndHookMethod("wu8.i", lpparam.classLoader, "i",
+            XposedHelpers.findAndHookMethod(helperCls, cl, methodName,
                 "android.app.Activity", String.class, String.class, String.class, String.class,
                 boolean.class, "kotlin.jvm.functions.Function1", "kotlin.jvm.functions.Function1",
                 boolean.class, boolean.class, boolean.class,
                 new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(final MethodHookParam param) {
-                        if (Boolean.TRUE.equals(BYPASS_RAW_CDN.get())) return;
-                        final Object[] args = param.args;
-                        if (args == null || args.length < 11) return;
-                        if (!(args[0] instanceof android.app.Activity)) return;
-                        final android.app.Activity act = (android.app.Activity) args[0];
-                        final String fileId = args[1] instanceof String ? (String) args[1] : null;
-                        final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
-                        // 有滤镜参数时走原生流程保留滤镜
-                        if (args[4] instanceof String && !((String) args[4]).isEmpty()) return;
+                        @Override
+                        protected void beforeHookedMethod(final MethodHookParam param) {
+                            if (Boolean.TRUE.equals(BYPASS_RAW_CDN.get())) return;
+                            final Object[] args = param.args;
+                            if (args == null || args.length < 11) return;
+                            if (!(args[0] instanceof android.app.Activity)) return;
+                            final android.app.Activity act = (android.app.Activity) args[0];
+                            BatchSaveProgress.trackActivity(act);
+                            UpdatePrompt.isRemoveWatermarkEnabled(act);
+                            final String fileId = args[1] instanceof String ? (String) args[1] : null;
+                            final String imageUrl = args[3] instanceof String ? (String) args[3] : null;
+                            // 有滤镜参数时走原生流程保留滤镜
+                            if (args[4] instanceof String && !((String) args[4]).isEmpty()) return;
 
-                        // 实况照片封面下载(z2==false): 按用户选择走 CDN 原图或原生压缩封面,均不直接单独入相册
-                        Boolean liveCoverRaw = LIVE_COVER_USE_RAW.get();
-                        if (liveCoverRaw == null && !Boolean.TRUE.equals(args[8])) {
-                            if (fileId != null && !fileId.isEmpty()) {
-                                liveCoverRaw = sPendingLiveCoverRaw.remove(fileId);
-                            }
-                            if (liveCoverRaw == null && imageUrl != null && !imageUrl.isEmpty()) {
-                                liveCoverRaw = sPendingLiveCoverRaw.remove(imageUrl);
-                            }
-                        } else if (liveCoverRaw != null) {
-                            if (fileId != null && !fileId.isEmpty()) sPendingLiveCoverRaw.remove(fileId);
-                            if (imageUrl != null && !imageUrl.isEmpty()) sPendingLiveCoverRaw.remove(imageUrl);
-                        }
-                        if (liveCoverRaw != null) {
-                            if (!liveCoverRaw.booleanValue()) return;
-                            final String liveToken = extractCdnToken(fileId, imageUrl);
-                            if (liveToken == null || liveToken.isEmpty()) return;
-                            param.setResult(null);
-                            startRawCdnDownload(act, liveToken, param.method, param.thisObject, args.clone(), false, true);
-                            return;
-                        }
-
-                        // z2==false 且非实况保存路径(如临时分享),走原生流程
-                        if (!Boolean.TRUE.equals(args[8])) return;
-
-                        final String mode = UpdatePrompt.getSaveMode(act);
-                        if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode)) {
-                            XposedBridge.log("[xhs-savefix] raw-cdn skipped (mode=compressed)");
-                            return;
-                        }
-                        final String token = extractCdnToken(fileId, imageUrl);
-                        if (token == null || token.isEmpty()) return;
-
-                        final Object[] origArgs = args.clone();
-                        final Object thisObj = param.thisObject;
-                        final java.lang.reflect.Member method = param.method;
-
-                        if (UpdatePrompt.SAVE_MODE_RAW.equals(mode)) {
-                            param.setResult(null);
-                            startRawCdnDownload(act, token, method, thisObj, origArgs);
-                            return;
-                        }
-
-                        param.setResult(null);
-                        final AskConsumer dispatchChoice = new AskConsumer() {
-                            @Override
-                            public void accept(boolean useRaw) {
-                                if (useRaw) {
-                                    startRawCdnDownload(act, token, method, thisObj, origArgs);
-                                } else {
-                                    act.runOnUiThread(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            invokeNativeSave(method, thisObj, origArgs);
-                                        }
-                                    });
+                            // 实况照片封面下载(z2==false): 按用户选择走 CDN 原图或原生压缩封面,均不直接单独入相册
+                            Boolean liveCoverRaw = LIVE_COVER_USE_RAW.get();
+                            if (!Boolean.TRUE.equals(args[8])) {
+                                Boolean removedId = (fileId != null && !fileId.isEmpty())
+                                    ? sPendingLiveCoverRaw.remove(fileId) : null;
+                                Boolean removedUrl = (imageUrl != null && !imageUrl.isEmpty())
+                                    ? sPendingLiveCoverRaw.remove(imageUrl) : null;
+                                if (liveCoverRaw == null) {
+                                    liveCoverRaw = removedId != null ? removedId : removedUrl;
                                 }
+                            } else if (liveCoverRaw != null) {
+                                if (fileId != null && !fileId.isEmpty()) sPendingLiveCoverRaw.remove(fileId);
+                                if (imageUrl != null && !imageUrl.isEmpty()) sPendingLiveCoverRaw.remove(imageUrl);
                             }
-                        };
-                        final Runnable cancelChoice = new Runnable() {
-                            @Override
-                            public void run() {
-                                if (origArgs[7] != null) {
-                                    act.runOnUiThread(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            try {
-                                                XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
-                                            } catch (Throwable ignored) {}
-                                        }
-                                    });
-                                }
+                            if (sPendingLiveCoverRaw.size() > 200) {
+                                sPendingLiveCoverRaw.clear();
                             }
-                        };
+                            if (liveCoverRaw != null) {
+                                if (!liveCoverRaw.booleanValue()) return;
+                                final String liveToken = extractCdnToken(fileId, imageUrl);
+                                if (liveToken == null || liveToken.isEmpty()) return;
+                                param.setResult(null);
+                                startRawCdnDownload(act, liveToken, param.method, param.thisObject, args.clone(), false, true);
+                                return;
+                            }
 
-                        synchronized (ASK_LOCK) {
-                            sAskWaiters.add(dispatchChoice);
-                            sAskCancels.add(cancelChoice);
-                            if (sAskDialogOpen) {
-                                return; // 并发调用共享同一个弹窗
-                            }
-                            sAskDialogOpen = true;
-                        }
+                            // z2==false 且非实况保存路径(如临时分享),走原生流程
+                            if (!Boolean.TRUE.equals(args[8])) return;
 
-                        act.runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    showClarityChoiceDialog(
-                                        act,
-                                        "选择图片保存清晰度",
-                                        "CDN 原图：保持原始分辨率与格式，无二次压缩\n原生压缩：小红书自带 JPG 保存（已去水印）",
-                                        new AskConsumer() {
-                                            @Override
-                                            public void accept(boolean useRaw) {
-                                                resolveAskWaiters(useRaw);
-                                            }
-                                        },
-                                        new Runnable() {
+                            final String mode = UpdatePrompt.getSaveMode(act);
+                            if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode)) {
+                                sSuppressNativeSaveUntilMs = 0L;
+                                XposedBridge.log("[xhs-savefix] raw-cdn skipped (mode=compressed)");
+                                return;
+                            }
+                            final String token = extractCdnToken(fileId, imageUrl);
+                            if (token == null || token.isEmpty()) return;
+
+                            final Object[] origArgs = args.clone();
+                            final Object thisObj = param.thisObject;
+                            final java.lang.reflect.Member method = param.method;
+
+                            if (UpdatePrompt.SAVE_MODE_RAW.equals(mode)) {
+                                param.setResult(null);
+                                startRawCdnDownload(act, token, method, thisObj, origArgs);
+                                return;
+                            }
+
+                            param.setResult(null);
+                            final AskConsumer dispatchChoice = new AskConsumer() {
+                                @Override
+                                public void accept(boolean useRaw) {
+                                    if (useRaw) {
+                                        startRawCdnDownload(act, token, method, thisObj, origArgs);
+                                    } else {
+                                        act.runOnUiThread(new Runnable() {
                                             @Override
                                             public void run() {
-                                                cancelAskWaiters();
+                                                invokeNativeSave(method, thisObj, origArgs);
                                             }
                                         });
-                                } catch (Throwable e) {
-                                    XposedBridge.log("[xhs-savefix] ask dialog err: " + e);
-                                    resolveAskWaiters(true);
+                                    }
                                 }
+                            };
+                            final Runnable cancelChoice = new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (origArgs[7] != null) {
+                                        act.runOnUiThread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
+                                                } catch (Throwable ignored) {}
+                                            }
+                                        });
+                                    }
+                                }
+                            };
+
+                            final long myGen;
+                            synchronized (ASK_LOCK) {
+                                if (sAskDialogOpen) {
+                                    android.app.Activity askAct = sActiveAskAct == null ? null : sActiveAskAct.get();
+                                    android.app.AlertDialog askDlg = sActiveAskDialog == null ? null : sActiveAskDialog.get();
+                                    boolean stale = askAct == null || askAct.isFinishing()
+                                        || (android.os.Build.VERSION.SDK_INT >= 17 && askAct.isDestroyed())
+                                        || (askDlg != null && !askDlg.isShowing());
+                                    if (!stale) {
+                                        sAskWaiters.add(dispatchChoice);
+                                        sAskCancels.add(cancelChoice);
+                                        return; // 并发调用共享同一个弹窗
+                                    }
+                                    sAskDialogOpen = false;
+                                    sActiveAskDialog = null;
+                                    sActiveAskAct = null;
+                                    sAskWaiters.clear();
+                                    sAskCancels.clear();
+                                }
+                                myGen = ++sAskGen;
+                                sAskWaiters.add(dispatchChoice);
+                                sAskCancels.add(cancelChoice);
+                                sAskDialogOpen = true;
+                                sActiveAskAct = new java.lang.ref.WeakReference<>(act);
                             }
-                        });
+
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        synchronized (ASK_LOCK) {
+                                            if (sAskGen != myGen) return;
+                                        }
+                                        showClarityChoiceDialog(
+                                            act,
+                                            "选择图片保存方式",
+                                            "CDN下载原图：保持原始分辨率与格式，无二次压缩\n原生压缩JPG：小红书自带保存流程（去水印可选）",
+                                            "CDN下载原图",
+                                            "原生压缩JPG",
+                                            new AskConsumer() {
+                                                @Override
+                                                public void accept(boolean useRaw) {
+                                                    resolveAskWaiters(myGen, useRaw);
+                                                }
+                                            },
+                                            new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    cancelAskWaiters(myGen);
+                                                }
+                                            },
+                                            myGen);
+                                    } catch (Throwable e) {
+                                        XposedBridge.log("[xhs-savefix] ask dialog err: " + e);
+                                        resolveAskWaiters(myGen, true);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                sImageSaveHelperClass = helperCls;
+                sImageSaveHelperMethod = methodName;
+                sHookedRawCdn.set(true);
+                XposedBridge.log("[xhs-savefix] hooked " + helperCls + "." + methodName + " (raw CDN image save)");
+                return true;
+            } catch (Throwable t) {
+                XposedBridge.log("[xhs-savefix] hook " + helperCls + "." + methodName + " failed (non-fatal): " + t);
+                return false;
+            }
+    }
+
+    private static final class NativeSnackbarMirror {
+        volatile BatchSaveProgress.Session session;
+        volatile boolean finished;
+        volatile int lastProgress;
+    }
+
+    private static final java.util.WeakHashMap<Object, NativeSnackbarMirror> NATIVE_SNACKBAR_STATES =
+        new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field[]> SNACKBAR_VG_FIELD_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static NativeSnackbarMirror getSnackbarMirror(Object snackbarObj) {
+        synchronized (NATIVE_SNACKBAR_STATES) {
+            NativeSnackbarMirror m = NATIVE_SNACKBAR_STATES.get(snackbarObj);
+            if (m == null) {
+                m = new NativeSnackbarMirror();
+                NATIVE_SNACKBAR_STATES.put(snackbarObj, m);
+            }
+            return m;
+        }
+    }
+
+    private static android.app.Activity extractActivityFromSnackbar(Object snackbarObj) {
+        if (snackbarObj != null) {
+            try {
+                Class<?> cls = snackbarObj.getClass();
+                java.lang.reflect.Field[] fields = SNACKBAR_VG_FIELD_CACHE.get(cls);
+                if (fields == null) {
+                    java.util.List<java.lang.reflect.Field> list = new java.util.ArrayList<>();
+                    Class<?> c = cls;
+                    while (c != null && c != Object.class) {
+                        java.lang.reflect.Field[] fs = c.getDeclaredFields();
+                        for (int i = 0; i < fs.length; i++) {
+                            if (android.view.ViewGroup.class.isAssignableFrom(fs[i].getType())) {
+                                fs[i].setAccessible(true);
+                                list.add(fs[i]);
+                            }
+                        }
+                        c = c.getSuperclass();
+                    }
+                    fields = list.toArray(new java.lang.reflect.Field[0]);
+                    SNACKBAR_VG_FIELD_CACHE.put(cls, fields);
+                }
+                for (int i = 0; i < fields.length; i++) {
+                    Object vg = fields[i].get(snackbarObj);
+                    if (vg instanceof android.view.View) {
+                        android.content.Context ctx = ((android.view.View) vg).getContext();
+                        int depth = 0;
+                        while (ctx instanceof android.content.ContextWrapper && depth < 12) {
+                            if (ctx instanceof android.app.Activity) {
+                                return (android.app.Activity) ctx;
+                            }
+                            ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
+                            depth++;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return BatchSaveProgress.getCurrentActivityOr(null);
+    }
+
+    private static String readCachedStrField(Object obj, java.lang.reflect.Field cached, String fallbackName) {
+        if (obj == null) return null;
+        if (cached != null) {
+            try {
+                Object v = cached.get(obj);
+                return v instanceof String ? (String) v : null;
+            } catch (Throwable ignored) {}
+        }
+        return safeStrField(obj, fallbackName);
+    }
+
+    /**
+     * 1.65 统一所有保存状态 UI 到底部圆环胶囊：
+     * - 将原生底部 SaveProgressWithShareSnackbar（q6c.j / k9c.j）镜像重定向到 BatchSaveProgress 胶囊
+     * - 全局隐藏原生「微信 分享」按钮，并保留未混淆 ViewBinding 构造函数兜底
+     * - 将频控居中白色「保存成功」吐司（ggd.o.g / hid.o.g）重定向到同一个底部胶囊
+     */
+    private void hookNativeSaveSnackbar(XC_LoadPackage.LoadPackageParam lpparam) {
+        String[][] snackbarCandidates = {
+            // {clsName, showMethod, successMethod, dismissMethod, progressIntMethod, progressSuffixMethod, shareTrackMethod}
+            {"u8c.j", "b", "d",  "a", "W", "c", "z"}, // 9.61.0
+            {"q6c.j", "Y", "a0", "X", "W", "Z", "u"}, // 9.60.1
+            {"k9c.j", "b", "d",  "a", "W", "c", "z"}  // 9.56.0
+        };
+        for (int i = 0; i < snackbarCandidates.length; i++) {
+            if (tryHookNativeSaveSnackbar(lpparam.classLoader,
+                    snackbarCandidates[i][0], snackbarCandidates[i][1], snackbarCandidates[i][2],
+                    snackbarCandidates[i][3], snackbarCandidates[i][4], snackbarCandidates[i][5],
+                    snackbarCandidates[i][6], "v", "w")) {
+                break;
+            }
+        }
+
+        // 未混淆 ViewBinding 兜底：小红书升级导致 q6c.j/k9c.j 改名时，仍隐藏微信分享容器
+        try {
+            Class<?> bindingCls = lpparam.classLoader.loadClass(
+                "com.xingin.redview.databinding.RedViewSaveProgressWithShareSnackbarBinding");
+            java.lang.reflect.Constructor<?>[] ctors = bindingCls.getDeclaredConstructors();
+            XC_MethodHook hideShareHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length < 11) return;
+                        Object last = param.args[param.args.length - 1];
+                        if (last instanceof android.widget.FrameLayout) {
+                            android.widget.FrameLayout v = (android.widget.FrameLayout) last;
+                            v.setVisibility(android.view.View.GONE);
+                            v.setClickable(false);
+                            v.setFocusable(false);
+                            android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
+                            if (lp != null) {
+                                lp.width = 0;
+                                lp.height = 0;
+                                v.setLayoutParams(lp);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            for (int ci = 0; ci < ctors.length; ci++) {
+                XposedBridge.hookMethod(ctors[ci], hideShareHook);
+            }
+            XposedBridge.log("[xhs-savefix] hooked RedViewSaveProgressWithShareSnackbarBinding.<init> (fallback hide WeChat share)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook RedViewSaveProgressWithShareSnackbarBinding failed (non-fatal): " + t);
+        }
+
+        String[] toastCandidates = {"oid.o", "ggd.o", "hid.o"};
+        for (int i = 0; i < toastCandidates.length; i++) {
+            if (tryHookSaveToast(lpparam.classLoader, toastCandidates[i], "g")) {
+                break;
+            }
+        }
+    }
+
+    private boolean tryHookNativeSaveSnackbar(ClassLoader cl, final String clsName,
+                                              String showMethod, String successMethod,
+                                              String dismissMethod, String progressIntMethod,
+                                              String progressSuffixMethod, String shareTrackMethod,
+                                              final String titleVName, final String titleWName) {
+        if (sHookedSnackbar.get()) return true;
+        try {
+            final Class<?> clsObj = cl.loadClass(clsName);
+            try {
+                clsObj.getDeclaredMethod("setShowShare", boolean.class);
+            } catch (Throwable notMatch) {
+                return false;
+            }
+            java.lang.reflect.Field tvf = null;
+            java.lang.reflect.Field twf = null;
+            try {
+                tvf = clsObj.getDeclaredField(titleVName);
+                tvf.setAccessible(true);
+            } catch (Throwable ignored) {}
+            try {
+                twf = clsObj.getDeclaredField(titleWName);
+                twf.setAccessible(true);
+            } catch (Throwable ignored) {}
+            final java.lang.reflect.Field titleVField = tvf;
+            final java.lang.reflect.Field titleWField = twf;
+            XposedHelpers.findAndHookMethod(clsName, cl, "setShowShare", boolean.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.args[0] = Boolean.FALSE;
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked wu8.i.i (raw CDN image save)");
+            XposedHelpers.findAndHookMethod(clsName, cl, "reset",
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                        synchronized (m) {
+                            if (m.session != null && !m.session.finished.get()) {
+                                m.session.cancelSilent();
+                            }
+                            m.session = null;
+                            m.finished = false;
+                            m.lastProgress = 0;
+                        }
+                    }
+                });
+            XposedHelpers.findAndHookMethod(clsName, cl, "getProgress",
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                        synchronized (m) {
+                            param.setResult(Integer.valueOf(m.lastProgress));
+                        }
+                    }
+                });
+            try {
+                Class<?> fn0Cls = cl.loadClass("kotlin.jvm.functions.Function0");
+                Method mShareTrack = findMethodOrByParams(clsObj, shareTrackMethod, int.class, fn0Cls);
+                if (mShareTrack != null) {
+                    XposedBridge.hookMethod(mShareTrack,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(null);
+                            }
+                        });
+                }
+            } catch (Throwable ignored) {}
+            Method mProgInt = findMethodOrByParams(clsObj, progressIntMethod, int.class);
+            if (mProgInt != null) XposedBridge.hookMethod(mProgInt,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                        if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
+                            return;
+                        }
+                        int pct = ((Integer) param.args[0]).intValue();
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                        synchronized (m) {
+                            m.lastProgress = pct;
+                            if (isSuppressingNativeSaveUi() || m.finished) return;
+                            String title = readCachedStrField(param.thisObject, titleVField, titleVName);
+                            if (title == null || title.isEmpty()) title = "正在保存";
+                            if (m.session != null && m.session.finished.get()) {
+                                m.finished = true;
+                                return;
+                            }
+                            if (m.session == null && pct > 0 && pct < 100) {
+                                m.session = BatchSaveProgress.startNative(
+                                    extractActivityFromSnackbar(param.thisObject), title);
+                            }
+                            if (m.session == null || m.session.finished.get()) return;
+                            m.session.setStatus(title + " " + pct + "%", pct / 100f);
+                        }
+                    }
+                });
+            Method mProgSuffix = findMethodOrByParams(clsObj, progressSuffixMethod, int.class, String.class);
+            if (mProgSuffix != null) XposedBridge.hookMethod(mProgSuffix,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                        if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
+                            return;
+                        }
+                        int pct = ((Integer) param.args[0]).intValue();
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                        synchronized (m) {
+                            m.lastProgress = pct;
+                            if (isSuppressingNativeSaveUi() || m.finished) return;
+                            String title = readCachedStrField(param.thisObject, titleVField, titleVName);
+                            if (title == null || title.isEmpty()) title = "正在保存";
+                            if (m.session != null && m.session.finished.get()) {
+                                m.finished = true;
+                                return;
+                            }
+                            if (m.session == null && pct > 0 && pct < 100) {
+                                m.session = BatchSaveProgress.startNative(
+                                    extractActivityFromSnackbar(param.thisObject), title);
+                            }
+                            if (m.session == null || m.session.finished.get()) return;
+                            String rawSuffix = (param.args.length >= 2 && param.args[1] instanceof String)
+                                ? (String) param.args[1] : null;
+                            String suffix = (rawSuffix != null && !rawSuffix.isEmpty())
+                                ? (" " + rawSuffix) : (" " + pct + "%");
+                            m.session.setStatus(title + suffix, pct / 100f);
+                        }
+                    }
+                });
+            if (successMethod != null && !successMethod.isEmpty()) {
+                XposedHelpers.findAndHookMethod(clsName, cl, successMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            synchronized (m) {
+                                m.finished = true;
+                                m.lastProgress = 100;
+                                if (isSuppressingNativeSaveUi()) {
+                                    if (m.session != null && !m.session.finished.get()) {
+                                        m.session.cancelSilent();
+                                    }
+                                    m.session = null;
+                                    return;
+                                }
+                                String title = readCachedStrField(param.thisObject, titleWField, titleWName);
+                                if (title == null || title.isEmpty()) title = "保存成功";
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.finishSingle(true, title);
+                                    m.session = null;
+                                } else {
+                                    BatchSaveProgress.showTransient(
+                                        extractActivityFromSnackbar(param.thisObject), true, title);
+                                }
+                            }
+                        }
+                    });
+            }
+            if (showMethod != null && !showMethod.isEmpty()) {
+                XposedHelpers.findAndHookMethod(clsName, cl, showMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            synchronized (m) {
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
+                                m.finished = false;
+                                m.lastProgress = 0;
+                                if (isSuppressingNativeSaveUi()) return;
+                                String title = readCachedStrField(param.thisObject, titleVField, titleVName);
+                                m.session = BatchSaveProgress.startNative(
+                                    extractActivityFromSnackbar(param.thisObject), title);
+                            }
+                        }
+                    });
+            }
+            if (dismissMethod != null && !dismissMethod.isEmpty()) {
+                XposedHelpers.findAndHookMethod(clsName, cl, dismissMethod,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                            synchronized (m) {
+                                if (m.session != null && !m.session.finished.get()) {
+                                    m.session.cancelSilent();
+                                }
+                                m.session = null;
+                                m.finished = false;
+                            }
+                        }
+                    });
+            }
+            sHookedSnackbar.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + clsName
+                + " (unify save snackbar to bottom capsule + hide WeChat share)");
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook wu8.i.i failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook " + clsName + " failed (non-fatal): " + t);
+            return false;
+        }
+    }
+
+    private boolean tryHookSaveToast(ClassLoader cl, final String toastCls, final String methodName) {
+        if (sHookedToast.get()) return true;
+        try {
+            Class<?> clsObj = cl.loadClass(toastCls);
+            Method funnel = null;
+            Method[] ms = clsObj.getDeclaredMethods();
+            for (int j = 0; j < ms.length; j++) {
+                Method m = ms[j];
+                if (methodName.equals(m.getName())) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 9 && CharSequence.class.isAssignableFrom(pt[0])) {
+                        funnel = m;
+                        break;
+                    }
+                }
+            }
+            if (funnel == null) return false;
+            XposedBridge.hookMethod(funnel,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
+                            String rawMsg = param.args[0].toString().trim();
+                            String msg = P_TRAIL_PUNCT.matcher(rawMsg).replaceFirst("");
+                            boolean isOk = "保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg);
+                            boolean isErr = "保存失败".equals(msg) || "图片保存失败".equals(msg)
+                                    || "视频保存失败".equals(msg) || "下载失败".equals(msg);
+                            if (isOk || isErr) {
+                                android.app.Activity curAct = BatchSaveProgress.getCurrentActivityOr(null);
+                                if (curAct == null) return;
+                                if (isSuppressingNativeSaveUi()) {
+                                    if (sNativeBatchDepth.get() == 0) {
+                                        param.setResult(null);
+                                    }
+                                    return;
+                                }
+                                boolean shown = BatchSaveProgress.showTransient(
+                                    curAct, isOk, isOk ? msg : (msg + "\n请检查网络或权限后重试"));
+                                if (shown) {
+                                    param.setResult(null);
+                                }
+                            }
+                        }
+                    }
+                });
+            sHookedToast.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + toastCls + "." + methodName + " (unify save-success toast to capsule)");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook " + toastCls + "." + methodName + " failed (non-fatal): " + t);
+            return false;
         }
     }
 
@@ -1652,13 +3120,36 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookLivePhotoSave(final XC_LoadPackage.LoadPackageParam lpparam) {
         final ClassLoader cl = lpparam.classLoader;
 
-        // 1) b2a.j.f(fileId, isBatch): 绕过带水印实况视频接口,直接返回原始无水印视频流 URL
+        // 1) 9.61.0 jy9.j.f / 9.60.1 pw9.j.f / 9.56.0 b2a.j.f(fileId, isBatch): 绕过带水印实况视频接口,直接返回原始无水印视频流 URL
+        String[] liveFCandidates = {"jy9.j", "pw9.j", "b2a.j"};
+        for (final String liveCls : liveFCandidates) {
+            if (tryHookLivePhotoF(cl, liveCls, "f")) {
+                break;
+            }
+        }
+
+        // 2) 9.61.0 jy9.j.c / 9.60.1 pw9.j.c / 9.56.0 b2a.j.b: 拦截单张实况照片保存
+        String[][] liveBCandidates = {
+            {"jy9.j", "c", "v4a.m", "pq9.i"},
+            {"pw9.j", "c", "y2a.m", "vo9.i"},
+            {"b2a.j", "b", "v7a.m", "hu9.i"},
+        };
+        for (final String[] tg : liveBCandidates) {
+            if (tryHookLivePhotoC(cl, tg[0], tg[1], tg[2], tg[3])) {
+                return;
+            }
+        }
+    }
+
+    private boolean tryHookLivePhotoF(final ClassLoader cl, final String liveCls, final String methodName) {
+        if (sHookedLiveF.get()) return true;
         try {
-            XposedHelpers.findAndHookMethod("b2a.j", cl, "f",
+            XposedHelpers.findAndHookMethod(liveCls, cl, methodName,
                 String.class, boolean.class,
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!UpdatePrompt.isRemoveWatermarkEnabledCached()) return;
                         try {
                             String unwatermarked = LIVE_UNWATERMARKED_VIDEO_URL.get();
                             if ((unwatermarked == null || unwatermarked.isEmpty())
@@ -1674,19 +3165,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 XposedBridge.log("[xhs-savefix] live-photo video bypassed watermark API -> direct stream");
                             }
                         } catch (Throwable t) {
-                            XposedBridge.log("[xhs-savefix] b2a.j.f override err: " + t);
+                            XposedBridge.log("[xhs-savefix] " + liveCls + "." + methodName + " override err: " + t);
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked b2a.j.f (live-photo unwatermarked video)");
+            sHookedLiveF.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + liveCls + "." + methodName + " (live-photo unwatermarked video)");
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook b2a.j.f failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook " + liveCls + "." + methodName + " failed (non-fatal): " + t);
+            return false;
         }
+    }
 
-        // 2) b2a.j.b(mVar, iVar, saveStaticImage): 拦截单张实况照片保存,弹出统一清晰度选择框
+    private boolean tryHookLivePhotoC(ClassLoader cl, final String clsName, final String methodName,
+                                      String arg0, String arg1) {
+        if (sHookedLiveC.get()) return true;
         try {
-            XposedHelpers.findAndHookMethod("b2a.j", cl, "b",
-                "v7a.m", "hu9.i", boolean.class,
+            XposedHelpers.findAndHookMethod(clsName, cl, methodName,
+                arg0, arg1, boolean.class,
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(final MethodHookParam param) {
@@ -1707,6 +3204,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                         if (!(actObj instanceof android.app.Activity)) return;
                         final android.app.Activity act = (android.app.Activity) actObj;
+                        BatchSaveProgress.trackActivity(act);
 
                         final String imgFileId = safeStrField(iVar, "a");
                         final String imgUrl = safeStrField(iVar, "c");
@@ -1724,8 +3222,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     try {
                                         showClarityChoiceDialog(
                                             act,
-                                            "选择实况照片保存清晰度",
-                                            "CDN 原图：无压缩封面原图 + 无水印实况视频\n原生压缩：小红书压缩封面 + 无水印实况视频",
+                                            "选择实况照片保存方式",
+                                            "CDN下载原图：无压缩封面原图 + 无水印实况视频\n原生压缩JPG：小红书自带压缩封面保存流程",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -1781,9 +3279,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked b2a.j.b (live-photo clarity dialog)");
+            sHookedLiveC.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + "." + methodName + " (live-photo clarity dialog)");
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook b2a.j.b failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook " + clsName + "." + methodName + " failed (non-fatal): " + t);
+            return false;
         }
     }
 
@@ -1796,23 +3297,296 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static final int MAX_DUP_SCAN = 20;
+    private static final int DUP_PREFIX_LEN = 4096;
+    private static final int DUP_IO_BUF_SIZE = 65536;
+    private static final java.util.regex.Pattern P_SAFE_ID =
+        java.util.regex.Pattern.compile("[^A-Za-z0-9._-]");
+    private static final java.util.regex.Pattern P_TRAIL_PUNCT =
+        java.util.regex.Pattern.compile("[！。!.]+$");
+
+    private static byte[] sha256Bytes(byte[] data) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        return md.digest(data);
+    }
+
+    private static boolean hasPrefixMatch(java.io.InputStream is, byte[] target, int checkLen) throws Exception {
+        byte[] buf = new byte[Math.min(DUP_IO_BUF_SIZE, checkLen)];
+        int offset = 0;
+        while (offset < checkLen) {
+            int want = Math.min(buf.length, checkLen - offset);
+            int n = is.read(buf, 0, want);
+            if (n <= 0) return false;
+            for (int i = 0; i < n; i++) {
+                if (buf[i] != target[offset + i]) return false;
+            }
+            offset += n;
+        }
+        return true;
+    }
+
+    private static String makeSafeTokenId(String token) {
+        if (token == null || token.isEmpty()) return "";
+        String safe = P_SAFE_ID.matcher(token).replaceAll("_");
+        if (safe.length() > 70) {
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            try {
+                crc.update(token.getBytes("UTF-8"));
+            } catch (Throwable ignored) {}
+            safe = safe.substring(0, 61) + "_"
+                + String.format(java.util.Locale.US, "%08x", Long.valueOf(crc.getValue()));
+        }
+        return safe;
+    }
+
+    private static String escapeLike(String s) {
+        return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    /**
+     * 快速预检：复用单次 GET 请求的前 4KB 字节与 MediaStore 中已保存的同名 XHS_RAW_* 文件比对，
+     * 命中则立即中止后续下载（节省 99%+ 流量）。任意异常均安全降级返回 false。
+     */
+    private static boolean hasSaveFixDuplicateByTokenAndPrefix(android.content.Context ctx,
+                                                               String safeId, long contentLen,
+                                                               byte[] prefix, int prefixLen) {
+        if (ctx == null || safeId == null || safeId.isEmpty()
+                || contentLen <= 0 || prefix == null || prefixLen <= 0) {
+            return false;
+        }
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\' AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\'");
+            String[] selectionArgs = new String[]{
+                String.valueOf(contentLen),
+                "XHS\\_RAW\\_%\\_" + escapeLike(safeId) + ".%"
+            };
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
+            if (cursor == null) return false;
+            int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+            int scanned = 0;
+            int rowCount = 0;
+            while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                rowCount++;
+                long id = cursor.getLong(idCol);
+                android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                java.io.InputStream is = null;
+                try {
+                    is = resolver.openInputStream(itemUri);
+                    if (is == null) continue;
+                    scanned++;
+                    if (hasPrefixMatch(is, prefix, prefixLen)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (is != null) {
+                        try { is.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean streamMatchesTarget(java.io.InputStream is, byte[] targetBytes,
+                                               byte[][] targetHashHolder, byte[] buf,
+                                               java.security.MessageDigest md) throws Exception {
+        int firstLen = is.read(buf);
+        if (firstLen <= 0) return false;
+        int cmpLen = Math.min(Math.min(DUP_PREFIX_LEN, targetBytes.length), firstLen);
+        for (int i = 0; i < cmpLen; i++) {
+            if (buf[i] != targetBytes[i]) {
+                return false;
+            }
+        }
+        if (targetHashHolder[0] == null) {
+            targetHashHolder[0] = sha256Bytes(targetBytes);
+        }
+        md.reset();
+        md.update(buf, 0, firstLen);
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            md.update(buf, 0, n);
+        }
+        return java.security.MessageDigest.isEqual(targetHashHolder[0], md.digest());
+    }
+
+    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes) {
+        return hasDuplicateImageInGallery(ctx, targetBytes, null);
+    }
+
+    /**
+     * 检查系统相册中是否已存在字节级完全相同的图片（先按 SIZE 过滤 + DATE_ADDED DESC，
+     * 前 4KB 快速否决，再复用或惰性计算 SHA-256，64KB 缓冲流式读取）。
+     * 未授权相册、部分授权或任意查询异常均安全降级返回 false，不阻塞正常保存。
+     */
+    static boolean hasDuplicateImageInGallery(android.content.Context ctx, byte[] targetBytes,
+                                              byte[] precomputedHash) {
+        if (ctx == null || targetBytes == null || targetBytes.length == 0) return false;
+        final long targetSize = targetBytes.length;
+        final byte[][] targetHashHolder = new byte[][]{precomputedHash};
+
+        // 1) MediaStore 精确按文件大小筛选（API 29+ 排除 IS_PENDING=1 的写入中文件）
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=?");
+            String[] selectionArgs = new String[]{String.valueOf(targetSize)};
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
+            if (cursor != null) {
+                int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+                int scanned = 0;
+                int rowCount = 0;
+                byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
+                while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                    rowCount++;
+                    long id = cursor.getLong(idCol);
+                    android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                    java.io.InputStream is = null;
+                    try {
+                        is = resolver.openInputStream(itemUri);
+                        if (is == null) continue;
+                        scanned++;
+                        if (streamMatchesTarget(is, targetBytes, targetHashHolder, reusableBuf, reusableMd)) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {
+                        // 无权限/部分授权/文件已移除时跳过该候选
+                    } finally {
+                        if (is != null) {
+                            try { is.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 未授权相册或 SecurityException，安全放行
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2) 旧版 Android（API < 29）兜底扫描 DCIM 目录中尚未被 MediaStore 索引的文件
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            try {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DCIM);
+                if (dir != null && dir.isDirectory()) {
+                    File[] files = dir.listFiles();
+                    if (files != null) {
+                        int scanned = 0;
+                        byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                        java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
+                        for (int i = 0; i < files.length && scanned < MAX_DUP_SCAN; i++) {
+                            File f = files[i];
+                            if (f == null || !f.isFile() || f.length() != targetSize) continue;
+                            scanned++;
+                            java.io.FileInputStream fis = null;
+                            try {
+                                fis = new java.io.FileInputStream(f);
+                                if (streamMatchesTarget(fis, targetBytes, targetHashHolder, reusableBuf, reusableMd)) {
+                                    return true;
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                if (fis != null) {
+                                    try { fis.close(); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     static String downloadAndSaveRawCdn(android.content.Context ctx, String token) throws Exception {
+        return downloadAndSaveRawCdn(ctx, token, null);
+    }
+
+    static String downloadAndSaveRawCdn(android.content.Context ctx, String token,
+                                        BatchSaveProgress.ProgressListener listener) throws Exception {
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
-        downloadRawCdnImage(token, outBytes, outMeta);
+        downloadRawCdnImage(token, outBytes, outMeta, listener);
         byte[] bytes = outBytes[0];
         String contentType = outMeta[0];
         String usedUrl = outMeta[1];
         String[] fmt = detectImageFormat(bytes, contentType);
         String ext = fmt[0];
         String mime = fmt[1];
-        String safeId = token.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (safeId.length() > 80) safeId = safeId.substring(0, 80);
+        String safeId = makeSafeTokenId(token);
         String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
         saveBytesToGallery(ctx, bytes, displayName, mime);
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
             + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
         return displayName;
+    }
+
+    /** 返回 1=已保存，2=相册已存在相同图片故跳过。 */
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate) throws Exception {
+        return downloadAndSaveRawCdnCheckDup(ctx, token, listener, skipDuplicate, null, null);
+    }
+
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate,
+                                             android.net.Uri[] outUri, String[] outMime) throws Exception {
+        String safeId = makeSafeTokenId(token);
+        byte[][] outBytes = new byte[1][];
+        String[] outMeta = new String[2];
+        byte[][] outSha256 = skipDuplicate ? new byte[1][] : null;
+        downloadRawCdnImage(token, outBytes, outMeta, listener,
+            skipDuplicate ? ctx : null, skipDuplicate ? safeId : null, outSha256);
+        String contentType = outMeta[0];
+        String usedUrl = outMeta[1];
+        if (skipDuplicate && "DUP_FAST".equals(contentType)) {
+            XposedBridge.log("[xhs-savefix] batch raw-cdn fast-skipped duplicate (4KB): " + safeId
+                + " from " + usedUrl);
+            return 2;
+        }
+        byte[] bytes = outBytes[0];
+        String[] fmt = detectImageFormat(bytes, contentType);
+        String ext = fmt[0];
+        String mime = fmt[1];
+        String displayName = "XHS_RAW_" + System.currentTimeMillis() + "_" + safeId + ext;
+        if (skipDuplicate && hasDuplicateImageInGallery(ctx, bytes, outSha256 != null ? outSha256[0] : null)) {
+            XposedBridge.log("[xhs-savefix] batch raw-cdn skipped duplicate: " + displayName
+                + " (" + bytes.length + "B)");
+            return 2;
+        }
+        android.net.Uri savedUri = saveBytesToGallery(ctx, bytes, displayName, mime);
+        if (outUri != null && outUri.length > 0) outUri[0] = savedUri;
+        if (outMime != null && outMime.length > 0) outMime[0] = mime;
+        XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
+            + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
+        return 1;
     }
 
     static String extractCdnToken(String fileId, String imageUrl) {
@@ -1851,6 +3625,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta) throws Exception {
+        downloadRawCdnImage(token, outBytes, outMeta, null, null, null, null);
+    }
+
+    static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
+                                    BatchSaveProgress.ProgressListener listener) throws Exception {
+        downloadRawCdnImage(token, outBytes, outMeta, listener, null, null, null);
+    }
+
+    static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
+                                    BatchSaveProgress.ProgressListener listener,
+                                    android.content.Context dupCtx, String safeIdForDup,
+                                    byte[][] outSha256) throws Exception {
         String[] candidates = {
             "https://sns-img-bd.xhscdn.com/" + token,
             "https://ci.xiaohongshu.com/" + token,
@@ -1858,6 +3644,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         Exception lastErr = null;
         for (String urlStr : candidates) {
             java.net.HttpURLConnection conn = null;
+            java.io.InputStream is = null;
+            boolean abortConn = true;
             try {
                 conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
                 conn.setRequestMethod("GET");
@@ -1870,22 +3658,111 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     lastErr = new java.io.IOException("HTTP " + code + " for " + urlStr);
                     continue;
                 }
+                long contentLen = android.os.Build.VERSION.SDK_INT >= 24
+                    ? conn.getContentLengthLong() : conn.getContentLength();
+                if (contentLen > MAX_RAW_IMAGE_BYTES) {
+                    throw new java.io.IOException("image too large (>" + MAX_RAW_IMAGE_BYTES + "B)");
+                }
                 String ct = conn.getContentType();
-                java.io.InputStream is = conn.getInputStream();
-                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
+                is = conn.getInputStream();
+                byte[] buf = new byte[65536];
                 int total = 0;
-                int n;
-                while ((n = is.read(buf)) > 0) {
-                    total += n;
-                    if (total > MAX_RAW_IMAGE_BYTES) {
-                        is.close();
-                        throw new java.io.IOException("image too large (>50MB)");
+                if (listener != null) listener.onProgress(0L, contentLen);
+
+                // 可选 4KB 前缀快速去重预检：复用当前 GET 连接，命中立即中止后续下载
+                byte[] initBuf = null;
+                int initLen = 0;
+                if (dupCtx != null && safeIdForDup != null && contentLen > 0L) {
+                    int want = (int) Math.min(DUP_PREFIX_LEN, contentLen);
+                    initBuf = new byte[want];
+                    while (initLen < want) {
+                        int r = is.read(initBuf, initLen, want - initLen);
+                        if (r <= 0) break;
+                        initLen += r;
                     }
-                    bo.write(buf, 0, n);
+                    total = initLen;
+                    if (initLen < want) {
+                        throw new java.io.IOException("truncated image (" + initLen + "/" + contentLen + "B)");
+                    }
+                    if (hasSaveFixDuplicateByTokenAndPrefix(dupCtx, safeIdForDup, contentLen, initBuf, initLen)) {
+                        outBytes[0] = null;
+                        outMeta[0] = "DUP_FAST";
+                        outMeta[1] = urlStr;
+                        return;
+                    }
+                }
+
+                java.security.MessageDigest md = null;
+                if (outSha256 != null) {
+                    try {
+                        md = java.security.MessageDigest.getInstance("SHA-256");
+                    } catch (Throwable ignored) {}
+                }
+                byte[] data;
+                if (contentLen > 0L && contentLen <= MAX_RAW_IMAGE_BYTES) {
+                    int exactLen = (int) contentLen;
+                    byte[] exact = new byte[exactLen];
+                    if (initLen > 0) {
+                        System.arraycopy(initBuf, 0, exact, 0, Math.min(initLen, exactLen));
+                        if (md != null) md.update(exact, 0, Math.min(initLen, exactLen));
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    int off = Math.min(initLen, exactLen);
+                    while (off < exactLen) {
+                        int r = is.read(exact, off, exactLen - off);
+                        if (r <= 0) break;
+                        if (md != null) md.update(exact, off, r);
+                        off += r;
+                        total = off;
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    int extra = (off == exactLen) ? is.read() : -1;
+                    if (extra < 0) {
+                        if (off == exactLen) {
+                            data = exact;
+                        } else {
+                            throw new java.io.IOException("truncated image (" + off + "/" + exactLen + "B)");
+                        }
+                    } else {
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(exactLen + 65536);
+                        bo.write(exact, 0, off);
+                        bo.write(extra);
+                        if (md != null) md.update((byte) extra);
+                        total = off + 1;
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            total += n;
+                            if (total > MAX_RAW_IMAGE_BYTES) {
+                                throw new java.io.IOException("image too large (>50MB)");
+                            }
+                            bo.write(buf, 0, n);
+                            if (md != null) md.update(buf, 0, n);
+                            if (listener != null) listener.onProgress(total, contentLen);
+                        }
+                        data = bo.toByteArray();
+                    }
+                } else {
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(65536);
+                    if (initLen > 0) {
+                        bo.write(initBuf, 0, initLen);
+                        if (md != null) md.update(initBuf, 0, initLen);
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_RAW_IMAGE_BYTES) {
+                            throw new java.io.IOException("image too large (>50MB)");
+                        }
+                        bo.write(buf, 0, n);
+                        if (md != null) md.update(buf, 0, n);
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    data = bo.toByteArray();
                 }
                 is.close();
-                byte[] data = bo.toByteArray();
+                is = null;
+                abortConn = false;
                 if (data.length < 64) {
                     lastErr = new java.io.IOException("image too small (" + data.length + "B)");
                     continue;
@@ -1893,11 +3770,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 outBytes[0] = data;
                 outMeta[0] = ct == null ? "" : ct;
                 outMeta[1] = urlStr;
+                if (outSha256 != null && md != null) {
+                    outSha256[0] = md.digest();
+                }
                 return;
             } catch (Exception e) {
                 lastErr = e;
+                if (e.getMessage() != null && e.getMessage().startsWith("image too large")) {
+                    break;
+                }
             } finally {
-                if (conn != null) {
+                if (is != null) {
+                    try { is.close(); } catch (Throwable ignored) {}
+                }
+                if (abortConn && conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
             }
@@ -1955,12 +3841,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             android.net.Uri uri = resolver.insert(collection, values);
             if (uri == null) throw new java.io.IOException("MediaStore insert returned null");
+            java.io.OutputStream os = null;
             try {
-                java.io.OutputStream os = resolver.openOutputStream(uri);
+                os = resolver.openOutputStream(uri);
                 if (os == null) throw new java.io.IOException("openOutputStream returned null");
                 os.write(bytes);
                 os.flush();
                 os.close();
+                os = null;
                 values.clear();
                 values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
                 resolver.update(uri, values, null, null);
@@ -1968,15 +3856,30 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             } catch (Exception e) {
                 try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
                 throw e;
+            } finally {
+                if (os != null) {
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
             }
         } else {
             File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DCIM);
             if (!dir.exists()) dir.mkdirs();
             File dst = new File(dir, displayName);
-            FileOutputStream fos = new FileOutputStream(dst);
-            fos.write(bytes);
-            fos.flush();
-            fos.close();
+            FileOutputStream fos = null;
+            boolean writtenOk = false;
+            try {
+                fos = new FileOutputStream(dst);
+                fos.write(bytes);
+                fos.flush();
+                writtenOk = true;
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+                if (!writtenOk) {
+                    LivePhotoMuxer.safeDelete(dst);
+                }
+            }
             android.net.Uri uri = android.net.Uri.fromFile(dst);
             ctx.sendBroadcast(new android.content.Intent(
                 android.content.Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
@@ -2150,18 +4053,45 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookBatchSaveLongPress(final XC_LoadPackage.LoadPackageParam lpparam) {
         final ClassLoader cl = lpparam.classLoader;
 
-        // 1) 追踪当前浏览的 NoteFeed(供分享面板等无直传 NoteFeed 的入口使用)
+        // 1) 追踪当前浏览的 NoteFeed(哨兵动态定位 imageList getter,兼容各版本混淆名偏移)
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.notedetail.NoteFeed", cl, "i0",
-                new XC_MethodHook() {
+            Class<?> nfCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed");
+            Method imgListGetter = null;
+            try {
+                Object probe = nfCls.getDeclaredConstructor().newInstance();
+                List<Object> sentinel = new java.util.ArrayList<>();
+                XposedHelpers.setObjectField(probe, "imageList", sentinel);
+                for (Method m : nfCls.getDeclaredMethods()) {
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    if (m.getParameterTypes().length != 0) continue;
+                    if (m.getReturnType() != List.class) continue;
+                    try {
+                        m.setAccessible(true);
+                        if (m.invoke(probe) == sentinel) {
+                            imgListGetter = m;
+                            break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+            if (imgListGetter == null) {
+                try {
+                    imgListGetter = nfCls.getDeclaredMethod("i0");
+                } catch (NoSuchMethodException ignored) {}
+            }
+            if (imgListGetter != null) {
+                XposedBridge.hookMethod(imgListGetter, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             Object nf = param.thisObject;
                             if (nf == null || nf == getCurrentNoteFeed()) return;
-                            Object list = XposedHelpers.getObjectField(nf, "imageList");
+                            Object list = param.getResult();
                             if (list instanceof List && !((List<?>) list).isEmpty()) {
                                 sCurrentNoteFeed = new java.lang.ref.WeakReference<>(nf);
+                                if (UpdatePrompt.isDisabledBadgeEnabledCached()) {
+                                    recordNoteDownloadState(nf);
+                                }
                                 try {
                                     for (Object bean : (List<?>) list) {
                                         if (bean == null) continue;
@@ -2177,8 +4107,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
+                XposedBridge.log("[xhs-savefix] hooked NoteFeed." + imgListGetter.getName()
+                    + "() (imageList tracker)");
+            } else {
+                XposedBridge.log("[xhs-savefix] NoteFeed imageList getter not found (non-fatal)");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook NoteFeed.i0 failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook NoteFeed imageList tracker failed (non-fatal): " + t);
         }
 
         // 2) 追踪长按/分享底部弹窗,便于长按保存按钮时自动收起原面板
@@ -2190,10 +4125,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         try {
                             Object d = param.thisObject;
                             if (!(d instanceof android.app.Dialog) || (d instanceof android.app.AlertDialog)) return;
-                            String cn = d.getClass().getName();
-                            if (cn.contains("BottomSheet") || cn.contains("Share") || cn.contains("Panel")) {
-                                sLastPanelDialog = new java.lang.ref.WeakReference<>((android.app.Dialog) d);
-                            }
+                            sLastPanelDialog = new java.lang.ref.WeakReference<>((android.app.Dialog) d);
                         } catch (Throwable ignored) {}
                     }
                 });
@@ -2201,10 +4133,46 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook Dialog.show failed (non-fatal): " + t);
         }
 
-        // 3) 长按面板「保存图片」按钮: f0a.g (DownloadLinkerProvider)
+        // 3) 长按面板「保存图片」按钮: 9.61.0 nw9.g / 9.60.1 tu9.g / 9.56.0 f0a.g (DownloadLinkerProvider)
+        String[][] lpCandidates = {
+            {"nw9.g", "rp9.g", "dqe.e", "hb9.l", "qm7.u", "qm7.d"},
+            {"tu9.g", "xn9.g", "rne.e", "n99.l", "dl7.u", "dl7.d"},
+            {"f0a.g", "jt9.g", "gpe.e", "df9.l", "es7.u", "es7.d"},
+        };
+        for (final String[] tg : lpCandidates) {
+            if (tryHookLongPressPanel(cl, tg[0], tg[1], tg[2], "b", tg[3], tg[4], tg[5])) {
+                break;
+            }
+        }
+
+        // 4) 分享面板「保存图片」按钮: 9.61.0 jlc.j.o3 / jlc.r.o3, 9.60.1 fjc.j.j3 / fjc.r.j3, 9.56.0 wlc.j.b3 / wlc.r.b3
+        String[][] shareCandidates = {
+            {"jlc.j", "o3"},
+            {"jlc.r", "o3"},
+            {"fjc.j", "j3"},
+            {"fjc.r", "j3"},
+            {"wlc.j", "b3"},
+            {"wlc.r", "b3"},
+        };
+        int shareHooked = 0;
+        for (final String[] tg : shareCandidates) {
+            if (tryHookSharePanelTarget(cl, tg[0], tg[1])) {
+                shareHooked++;
+                if (shareHooked >= 2) break;
+            }
+        }
+        if (shareHooked > 0) {
+            sHookedSharePanel.set(true);
+        }
+    }
+
+    private boolean tryHookLongPressPanel(final ClassLoader cl, final String clsName,
+                                          String ctor1, String ctor2, final String bMethod,
+                                          String bArg0, String bArg2, String bArg3) {
+        if (sHookedLongPress.get()) return true;
         try {
-            XposedHelpers.findAndHookConstructor("f0a.g", cl,
-                "com.xingin.entities.notedetail.NoteFeed", "jt9.g", "gpe.e",
+            XposedHelpers.findAndHookConstructor(clsName, cl,
+                "com.xingin.entities.notedetail.NoteFeed", ctor1, ctor2,
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
@@ -2215,8 +4183,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
-            XposedHelpers.findAndHookMethod("f0a.g", cl, "b",
-                "df9.l", android.view.ViewGroup.class, "es7.u", "es7.d",
+            XposedHelpers.findAndHookMethod(clsName, cl, bMethod,
+                bArg0, android.view.ViewGroup.class, bArg2, bArg3,
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
@@ -2230,74 +4198,1511 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 attachBatchLongPress((android.view.View) viewObj, nf, cl, false);
                             }
                         } catch (Throwable t) {
-                            XposedBridge.log("[xhs-savefix] f0a.g.b attach err: " + t);
+                            XposedBridge.log("[xhs-savefix] " + clsName + "." + bMethod + " attach err: " + t);
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked f0a.g.b (long-press panel batch save)");
+            sHookedLongPress.set(true);
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + "." + bMethod + " (long-press panel batch save)");
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook f0a.g.b failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook " + clsName + "." + bMethod + " failed (non-fatal): " + t);
+            return false;
         }
+    }
 
-        // 4) 分享面板「保存图片」按钮: wlc.j.b3 / wlc.r.b3
-        for (final String clsName : new String[]{"wlc.j", "wlc.r"}) {
-            try {
-                XposedHelpers.findAndHookMethod(clsName, cl, "b3",
-                    Object.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                if (!(param.thisObject instanceof android.view.View)) return;
-                                android.view.View self = (android.view.View) param.thisObject;
-                                Object item = (param.args != null && param.args.length > 0) ? param.args[0] : null;
-                                String type = safeStrField(item, "a");
-                                String label = safeStrField(item, "c");
-                                boolean isSaveImg = isShareSaveImageItem(type, label);
+    private boolean tryHookSharePanelTarget(final ClassLoader cl, final String clsName, final String mName) {
+        try {
+            XposedHelpers.findAndHookMethod(clsName, cl, mName,
+                Object.class, int.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof android.view.View)) return;
+                            android.view.View self = (android.view.View) param.thisObject;
+                            Object item = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                            String type = safeStrField(item, "a");
+                            String label = safeStrField(item, "c");
+                            boolean isSaveImg = isShareSaveImageItem(type, label);
 
-                                if (isSaveImg) {
-                                    self.setTag(TAG_BATCH_HOOKED, Boolean.TRUE);
-                                    attachBatchLongPress(self, null, cl, true);
-                                } else {
-                                    clearBatchLongPressRecursive(self, 0);
-                                }
-                            } catch (Throwable t) {
-                                XposedBridge.log("[xhs-savefix] " + clsName + ".b3 attach err: " + t);
+                            if (isSaveImg) {
+                                self.setTag(TAG_BATCH_HOOKED, Boolean.TRUE);
+                                attachBatchLongPress(self, null, cl, true);
+                            } else {
+                                clearBatchLongPressRecursive(self, 0);
                             }
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] " + clsName + "." + mName + " attach err: " + t);
                         }
-                    });
-                XposedBridge.log("[xhs-savefix] hooked " + clsName + ".b3 (share panel batch save)");
-            } catch (Throwable t) {
-                XposedBridge.log("[xhs-savefix] hook " + clsName + ".b3 failed (non-fatal): " + t);
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + "." + mName + " (share panel batch save)");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook " + clsName + "." + mName + " failed (non-fatal): " + t);
+            return false;
+        }
+    }
+
+    // ---------- 1.95 发帖时间旁标注「⊘ 作者已关闭下载」 ----------
+
+    private static final String DISABLED_BADGE_FULL_TEXT = "作者已关闭下载";
+    private static final String DISABLED_BADGE_MID_TEXT = "已关闭下载";
+    private static final String DISABLED_BADGE_TEXT = "禁下载";
+
+    private static boolean hasDisabledBadgeText(CharSequence cs) {
+        if (cs == null || cs.length() == 0) return false;
+        if (cs instanceof android.text.Spanned) {
+            ProhibitIconSpan[] spans = ((android.text.Spanned) cs)
+                .getSpans(0, cs.length(), ProhibitIconSpan.class);
+            if (spans != null && spans.length > 0) return true;
+        }
+        String s = cs.toString();
+        return s.contains(DISABLED_BADGE_FULL_TEXT)
+            || s.contains(DISABLED_BADGE_MID_TEXT)
+            || s.contains(DISABLED_BADGE_TEXT);
+    }
+    private static final int BADGE_VIEW_ID = 0x7ACC0041;
+    private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
+    private static final int TAG_LAID_OUT_EXTRA = 0x7ACC0043;
+    private static final int TAG_KITT_TIME_TV = 0x7ACC0044;
+    private static final int TAG_TS_GEN = 0x7ACC0045;
+    private static final int TAG_TS_RENDER_KEY = 0x7ACC0046;
+    private static final int TAG_BADGE_RENDER_KEY = 0x7ACC0047;
+
+    private static boolean isViewAttached(android.view.View v) {
+        if (v == null) return false;
+        return android.os.Build.VERSION.SDK_INT >= 19
+            ? v.isAttachedToWindow() : (v.getWindowToken() != null);
+    }
+    private static final int MAX_DISABLED_RECORDS = 60;
+    private static final int MAX_ACTIVE_KITT_VIEWS = 8;
+    private static final java.util.regex.Pattern P_PUBLISH_TIME = java.util.regex.Pattern.compile(
+        "^(编辑于\\s*)?(\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}日?|\\d{1,2}[-/.月]\\d{1,2}日?|(?:今天|昨天|前天)\\s*\\d{1,2}:\\d{2}|刚刚|\\d+\\s*(?:秒|分钟|小时|天)前)(\\s+\\S+)?$");
+    private static final java.util.regex.Pattern P_HHMM = java.util.regex.Pattern.compile("(\\d{1,2}:\\d{2})");
+    private static final java.util.regex.Pattern P_YMD = java.util.regex.Pattern.compile("(\\d{4})[-/.年](\\d{1,2})[-/.月](\\d{1,2})");
+    private static final java.util.regex.Pattern P_MD = java.util.regex.Pattern.compile("(?<!\\d[-/.])(\\d{1,2})[-/.月](\\d{1,2})");
+
+    private static final class DisabledNoteRecord {
+        final long tSec;
+        final long uSec;
+        final String ip;
+        final boolean disabled;
+
+        DisabledNoteRecord(long tSec, long uSec, String ip, boolean disabled) {
+            this.tSec = tSec;
+            this.uSec = uSec;
+            this.ip = ip == null ? "" : ip.trim();
+            this.disabled = disabled;
+        }
+    }
+
+    private static final class ActiveKittEntry {
+        final java.lang.ref.WeakReference<android.widget.TextView> tvRef;
+        final java.lang.ref.WeakReference<android.view.ViewGroup> parentRef;
+
+        ActiveKittEntry(android.widget.TextView tv, android.view.ViewGroup parent) {
+            this.tvRef = new java.lang.ref.WeakReference<>(tv);
+            this.parentRef = new java.lang.ref.WeakReference<>(parent);
+        }
+    }
+
+    private static final class ActiveTimeSwitchEntry {
+        final java.lang.ref.WeakReference<android.widget.TextView> tvRef;
+        final CharSequence origText;
+        final long j;
+        final long j2;
+        final String ip;
+
+        ActiveTimeSwitchEntry(android.widget.TextView tv, CharSequence origText, long j, long j2, String ip) {
+            this.tvRef = new java.lang.ref.WeakReference<>(tv);
+            this.origText = origText;
+            this.j = j;
+            this.j2 = j2;
+            this.ip = ip == null ? "" : ip;
+        }
+    }
+
+    private static final java.util.List<DisabledNoteRecord> sDisabledRecords =
+        new java.util.ArrayList<>();
+    private static final java.util.List<ActiveKittEntry> sActiveKittViews =
+        new java.util.ArrayList<>();
+    private static final java.util.List<ActiveTimeSwitchEntry> sActiveTimeSwitchViews =
+        new java.util.ArrayList<>();
+    private static final java.util.Map<String, Boolean> sDisabledByTimeKey =
+        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                return size() > 300;
+            }
+        });
+    private static final ThreadLocal<Boolean> sThreadBindDisabled = new ThreadLocal<>();
+
+    private static long parseUnixSeconds(Object v) {
+        if (v == null) return 0L;
+        long val = 0L;
+        if (v instanceof Number) {
+            val = ((Number) v).longValue();
+        } else {
+            String s = String.valueOf(v).trim();
+            if (s.isEmpty()) return 0L;
+            try {
+                val = Long.parseLong(s);
+            } catch (Throwable ignored) {
+                return 0L;
+            }
+        }
+        if (val <= 0L) return 0L;
+        return val > 100000000000L ? (val / 1000L) : val;
+    }
+
+    private static void putTimeState(long tSec, long uSec, String ip, boolean disabled) {
+        putTimeState(tSec, uSec, ip, disabled, true);
+    }
+
+    private static boolean putTimeState(long tSec, long uSec, String ip, boolean disabled, boolean notifyUi) {
+        if (tSec <= 0L && uSec <= 0L) return false;
+        String ipNorm = ip == null ? "" : ip.trim();
+        Boolean flag = Boolean.valueOf(disabled);
+        boolean changed = false;
+        if (tSec > 0L) {
+            if (!flag.equals(sDisabledByTimeKey.put("ti:" + tSec + "|" + ipNorm, flag))) changed = true;
+            if (!flag.equals(sDisabledByTimeKey.put("t:" + tSec, flag))) changed = true;
+        }
+        if (uSec > 0L) {
+            if (!flag.equals(sDisabledByTimeKey.put("ui:" + uSec + "|" + ipNorm, flag))) changed = true;
+            if (!flag.equals(sDisabledByTimeKey.put("u:" + uSec, flag))) changed = true;
+        }
+        synchronized (sDisabledRecords) {
+            for (int i = sDisabledRecords.size() - 1; i >= 0; i--) {
+                DisabledNoteRecord old = sDisabledRecords.get(i);
+                if (old.tSec == tSec && old.uSec == uSec && old.ip.equals(ipNorm)) {
+                    if (old.disabled == disabled) {
+                        break;
+                    }
+                    sDisabledRecords.remove(i);
+                    sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
+                    changed = true;
+                    break;
+                }
+                if (i == 0) {
+                    if (sDisabledRecords.size() >= MAX_DISABLED_RECORDS) {
+                        sDisabledRecords.remove(0);
+                    }
+                    sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
+                }
+            }
+            if (sDisabledRecords.isEmpty()) {
+                sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
+            }
+        }
+        if (!notifyUi || !changed) return changed;
+        refreshActiveDisabledBadges();
+        return true;
+    }
+
+    private static void registerActiveTimeSwitchView(android.widget.TextView tv, CharSequence origText,
+                                                     long j, long j2, String ip) {
+        if (tv == null || origText == null) return;
+        synchronized (sActiveTimeSwitchViews) {
+            for (int i = sActiveTimeSwitchViews.size() - 1; i >= 0; i--) {
+                android.widget.TextView oldTv = sActiveTimeSwitchViews.get(i).tvRef.get();
+                if (oldTv == null || oldTv == tv) {
+                    sActiveTimeSwitchViews.remove(i);
+                }
+            }
+            sActiveTimeSwitchViews.add(new ActiveTimeSwitchEntry(tv, origText, j, j2, ip));
+            while (sActiveTimeSwitchViews.size() > MAX_ACTIVE_KITT_VIEWS) {
+                sActiveTimeSwitchViews.remove(0);
             }
         }
     }
 
-    private void maybeCapture(Object request, Object response) throws Throwable {
-        if (isOff()) return;
+    private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
+                                             final long j, final long j2, final String ip) {
+        Object tag = tv == null ? null : tv.getTag(TAG_TS_GEN);
+        int gen = (tag instanceof Integer) ? ((Integer) tag).intValue() : 0;
+        applyTimeSwitchBadge(tv, origText, j, j2, ip, gen, false);
+    }
 
-        Object httpUrl = XposedHelpers.callMethod(request, "url");
-        String url = String.valueOf(httpUrl);
+    private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
+                                             final long j, final long j2, final String ip,
+                                             final int expectedGen, boolean retried) {
+        if (tv == null || origText == null || origText.length() == 0) return;
+        boolean show = UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())
+            && lookupDownloadDisabled(j, j2, ip);
+        if (!show) {
+            tv.setTag(TAG_TS_RENDER_KEY, null);
+            CharSequence cur = tv.getText();
+            if (hasDisabledBadgeText(cur)) {
+                tv.setText(origText);
+            }
+            return;
+        }
+        final String origStr = origText.toString();
+        if (hasDisabledBadgeText(origText)) return;
+        String sep = origStr.endsWith(" ") ? " " : "  ";
+        int availHostW = tv.getWidth();
+        android.view.ViewGroup.LayoutParams lp = tv.getLayoutParams();
+        if (lp != null && lp.width == android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                && tv.getParent() instanceof android.view.View) {
+            android.view.View parent = (android.view.View) tv.getParent();
+            if (parent.getWidth() > 0) {
+                int rightMargin = (lp instanceof android.view.ViewGroup.MarginLayoutParams)
+                    ? ((android.view.ViewGroup.MarginLayoutParams) lp).rightMargin : 0;
+                availHostW = parent.getWidth() - parent.getPaddingRight() - tv.getLeft() - rightMargin;
+                int maxW = tv.getMaxWidth();
+                if (maxW > 0 && maxW < Integer.MAX_VALUE && maxW < availHostW) {
+                    availHostW = maxW;
+                }
+            }
+        }
+        if (availHostW <= 0 && !retried) {
+            tv.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (!isViewAttached(tv)) return;
+                        if (!Integer.valueOf(expectedGen).equals(tv.getTag(TAG_TS_GEN))) return;
+                        CharSequence cur = tv.getText();
+                        if (cur != null && cur.toString().startsWith(origStr)) {
+                            applyTimeSwitchBadge(tv, origText, j, j2, ip, expectedGen, true);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+        String chosen = DISABLED_BADGE_FULL_TEXT;
+        boolean withText = true;
+        if (availHostW > 0) {
+            android.graphics.Paint p = tv.getPaint();
+            float baseW = p.measureText(origStr + sep) + tv.getPaddingLeft() + tv.getPaddingRight();
+            float ts = tv.getTextSize();
+            float iconW = ts * 1.12f;
+            float avail = availHostW - baseW;
+            if (avail >= iconW + p.measureText(DISABLED_BADGE_FULL_TEXT)) {
+                chosen = DISABLED_BADGE_FULL_TEXT;
+            } else if (avail >= iconW + p.measureText(DISABLED_BADGE_MID_TEXT)) {
+                chosen = DISABLED_BADGE_MID_TEXT;
+            } else if (avail >= iconW + p.measureText(DISABLED_BADGE_TEXT)) {
+                chosen = DISABLED_BADGE_TEXT;
+            } else {
+                withText = false;
+            }
+        }
+        String renderKey = origStr + "|" + withText + "|" + (withText ? chosen : "");
+        if (renderKey.equals(tv.getTag(TAG_TS_RENDER_KEY)) && hasDisabledBadgeText(tv.getText())) {
+            return;
+        }
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(origText);
+        sb.append(sep);
+        int iconStart = sb.length();
+        sb.append("\uFFFC");
+        sb.setSpan(new ProhibitIconSpan(withText), iconStart, iconStart + 1,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (withText) {
+            sb.append(chosen);
+        }
+        tv.setTag(TAG_TS_RENDER_KEY, renderKey);
+        tv.setText(sb);
+    }
 
+    static void refreshActiveDisabledBadges() {
+        final java.util.List<ActiveKittEntry> kittSnapshot;
+        synchronized (sActiveKittViews) {
+            for (int i = sActiveKittViews.size() - 1; i >= 0; i--) {
+                ActiveKittEntry e = sActiveKittViews.get(i);
+                android.widget.TextView t = e.tvRef.get();
+                if (t == null || e.parentRef.get() == null) {
+                    sActiveKittViews.remove(i);
+                }
+            }
+            kittSnapshot = new java.util.ArrayList<>(sActiveKittViews);
+        }
+        final java.util.List<ActiveTimeSwitchEntry> tsSnapshot;
+        synchronized (sActiveTimeSwitchViews) {
+            for (int i = sActiveTimeSwitchViews.size() - 1; i >= 0; i--) {
+                if (sActiveTimeSwitchViews.get(i).tvRef.get() == null) {
+                    sActiveTimeSwitchViews.remove(i);
+                }
+            }
+            tsSnapshot = new java.util.ArrayList<>(sActiveTimeSwitchViews);
+        }
+        if (kittSnapshot.isEmpty() && tsSnapshot.isEmpty()) return;
+        BatchSaveProgress.runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < kittSnapshot.size(); i++) {
+                    ActiveKittEntry e = kittSnapshot.get(i);
+                    android.widget.TextView tv = e.tvRef.get();
+                    android.view.ViewGroup parent = e.parentRef.get();
+                    if (tv != null && parent != null && isViewAttached(tv)) {
+                        try {
+                            updateKittDisabledBadge(tv, parent, 0);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                for (int i = 0; i < tsSnapshot.size(); i++) {
+                    ActiveTimeSwitchEntry e = tsSnapshot.get(i);
+                    android.widget.TextView tv = e.tvRef.get();
+                    if (tv != null && isViewAttached(tv)) {
+                        CharSequence cur = tv.getText();
+                        String origStr = e.origText == null ? "" : e.origText.toString();
+                        if (cur != null && !origStr.isEmpty() && cur.toString().startsWith(origStr)) {
+                            try {
+                                applyTimeSwitchBadge(tv, e.origText, e.j, e.j2, e.ip);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static void registerActiveKittView(android.widget.TextView tv, android.view.ViewGroup parent) {
+        if (tv == null || parent == null) return;
+        synchronized (sActiveKittViews) {
+            for (int i = sActiveKittViews.size() - 1; i >= 0; i--) {
+                ActiveKittEntry e = sActiveKittViews.get(i);
+                android.widget.TextView oldTv = e.tvRef.get();
+                android.view.ViewGroup oldP = e.parentRef.get();
+                if (oldTv == null || oldP == null || oldTv == tv) {
+                    sActiveKittViews.remove(i);
+                }
+            }
+            sActiveKittViews.add(new ActiveKittEntry(tv, parent));
+            while (sActiveKittViews.size() > MAX_ACTIVE_KITT_VIEWS) {
+                sActiveKittViews.remove(0);
+            }
+        }
+    }
+
+    private static boolean isPublishTimeText(String txt) {
+        if (txt == null || txt.isEmpty() || txt.length() > 36) return false;
+        return P_PUBLISH_TIME.matcher(txt).matches();
+    }
+
+    private static String normalizeIp(String ip) {
+        if (ip == null) return "";
+        String s = ip.trim();
+        if (s.startsWith("IP属地：")) s = s.substring(5).trim();
+        if (s.startsWith("IP属地:")) s = s.substring(5).trim();
+        return s;
+    }
+
+    private static boolean ipMatches(String uiIp, String recIp) {
+        String a = normalizeIp(uiIp);
+        String b = normalizeIp(recIp);
+        if (a.isEmpty() || b.isEmpty()) return true;
+        if (a.equals(b)) return true;
+        if (a.length() >= 2 && b.length() >= 2 && (a.endsWith(b) || b.endsWith(a))) {
+            return true;
+        }
+        return false;
+    }
+
+    private static final java.util.regex.Pattern P_REL_NUM = java.util.regex.Pattern.compile("(\\d+)");
+    private static final ThreadLocal<java.util.Calendar> TL_CAL = new ThreadLocal<java.util.Calendar>() {
+        @Override protected java.util.Calendar initialValue() {
+            return java.util.Calendar.getInstance(java.util.Locale.CHINA);
+        }
+    };
+
+    private static boolean epochMatchesYmd(long sec, int y, int m, int d) {
+        if (sec <= 0L) return false;
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return cal.get(java.util.Calendar.YEAR) == y
+            && (cal.get(java.util.Calendar.MONTH) + 1) == m
+            && cal.get(java.util.Calendar.DAY_OF_MONTH) == d;
+    }
+
+    private static boolean epochMatchesMd(long sec, int m, int d) {
+        if (sec <= 0L) return false;
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return (cal.get(java.util.Calendar.MONTH) + 1) == m
+            && cal.get(java.util.Calendar.DAY_OF_MONTH) == d;
+    }
+
+    private static boolean epochMatchesHm(long sec, int hh, int mm) {
+        if (sec <= 0L) return false;
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return cal.get(java.util.Calendar.HOUR_OF_DAY) == hh
+            && cal.get(java.util.Calendar.MINUTE) == mm;
+    }
+
+    private static boolean matchesTimeAndIp(DisabledNoteRecord rec, String timeText, String ipText) {
+        if (rec == null) return false;
+        if (!ipMatches(ipText, rec.ip)) {
+            return false;
+        }
+        // 1) 完整年月日优先（避免 "2025-10-01" 被误识别为 MM-dd）
+        java.util.regex.Matcher ymd = P_YMD.matcher(timeText);
+        if (ymd.find()) {
+            try {
+                int y = Integer.parseInt(ymd.group(1));
+                int m = Integer.parseInt(ymd.group(2));
+                int d = Integer.parseInt(ymd.group(3));
+                return epochMatchesYmd(rec.tSec, y, m, d) || epochMatchesYmd(rec.uSec, y, m, d);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        // 2) 月-日 / M月d日
+        java.util.regex.Matcher md = P_MD.matcher(timeText);
+        if (md.find()) {
+            try {
+                int m = Integer.parseInt(md.group(1));
+                int d = Integer.parseInt(md.group(2));
+                if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                    return epochMatchesMd(rec.tSec, m, d) || epochMatchesMd(rec.uSec, m, d);
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        // 3) 时:分（今天/昨天/前天 HH:mm）
+        java.util.regex.Matcher hm = P_HHMM.matcher(timeText);
+        if (hm.find()) {
+            try {
+                String target = hm.group(1);
+                int colon = target.indexOf(':');
+                if (colon > 0) {
+                    int hh = Integer.parseInt(target.substring(0, colon));
+                    int mm = Integer.parseInt(target.substring(colon + 1));
+                    return epochMatchesHm(rec.tSec, hh, mm) || epochMatchesHm(rec.uSec, hh, mm);
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        // 4) 相对时间（按具体单位限制容差，避免 "2分钟前" 误匹配两天前记录）
+        if (timeText.contains("刚刚") || timeText.contains("秒前") || timeText.contains("分钟前")
+                || timeText.contains("小时前") || timeText.contains("天前")) {
+            long nowSec = System.currentTimeMillis() / 1000L;
+            long maxDiff;
+            if (timeText.contains("刚刚") || timeText.contains("秒前")) {
+                maxDiff = 900L;
+            } else {
+                long n = 1L;
+                java.util.regex.Matcher num = P_REL_NUM.matcher(timeText);
+                if (num.find()) {
+                    try { n = Math.max(1L, Long.parseLong(num.group(1))); } catch (Throwable ignored) {}
+                }
+                if (timeText.contains("分钟前")) {
+                    maxDiff = Math.min(10800L, n * 60L + 3600L);
+                } else if (timeText.contains("小时前")) {
+                    maxDiff = Math.min(129600L, n * 3600L + 7200L);
+                } else {
+                    maxDiff = (n + 2L) * 86400L;
+                }
+            }
+            return (rec.tSec > 0L && Math.abs(nowSec - rec.tSec) <= maxDiff)
+                || (rec.uSec > 0L && Math.abs(nowSec - rec.uSec) <= maxDiff);
+        }
+        return false;
+    }
+
+    private static boolean lookupKittDownloadDisabled(String timeText, String ipText) {
+        synchronized (sDisabledRecords) {
+            for (int i = sDisabledRecords.size() - 1; i >= 0; i--) {
+                DisabledNoteRecord rec = sDisabledRecords.get(i);
+                if (matchesTimeAndIp(rec, timeText, ipText)) {
+                    return rec.disabled;
+                }
+            }
+        }
+        Object nf = getCurrentNoteFeed();
+        if (nf != null && isAuthorDownloadDisabled(nf)) {
+            long nfT = 0L;
+            long nfU = 0L;
+            try {
+                Object v = XposedHelpers.getObjectField(nf, "time");
+                if (v instanceof Number) {
+                    long raw = ((Number) v).longValue();
+                    nfT = raw > 100000000000L ? (raw / 1000L) : raw;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                Object v = XposedHelpers.getObjectField(nf, "lastUpdateTime");
+                if (v instanceof Number) {
+                    long raw = ((Number) v).longValue();
+                    nfU = raw > 100000000000L ? (raw / 1000L) : raw;
+                }
+            } catch (Throwable ignored) {}
+            String nfIp = safeStrField(nf, "ipLocation");
+            DisabledNoteRecord nfRec = new DisabledNoteRecord(nfT, nfU, nfIp == null ? "" : nfIp.trim(), true);
+            if (matchesTimeAndIp(nfRec, timeText, ipText)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void collectVisibleTextSiblings(android.view.View v, android.widget.TextView skipTv,
+                                                   java.util.List<android.widget.TextView> out) {
+        if (v == null || v.getVisibility() != android.view.View.VISIBLE) return;
+        if (v instanceof android.widget.TextView) {
+            if (v != skipTv) {
+                CharSequence cs = ((android.widget.TextView) v).getText();
+                if (cs != null && cs.toString().trim().length() > 0) {
+                    out.add((android.widget.TextView) v);
+                }
+            }
+            return;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectVisibleTextSiblings(vg.getChildAt(i), skipTv, out);
+            }
+        }
+    }
+
+    private static int[] relativeOffset(android.view.View child, android.view.View ancestor) {
+        int ox = 0;
+        int oy = 0;
+        android.view.View cur = child;
+        while (cur != null) {
+            if (cur == ancestor) return new int[]{ox, oy};
+            ox += cur.getLeft();
+            oy += cur.getTop();
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        }
+        return null;
+    }
+
+    private static android.view.View findKittChild(android.view.ViewGroup containerParent) {
+        for (int i = 0; i < containerParent.getChildCount(); i++) {
+            android.view.View c = containerParent.getChildAt(i);
+            if (c != null && "com.xingin.android.xycanvas.kitt.DslKittContainer".equals(c.getClass().getName())) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static int getOrigKittTopMargin(android.view.View kittView) {
+        if (kittView == null) return 0;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer) {
+            return ((Integer) orig).intValue();
+        }
+        android.view.ViewGroup.LayoutParams lp = kittView.getLayoutParams();
+        return (lp instanceof android.view.ViewGroup.MarginLayoutParams)
+            ? ((android.view.ViewGroup.MarginLayoutParams) lp).topMargin : 0;
+    }
+
+    private static void restoreKittTopMargin(android.view.View kittView) {
+        if (kittView == null) return;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer && kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
+            android.view.ViewGroup.MarginLayoutParams lp =
+                (android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams();
+            int target = ((Integer) orig).intValue();
+            if (lp.topMargin != target) {
+                int pendingExtra = Math.max(0, lp.topMargin - target);
+                kittView.setTag(TAG_LAID_OUT_EXTRA, pendingExtra > 0 ? Integer.valueOf(pendingExtra) : null);
+                lp.topMargin = target;
+                kittView.setLayoutParams(lp);
+            } else {
+                kittView.setTag(TAG_LAID_OUT_EXTRA, null);
+            }
+            kittView.setTag(TAG_ORIG_KITT_TOP_MARGIN, null);
+        } else {
+            kittView.setTag(TAG_LAID_OUT_EXTRA, null);
+        }
+    }
+
+    private static void setKittExtraTopMargin(android.view.View kittView, int extraPx) {
+        if (kittView == null || !(kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams)) {
+            return;
+        }
+        android.view.ViewGroup.MarginLayoutParams lp =
+            (android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams();
+        int baseTop;
+        Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
+        if (orig instanceof Integer) {
+            baseTop = ((Integer) orig).intValue();
+        } else {
+            baseTop = lp.topMargin;
+            kittView.setTag(TAG_ORIG_KITT_TOP_MARGIN, Integer.valueOf(baseTop));
+        }
+        int target = baseTop + Math.max(0, extraPx);
+        if (lp.topMargin != target) {
+            lp.topMargin = target;
+            kittView.setLayoutParams(lp);
+        }
+    }
+
+    private static int findDislikeLeft(android.view.View v, android.view.ViewGroup containerParent, int fallback) {
+        if (v == null || v.getVisibility() != android.view.View.VISIBLE) return fallback;
+        if (v instanceof android.widget.TextView) {
+            CharSequence cs = ((android.widget.TextView) v).getText();
+            if (cs != null && cs.toString().contains("不喜欢")) {
+                // 使用外层胶囊容器的左边缘（而非内部 TextView），避免与「不喜欢」边框重叠
+                android.view.View target = (v.getParent() instanceof android.view.View
+                    && v.getParent() != containerParent) ? (android.view.View) v.getParent() : v;
+                int[] off = relativeOffset(target, containerParent);
+                if (off != null && off[0] > 0) {
+                    return Math.min(fallback, off[0]);
+                }
+            }
+            return fallback;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                fallback = findDislikeLeft(vg.getChildAt(i), containerParent, fallback);
+            }
+        }
+        return fallback;
+    }
+
+    private static void updateKittDisabledBadge(final android.widget.TextView timeTv,
+                                                final android.view.ViewGroup containerParent,
+                                                final int retryCount) {
+        if (timeTv == null || containerParent == null) return;
+        String timeText = timeTv.getText() == null ? "" : timeTv.getText().toString().trim();
+        if (!isPublishTimeText(timeText)) return;
+
+        // 收集同一行所有可见 TextView 与最右侧元素（向上最多查 2 层到 DslKittContainer 下方，
+        // 以涵盖「ⓘ 内容为自主拍摄」「已声明原创 >」等同级兄弟容器，同时避开右侧「不喜欢」胶囊）
+        java.util.List<android.widget.TextView> siblings = new java.util.ArrayList<>();
+        android.view.ViewGroup scanRoot = (timeTv.getParent() instanceof android.view.ViewGroup)
+            ? (android.view.ViewGroup) timeTv.getParent() : null;
+        if (scanRoot != null && scanRoot.getParent() instanceof android.view.ViewGroup) {
+            android.view.ViewGroup up = (android.view.ViewGroup) scanRoot.getParent();
+            String un = up.getClass().getName();
+            if (!"com.xingin.android.xycanvas.kitt.DslKittContainer".equals(un) && up != containerParent) {
+                scanRoot = up;
+            }
+        }
+        int parentW = containerParent.getWidth();
+        int dislikeBoundaryX = parentW > 0 ? (parentW - BatchImagePicker.dp(timeTv.getContext(), 92)) : Integer.MAX_VALUE;
+        int dislikeLeft = findDislikeLeft(containerParent, containerParent,
+            parentW > 0 ? (parentW - BatchImagePicker.dp(timeTv.getContext(), 84)) : Integer.MAX_VALUE);
+        if (scanRoot != null) {
+            collectVisibleTextSiblings(scanRoot, timeTv, siblings);
+        }
+        android.widget.TextView ipTv = null;
+        android.view.View rightmostView = timeTv;
+        int[] timeOff = relativeOffset(timeTv, containerParent);
+        int leftmostX = (timeOff != null) ? timeOff[0] : 0;
+        int rightmostRight = (timeOff != null) ? (timeOff[0] + timeTv.getWidth()) : -1;
+        int timeCenterY = (timeOff != null) ? (timeOff[1] + timeTv.getHeight() / 2) : -1;
+        for (int i = 0; i < siblings.size(); i++) {
+            android.widget.TextView s = siblings.get(i);
+            String st = s.getText().toString().trim();
+            if (st.contains("不喜欢")) continue;
+            int[] so = relativeOffset(s, containerParent);
+            if (so == null || so[0] >= dislikeBoundaryX) continue;
+            // 仅考虑与发帖时间处于同一水平行的元素
+            if (timeCenterY >= 0 && Math.abs((so[1] + s.getHeight() / 2) - timeCenterY) > BatchImagePicker.dp(timeTv.getContext(), 16)) {
+                continue;
+            }
+            if (so[0] < leftmostX) {
+                leftmostX = so[0];
+            }
+            // IP 必在时间文本右侧，排除左侧独立的「编辑于」前缀与声明标签
+            if (ipTv == null && (timeOff == null || so[0] >= timeOff[0])
+                    && !st.contains("原创") && !st.contains("拍摄")
+                    && !st.contains("AI") && !st.contains("编辑")) {
+                ipTv = s;
+            }
+            int r = so[0] + s.getWidth();
+            if (r > rightmostRight) {
+                rightmostRight = r;
+                rightmostView = s;
+            }
+        }
+        // 检查最右侧非文字元素（如「已声明原创」右侧小箭头）
+        if (scanRoot != null && rightmostView != timeTv && rightmostView.getParent() instanceof android.view.ViewGroup) {
+            android.view.ViewGroup rightGroup = (android.view.ViewGroup) rightmostView.getParent();
+            for (int i = 0; i < rightGroup.getChildCount(); i++) {
+                android.view.View c = rightGroup.getChildAt(i);
+                if (c == null || c.getVisibility() != android.view.View.VISIBLE) continue;
+                int[] co = relativeOffset(c, containerParent);
+                if (co == null || co[0] >= dislikeBoundaryX) continue;
+                int r = co[0] + c.getWidth();
+                if (r > rightmostRight) {
+                    rightmostRight = r;
+                    rightmostView = c;
+                }
+            }
+        }
+
+        android.view.View kittView = findKittChild(containerParent);
+        String ipText = ipTv == null ? "" : ipTv.getText().toString().trim();
+        if (ipText.isEmpty()) {
+            java.util.regex.Matcher pm = P_PUBLISH_TIME.matcher(timeText);
+            if (pm.matches() && pm.group(3) != null) {
+                ipText = pm.group(3).trim();
+            }
+        }
+        boolean featureOn = UpdatePrompt.isDisabledBadgeEnabled(timeTv.getContext());
+        boolean disabled = featureOn && lookupKittDownloadDisabled(timeText, ipText);
+        android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
+        if (!disabled) {
+            if (existing != null) existing.setVisibility(android.view.View.GONE);
+            restoreKittTopMargin(kittView);
+            return;
+        }
+
+        if (timeTv.getWidth() == 0 || timeTv.isLayoutRequested()) {
+            if (retryCount < 2) {
+                timeTv.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (!isViewAttached(timeTv)) return;
+                            updateKittDisabledBadge(timeTv, containerParent, retryCount + 1);
+                        } catch (Throwable ignored) {}
+                    }
+                }, retryCount == 0 ? 100L : 250L);
+                return;
+            }
+            if (timeTv.getWidth() == 0) return;
+        }
+
+        if (timeOff == null) return;
+        int[] rightOff = relativeOffset(rightmostView, containerParent);
+        if (rightOff == null) {
+            rightOff = timeOff;
+            rightmostView = timeTv;
+        }
+        int extraTop = 0;
+        if (kittView != null) {
+            if (!kittView.isLayoutRequested()) {
+                int curTopMargin = (kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams)
+                    ? ((android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams()).topMargin : 0;
+                extraTop = Math.max(0, curTopMargin - getOrigKittTopMargin(kittView));
+                kittView.setTag(TAG_LAID_OUT_EXTRA, Integer.valueOf(extraTop));
+            } else {
+                Object laid = kittView.getTag(TAG_LAID_OUT_EXTRA);
+                if (laid instanceof Integer) {
+                    extraTop = Math.max(0, ((Integer) laid).intValue());
+                }
+            }
+        }
+        int baseTimeTop = Math.max(0, timeOff[1] - extraTop);
+
+        android.content.Context ctx = timeTv.getContext();
+        android.widget.TextView badge;
+        if (existing instanceof android.widget.TextView) {
+            badge = (android.widget.TextView) existing;
+        } else {
+            badge = new android.widget.TextView(ctx);
+            badge.setId(BADGE_VIEW_ID);
+            containerParent.addView(badge);
+        }
+        containerParent.setClipChildren(false);
+        containerParent.setClipToPadding(false);
+
+        badge.setTypeface(timeTv.getTypeface());
+        badge.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, timeTv.getTextSize());
+        badge.setTextColor(timeTv.getTextColors());
+        badge.setPaintFlags(timeTv.getPaintFlags());
+        badge.setIncludeFontPadding(timeTv.getIncludeFontPadding());
+        badge.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        badge.setSingleLine(true);
+        badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
+
+        float ts = timeTv.getTextSize();
+        int padBuf = BatchImagePicker.dp(ctx, 2);
+        int fullNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_FULL_TEXT)) + padBuf;
+        int midNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_MID_TEXT)) + padBuf;
+        int shortNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_TEXT)) + padBuf;
+        int iconNeed = Math.round(ts * 0.92f) + padBuf;
+
+        int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 6);
+        int tightInlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 4);
+        int rightReserve = BatchImagePicker.dp(ctx, 4);
+        int fullAvail = (dislikeLeft < Integer.MAX_VALUE)
+            ? (dislikeLeft - inlineLeft - rightReserve)
+            : BatchImagePicker.dp(ctx, 180);
+        int iconAvail = (dislikeLeft < Integer.MAX_VALUE)
+            ? (dislikeLeft - tightInlineLeft - rightReserve)
+            : BatchImagePicker.dp(ctx, 180);
+        int lineH = timeTv.getHeight() > 0 ? timeTv.getHeight() : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+        int leftMargin;
+        int topMargin;
+        int maxW;
+        if (fullAvail >= fullNeed) {
+            // 第1档：同行完整显示「⊘作者已关闭下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_FULL_TEXT);
+            leftMargin = inlineLeft;
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (fullAvail >= midNeed) {
+            // 第2档：同行降级显示「⊘已关闭下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_MID_TEXT);
+            leftMargin = inlineLeft;
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (fullAvail >= shortNeed) {
+            // 第3档：同行降级显示「⊘禁下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_TEXT);
+            leftMargin = inlineLeft;
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (iconAvail >= iconNeed) {
+            // 第4档：同行空间极窄时缩减为仅「⊘」图标，绝不换行
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(false), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            leftMargin = tightInlineLeft;
+            topMargin = baseTimeTop;
+            maxW = iconAvail;
+            restoreKittTopMargin(kittView);
+        } else {
+            // 第5档：极端双标签占满整行时，将原时间行下移，把完整「⊘作者已关闭下载」放在时间行上方（对齐整行最左边缘）
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_FULL_TEXT);
+            leftMargin = leftmostX;
+            topMargin = baseTimeTop;
+            int rowH = timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18);
+            maxW = parentW > 0 ? Math.max(BatchImagePicker.dp(ctx, 100), parentW - leftMargin - BatchImagePicker.dp(ctx, 16))
+                : BatchImagePicker.dp(ctx, 200);
+            setKittExtraTopMargin(kittView, rowH + BatchImagePicker.dp(ctx, 4));
+        }
+        String badgeRenderKey = sb.toString() + ":" + maxW + ":" + timeTv.getCurrentTextColor();
+        if (!badgeRenderKey.equals(badge.getTag(TAG_BADGE_RENDER_KEY))) {
+            badge.setTag(TAG_BADGE_RENDER_KEY, badgeRenderKey);
+            badge.setText(sb);
+        }
+
+        android.view.ViewGroup.LayoutParams curLp = badge.getLayoutParams();
+        boolean lpChanged = !(curLp instanceof android.widget.FrameLayout.LayoutParams)
+            || ((android.widget.FrameLayout.LayoutParams) curLp).leftMargin != leftMargin
+            || ((android.widget.FrameLayout.LayoutParams) curLp).topMargin != topMargin
+            || curLp.height != lineH;
+        if (lpChanged) {
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lineH,
+                android.view.Gravity.TOP | android.view.Gravity.START);
+            lp.leftMargin = leftMargin;
+            lp.topMargin = topMargin;
+            badge.setLayoutParams(lp);
+        }
+        badge.setMaxWidth(maxW);
+        if (badge.getVisibility() != android.view.View.VISIBLE) {
+            badge.setVisibility(android.view.View.VISIBLE);
+        }
+        if (containerParent.getChildCount() > 0
+                && containerParent.getChildAt(containerParent.getChildCount() - 1) != badge) {
+            badge.bringToFront();
+        }
+    }
+
+    private static boolean lookupDownloadDisabled(long j, long j2, String ip) {
+        Boolean threadFlag = sThreadBindDisabled.get();
+        if (threadFlag != null) return threadFlag.booleanValue();
+        String ipNorm = ip == null ? "" : ip.trim();
+        long s1 = j > 100000000000L ? (j / 1000L) : j;
+        long s2 = j2 > 100000000000L ? (j2 / 1000L) : j2;
+        String[] keys = new String[]{
+            s1 > 0L ? ("ti:" + s1 + "|" + ipNorm) : null,
+            s2 > 0L ? ("ui:" + s2 + "|" + ipNorm) : null,
+            (s1 > 0L && s2 == 0L) ? ("ui:" + s1 + "|" + ipNorm) : null,
+            s1 > 0L ? ("t:" + s1) : null,
+            s2 > 0L ? ("u:" + s2) : null,
+            (s1 > 0L && s2 == 0L) ? ("u:" + s1) : null,
+        };
+        for (String k : keys) {
+            if (k == null) continue;
+            Boolean v = sDisabledByTimeKey.get(k);
+            if (v != null) return v.booleanValue();
+        }
+        return false;
+    }
+
+    private static boolean readBoolField(Object obj, String fieldName) {
+        if (obj == null) return false;
+        try {
+            Object v = XposedHelpers.getObjectField(obj, fieldName);
+            return Boolean.TRUE.equals(v);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isAuthorDownloadDisabled(Object noteFeed) {
+        if (noteFeed == null) return false;
+        try {
+            Object cfg = XposedHelpers.getObjectField(noteFeed, "mediaSaveConfig");
+            if (cfg != null && readBoolField(cfg, "disableSaveMedia")) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object switches = XposedHelpers.getObjectField(noteFeed, "functionSwitch");
+            if (switches instanceof List) {
+                for (Object item : (List<?>) switches) {
+                    if (item == null) continue;
+                    String type = safeStrField(item, "type");
+                    if ("image_download".equals(type) || "video_download".equals(type)) {
+                        Object en = XposedHelpers.getObjectField(item, "enable");
+                        if (Boolean.FALSE.equals(en)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object shareInfo = XposedHelpers.getObjectField(noteFeed, "shareInfo");
+            if (shareInfo != null) {
+                Object entries = XposedHelpers.getObjectField(shareInfo, "functionEntries");
+                if (entries instanceof List) {
+                    for (Object item : (List<?>) entries) {
+                        if (item == null) continue;
+                        String type = safeStrField(item, "type");
+                        if ("image_download".equals(type) || "video_download".equals(type)) {
+                            if (readBoolField(item, "disable")) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static void recordNoteDownloadState(Object noteFeed) {
+        if (noteFeed == null) return;
+        try {
+            boolean disabled = isAuthorDownloadDisabled(noteFeed);
+            long tSec = 0L;
+            long uSec = 0L;
+            try { tSec = parseUnixSeconds(XposedHelpers.getObjectField(noteFeed, "time")); } catch (Throwable ignored) {}
+            try { uSec = parseUnixSeconds(XposedHelpers.getObjectField(noteFeed, "lastUpdateTime")); } catch (Throwable ignored) {}
+            if (tSec <= 0L || uSec <= 0L) {
+                try {
+                    Object nt = XposedHelpers.getObjectField(noteFeed, "noteTime");
+                    if (nt != null) {
+                        if (tSec <= 0L) tSec = parseUnixSeconds(XposedHelpers.getObjectField(nt, "createTime"));
+                        if (uSec <= 0L) uSec = parseUnixSeconds(XposedHelpers.getObjectField(nt, "updateTime"));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            String ip = safeStrField(noteFeed, "ipLocation");
+            putTimeState(tSec, uSec, ip, disabled);
+            if (disabled) {
+                String nid = safeStrField(noteFeed, "id");
+                XposedBridge.log("[xhs-savefix] note download disabled detected: id=" + nid
+                    + " t=" + tSec + " u=" + uSec + " ip=" + (ip == null ? "" : ip));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static void recordDisabledFromApiJson(String body) {
+        if (body == null || body.isEmpty()) return;
+        if (!body.contains("\"disable_save\"")
+                && !body.contains("\"function_switch\"")
+                && !body.contains("\"function_entries\"")) {
+            return;
+        }
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(body);
+            boolean[] anyChanged = {false};
+            scanJsonForDownloadState(root, 0, anyChanged);
+            if (anyChanged[0]) {
+                refreshActiveDisabledBadges();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scanJsonForDownloadState(Object node, int depth, boolean[] anyChanged) {
+        if (node == null || depth > 10) return;
+        if (node instanceof org.json.JSONObject) {
+            org.json.JSONObject obj = (org.json.JSONObject) node;
+            boolean hasTime = obj.has("time") || obj.has("create_time")
+                || obj.has("last_update_time") || obj.has("update_time");
+            boolean hasFlags = obj.has("media_save_config") || obj.has("function_switch") || obj.has("share_info");
+            if (hasTime && hasFlags) {
+                boolean disabled = false;
+                org.json.JSONObject msc = obj.optJSONObject("media_save_config");
+                if (msc != null && msc.optBoolean("disable_save", false)) {
+                    disabled = true;
+                }
+                if (!disabled) {
+                    org.json.JSONArray fs = obj.optJSONArray("function_switch");
+                    if (fs != null) {
+                        for (int i = 0; i < fs.length(); i++) {
+                            org.json.JSONObject sw = fs.optJSONObject(i);
+                            if (sw == null) continue;
+                            String type = sw.optString("type", "");
+                            if (("image_download".equals(type) || "video_download".equals(type))
+                                    && sw.has("enable") && !sw.optBoolean("enable", true)) {
+                                disabled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!disabled) {
+                    org.json.JSONObject si = obj.optJSONObject("share_info");
+                    org.json.JSONArray fe = si == null ? null : si.optJSONArray("function_entries");
+                    if (fe != null) {
+                        for (int i = 0; i < fe.length(); i++) {
+                            org.json.JSONObject en = fe.optJSONObject(i);
+                            if (en == null) continue;
+                            String type = en.optString("type", "");
+                            if (("image_download".equals(type) || "video_download".equals(type))
+                                    && en.optBoolean("disable", false)) {
+                                disabled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                long tSec = parseUnixSeconds(obj.opt("time"));
+                if (tSec <= 0L) tSec = parseUnixSeconds(obj.opt("create_time"));
+                long uSec = parseUnixSeconds(obj.opt("last_update_time"));
+                if (uSec <= 0L) uSec = parseUnixSeconds(obj.opt("update_time"));
+                String ip = obj.optString("ip_location", "");
+                if (putTimeState(tSec, uSec, ip, disabled, false)) {
+                    anyChanged[0] = true;
+                }
+                if (disabled) {
+                    XposedBridge.log("[xhs-savefix] api note download disabled detected: id="
+                        + obj.optString("id", "") + " t=" + tSec + " u=" + uSec + " ip=" + ip);
+                }
+            }
+            java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                Object child = obj.opt(k);
+                if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
+                    scanJsonForDownloadState(child, depth + 1, anyChanged);
+                }
+            }
+        } else if (node instanceof org.json.JSONArray) {
+            org.json.JSONArray arr = (org.json.JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                Object child = arr.opt(i);
+                if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
+                    scanJsonForDownloadState(child, depth + 1, anyChanged);
+                }
+            }
+        }
+    }
+
+    private static final class ProhibitIconSpan extends android.text.style.ReplacementSpan {
+        private final boolean trailingSpace;
+
+        ProhibitIconSpan() {
+            this(true);
+        }
+
+        ProhibitIconSpan(boolean trailingSpace) {
+            this.trailingSpace = trailingSpace;
+        }
+
+        @Override
+        public int getSize(android.graphics.Paint paint, CharSequence text, int start, int end,
+                           android.graphics.Paint.FontMetricsInt fm) {
+            float ts = paint.getTextSize();
+            return Math.round(ts * (trailingSpace ? 1.12f : 0.92f));
+        }
+
+        private final android.graphics.Paint iconPaint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+
+        @Override
+        public void draw(android.graphics.Canvas canvas, CharSequence text, int start, int end,
+                         float x, int top, int y, int bottom, android.graphics.Paint paint) {
+            float ts = paint.getTextSize();
+            float dia = ts * 0.86f;
+            float stroke = Math.max(1.3f, dia * 0.115f);
+            float r = (dia - stroke) / 2f;
+            android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
+            float cy = y + (fm.ascent + fm.descent) / 2f;
+            float cx = x + dia / 2f;
+
+            iconPaint.setColor(paint.getColor());
+            iconPaint.setStyle(android.graphics.Paint.Style.STROKE);
+            iconPaint.setStrokeWidth(stroke);
+            iconPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            canvas.drawCircle(cx, cy, r, iconPaint);
+            float d = r * 0.707f;
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, iconPaint);
+        }
+    }
+
+    private void hookDownloadDisabledBadge(XC_LoadPackage.LoadPackageParam lpparam) {
+        final ClassLoader cl = lpparam.classLoader;
+
+        // 1) 从 Parcelable 反序列化处捕获 NoteFeed 原始下载权限标志（优先读 CREATOR.getClass()，回退 NoteFeed$a）
+        try {
+            Class<?> creatorCls = null;
+            try {
+                Class<?> nfCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed");
+                Object creator = nfCls.getField("CREATOR").get(null);
+                if (creator != null) creatorCls = creator.getClass();
+            } catch (Throwable ignored) {}
+            if (creatorCls == null) {
+                creatorCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed$a");
+            }
+            Method cfp = creatorCls.getDeclaredMethod("createFromParcel", android.os.Parcel.class);
+            XposedBridge.hookMethod(cfp, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                    Object res = param.getResult();
+                    if (res != null) recordNoteDownloadState(res);
+                }
+            });
+            XposedBridge.log("[xhs-savefix] hooked " + creatorCls.getName() + ".createFromParcel (disabled badge)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook NoteFeed CREATOR.createFromParcel failed (non-fatal): " + t);
+        }
+
+        // 2) 图文详情页 NoteDetailNKIPresenter$c (9.60.1) / $d (9.56.0) + 内部类结构回退
+        XC_MethodHook nkiAcceptHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                try {
+                    Object arg = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                    if (arg == null) return;
+                    Object val = null;
+                    try {
+                        val = XposedHelpers.getObjectField(arg, "value");
+                    } catch (Throwable ignored) {
+                        val = arg;
+                    }
+                    if (val != null) {
+                        Object nf = null;
+                        try {
+                            nf = XposedHelpers.getObjectField(val, "a");
+                        } catch (Throwable ignored) {}
+                        if (nf != null && nf.getClass().getName().endsWith("NoteFeed")) {
+                            recordNoteDownloadState(nf);
+                            sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(nf)));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                sThreadBindDisabled.remove();
+            }
+        };
+        boolean nkiHooked = false;
+        for (final String nkiCls : new String[]{
+                "com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter$c",
+                "com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter$d"}) {
+            try {
+                XposedHelpers.findAndHookMethod(nkiCls, cl, "accept", Object.class, nkiAcceptHook);
+                XposedBridge.log("[xhs-savefix] hooked " + nkiCls + ".accept (disabled badge)");
+                nkiHooked = true;
+                break;
+            } catch (Throwable t) {
+                XposedBridge.log("[xhs-savefix] hook " + nkiCls + ".accept failed (non-fatal): " + t);
+            }
+        }
+        if (!nkiHooked) {
+            try {
+                Class<?> outerCls = cl.loadClass("com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter");
+                int cnt = 0;
+                for (Class<?> inner : outerCls.getDeclaredClasses()) {
+                    try {
+                        Method m = inner.getDeclaredMethod("accept", Object.class);
+                        XposedBridge.hookMethod(m, nkiAcceptHook);
+                        cnt++;
+                    } catch (NoSuchMethodException ignored) {}
+                }
+                if (cnt > 0) {
+                    XposedBridge.log("[xhs-savefix] hooked NoteDetailNKIPresenter inner accept methods=" + cnt);
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // 3) 视频详情页 VideoNoteContentView: 绑定时间前记录当前 NoteFeed 状态
+        try {
+            Class<?> videoCls = XposedHelpers.findClass(
+                "com.xingin.matrix.detail.item.video.content.VideoNoteContentView", cl);
+            XC_MethodHook vHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                    if (param.args == null) return;
+                    for (Object a : param.args) {
+                        if (a != null && "com.xingin.entities.notedetail.NoteFeed".equals(a.getClass().getName())) {
+                            recordNoteDownloadState(a);
+                            sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(a)));
+                            break;
+                        }
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    sThreadBindDisabled.remove();
+                }
+            };
+            int vCount = 0;
+            for (Method m : videoCls.getDeclaredMethods()) {
+                Class<?>[] pts = m.getParameterTypes();
+                boolean hasTv = false;
+                boolean hasNf = false;
+                for (Class<?> pt : pts) {
+                    String pn = pt.getName();
+                    if ("com.xingin.matrix.widget.TimeSwitchTextView".equals(pn)) hasTv = true;
+                    if ("com.xingin.entities.notedetail.NoteFeed".equals(pn)) hasNf = true;
+                }
+                if (hasTv && hasNf) {
+                    XposedBridge.hookMethod(m, vHook);
+                    vCount++;
+                }
+            }
+            XposedBridge.log("[xhs-savefix] hooked VideoNoteContentView time methods=" + vCount);
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook VideoNoteContentView failed (non-fatal): " + t);
+        }
+
+        // 4) TimeSwitchTextView.c(long, long, String, Privacy)（回退按 (long,long,String,...) 签名扫描）
+        try {
+            Class<?> tsCls = cl.loadClass("com.xingin.matrix.widget.TimeSwitchTextView");
+            Method tsMethod = null;
+            try {
+                Class<?> privCls = cl.loadClass("com.xingin.entities.Privacy");
+                tsMethod = tsCls.getDeclaredMethod("c", long.class, long.class, String.class, privCls);
+            } catch (Throwable ignored) {}
+            if (tsMethod == null) {
+                for (Method m : tsCls.getDeclaredMethods()) {
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length >= 3 && pts[0] == long.class && pts[1] == long.class && pts[2] == String.class) {
+                        tsMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (tsMethod != null) {
+                XposedBridge.hookMethod(tsMethod, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof android.widget.TextView)) return;
+                            Object[] args = param.args;
+                            if (args == null || args.length < 3) return;
+                            long j = ((Long) args[0]).longValue();
+                            long j2 = ((Long) args[1]).longValue();
+                            String ip = args[2] instanceof String ? (String) args[2] : "";
+                            android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                            CharSequence cur = tv.getText();
+                            if (cur == null || cur.length() == 0) return;
+                            if (hasDisabledBadgeText(cur)) return;
+                            Object oldGenObj = tv.getTag(TAG_TS_GEN);
+                            int nextGen = (oldGenObj instanceof Integer ? ((Integer) oldGenObj).intValue() : 0) + 1;
+                            tv.setTag(TAG_TS_GEN, Integer.valueOf(nextGen));
+                            registerActiveTimeSwitchView(tv, cur, j, j2, ip);
+                            applyTimeSwitchBadge(tv, cur, j, j2, ip, nextGen, false);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] TimeSwitchTextView badge err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log("[xhs-savefix] hooked TimeSwitchTextView." + tsMethod.getName() + " (disabled badge)");
+            } else {
+                XposedBridge.log("[xhs-savefix] TimeSwitchTextView time method not found (non-fatal)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook TimeSwitchTextView failed (non-fatal): " + t);
+        }
+
+        // 5) TextTokenCustomView.setText (9.60.1 xycanvas/kitt 图文详情页发帖时间+IP 行)
+        try {
+            XposedHelpers.findAndHookMethod(
+                "com.xingin.xhstheme.view.texttoken.view.TextTokenCustomView", cl,
+                "setText", CharSequence.class, android.widget.TextView.BufferType.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof android.widget.TextView)) return;
+                            final android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            final boolean wasTimeTv = Boolean.TRUE.equals(tv.getTag(TAG_KITT_TIME_TV));
+                            boolean featureOn = UpdatePrompt.isDisabledBadgeEnabledCached();
+                            if (!featureOn || param.args == null || param.args.length < 1 || param.args[0] == null) {
+                                if (wasTimeTv) {
+                                    clearKittBadgeForTv(tv);
+                                }
+                                return;
+                            }
+                            CharSequence rawArg = param.args[0] instanceof CharSequence ? (CharSequence) param.args[0] : null;
+                            if (!wasTimeTv && rawArg != null && rawArg.length() > 36) return;
+                            if (!wasTimeTv && rawArg != null && rawArg.length() >= 2) {
+                                char c0 = rawArg.charAt(0);
+                                boolean maybeTime = (c0 >= '0' && c0 <= '9')
+                                    || c0 == '编' || c0 == '今' || c0 == '昨' || c0 == '前' || c0 == '刚';
+                                if (!maybeTime) return;
+                            }
+                            android.app.Activity act = BatchImagePicker.findActivity(tv.getContext());
+                            if (act != null && act.getClass().getName().endsWith("IndexActivityV2")) return;
+                            String txt = param.args[0].toString().trim();
+                            if (!isPublishTimeText(txt)) {
+                                if (wasTimeTv) {
+                                    clearKittBadgeForTv(tv);
+                                }
+                                return;
+                            }
+
+                            // 异步查找并挂载（避免 setText 阶段 DslKittContainer 尚未 attach 到父 FrameLayout）
+                            tv.post(new Runnable() {
+                                private int attempts = 0;
+
+                                @Override
+                                public void run() {
+                                    try {
+                                        if (!isViewAttached(tv)) return;
+                                        CharSequence curCs = tv.getText();
+                                        if (curCs == null || !isPublishTimeText(curCs.toString().trim())) return;
+                                        android.view.View kittContainer = null;
+                                        android.view.ViewParent p = tv.getParent();
+                                        int hops = 0;
+                                        while (p != null && hops < 12) {
+                                            String cn = p.getClass().getName();
+                                            if (cn.contains("NoteDetailUnderContentWidgetAreaView")
+                                                    || cn.contains("CommentItemView")
+                                                    || cn.contains("SubComment")) {
+                                                tv.setTag(TAG_KITT_TIME_TV, null);
+                                                return;
+                                            }
+                                            if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(cn)
+                                                    && p instanceof android.view.View) {
+                                                kittContainer = (android.view.View) p;
+                                                break;
+                                            }
+                                            p = p.getParent();
+                                            hops++;
+                                        }
+                                        if (kittContainer == null) {
+                                            boolean hitScrollRoot = false;
+                                            android.view.ViewParent sp = tv.getParent();
+                                            for (int sh = 0; sp != null && sh < 12; sh++, sp = sp.getParent()) {
+                                                String scn = sp.getClass().getName();
+                                                if (scn.contains("RecyclerView") || scn.contains("ListView")
+                                                        || scn.contains("ScrollView")) {
+                                                    hitScrollRoot = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!hitScrollRoot && attempts++ < 2) {
+                                                tv.postDelayed(this, attempts == 1 ? 100L : 250L);
+                                            }
+                                            return;
+                                        }
+                                        tv.setTag(TAG_KITT_TIME_TV, Boolean.TRUE);
+                                        android.view.ViewParent kp = kittContainer.getParent();
+                                        if (!(kp instanceof android.widget.FrameLayout)) return;
+                                        android.widget.FrameLayout containerParent = (android.widget.FrameLayout) kp;
+                                        registerActiveKittView(tv, containerParent);
+                                        updateKittDisabledBadge(tv, containerParent, 0);
+                                    } catch (Throwable ignored) {}
+                                }
+                            });
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] TextTokenCustomView badge err: " + t);
+                        }
+                    }
+                });
+            XposedBridge.log("[xhs-savefix] hooked TextTokenCustomView.setText (kitt disabled badge)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook TextTokenCustomView.setText failed (non-fatal): " + t);
+        }
+    }
+
+    private static void clearKittBadgeForTv(android.widget.TextView tv) {
+        if (tv == null) return;
+        tv.setTag(TAG_KITT_TIME_TV, null);
+        android.view.ViewParent p = tv.getParent();
+        int hops = 0;
+        while (p != null && hops < 12) {
+            if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(p.getClass().getName())
+                    && p instanceof android.view.View) {
+                android.view.View kittC = (android.view.View) p;
+                restoreKittTopMargin(kittC);
+                if (kittC.getParent() instanceof android.view.ViewGroup) {
+                    android.view.View oldBadge = ((android.view.ViewGroup) kittC.getParent()).findViewById(BADGE_VIEW_ID);
+                    if (oldBadge != null) oldBadge.setVisibility(android.view.View.GONE);
+                }
+                break;
+            }
+            p = p.getParent();
+            hops++;
+        }
+    }
+
+    private void maybeCapture(Object request, Object response, String url, int code,
+                              String peekedBody, Method[] okMethods) throws Throwable {
         boolean hit = matches(url);
         if (!hit) {
             // PROBE 模式:白名单外的 /api/sns/ 请求只记 url(不含 body),用于发现新接口路径。
             if (isProbe() && url.contains("/api/sns/")) {
-                int c = (int) XposedHelpers.callMethod(response, "code");
+                int c = code >= 0 ? code : ((Integer) XposedHelpers.callMethod(response, "code")).intValue();
                 writeUrl(url, c);
             }
             return;
         }
 
-        int code = (int) XposedHelpers.callMethod(response, "code");
+        int finalCode = code;
+        if (finalCode < 0) {
+            Method mCode = okMethods[5];
+            if (mCode == null) {
+                mCode = response.getClass().getMethod("code");
+                okMethods[5] = mCode;
+            }
+            finalCode = ((Integer) mCode.invoke(response)).intValue();
+        }
 
-        // peekBody(long) 返回 body 的独立副本,不消费原始流,app 照常拿到数据。
-        Object peek = XposedHelpers.callMethod(response, "peekBody", MAX_BODY);
-        String body = (String) XposedHelpers.callMethod(peek, "string");
+        String body = peekedBody;
+        if (body == null) {
+            Method mPeek = okMethods[6];
+            if (mPeek == null) {
+                mPeek = response.getClass().getMethod("peekBody", long.class);
+                okMethods[6] = mPeek;
+            }
+            Object peek = mPeek.invoke(response, Long.valueOf(MAX_BODY));
+            if (peek != null) {
+                Method mStr = okMethods[7];
+                if (mStr == null) {
+                    mStr = peek.getClass().getMethod("string");
+                    okMethods[7] = mStr;
+                }
+                body = (String) mStr.invoke(peek);
+            }
+        }
         if (body == null || body.isEmpty()) return;
 
-        String method = String.valueOf(XposedHelpers.callMethod(request, "method"));
-        writeLine(buildJson(method, url, code, body));
+        Method mMethod = okMethods[4];
+        if (mMethod == null) {
+            mMethod = request.getClass().getMethod("method");
+            okMethods[4] = mMethod;
+        }
+        String method = String.valueOf(mMethod.invoke(request));
+        writeLine(buildJson(method, url, finalCode, body));
         // 楼中楼自动展开:主评论分页落盘后,把 sub_has_more 的楼排队拉全
         if (url.contains("/note/comment/list")) {
             autoExpandSubComments(url, body);
@@ -2310,13 +5715,23 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static boolean isOff() {
-        return new File(OUT_DIR_PRIMARY, "OFF").exists()
+        long now = System.currentTimeMillis();
+        if (now - sOffCacheMs < 5000L) return sOffCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "OFF").exists()
             || new File(OUT_DIR_FALLBACK, "OFF").exists();
+        sOffCacheVal = v;
+        sOffCacheMs = now;
+        return v;
     }
 
     private static boolean isProbe() {
-        return new File(OUT_DIR_PRIMARY, "PROBE").exists()
+        long now = System.currentTimeMillis();
+        if (now - sProbeCacheMs < 5000L) return sProbeCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "PROBE").exists()
             || new File(OUT_DIR_FALLBACK, "PROBE").exists();
+        sProbeCacheVal = v;
+        sProbeCacheMs = now;
+        return v;
     }
 
     // 探测:把去掉 query 的接口路径去重记到 urls.log(同目录),便于发现 search/user、用户简介、关注列表等 path。
@@ -2343,13 +5758,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     // 一行 ndjson:{"ts","method","url","code","body":<原始响应字符串>}
     private static String buildJson(String method, String url, int code, String body) {
         StringBuilder sb = new StringBuilder(body.length() + 128);
-        sb.append('{')
-          .append("\"ts\":").append(System.currentTimeMillis()).append(',')
-          .append("\"method\":\"").append(esc(method)).append("\",")
-          .append("\"url\":\"").append(esc(url)).append("\",")
-          .append("\"code\":").append(code).append(',')
-          .append("\"body\":\"").append(esc(body)).append('"')
-          .append('}');
+        sb.append("{\"ts\":").append(System.currentTimeMillis()).append(",\"method\":\"");
+        appendEscaped(sb, method);
+        sb.append("\",\"url\":\"");
+        appendEscaped(sb, url);
+        sb.append("\",\"code\":").append(code).append(",\"body\":\"");
+        appendEscaped(sb, body);
+        sb.append("\"}");
         return sb.toString();
     }
 
@@ -2392,9 +5807,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static String esc(String s) {
-        StringBuilder b = new StringBuilder(s.length() + 16);
-        for (int i = 0; i < s.length(); i++) {
+    private static void appendEscaped(StringBuilder b, String s) {
+        if (s == null) return;
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             switch (c) {
                 case '"':  b.append("\\\""); break;
@@ -2403,10 +5819,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 case '\r': b.append("\\r");  break;
                 case '\t': b.append("\\t");  break;
                 default:
-                    if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+                    if (c < 0x20) b.append(String.format(java.util.Locale.US, "\\u%04x", Integer.valueOf(c)));
                     else b.append(c);
             }
         }
-        return b.toString();
     }
 }

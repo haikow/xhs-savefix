@@ -49,7 +49,8 @@ import de.robv.android.xposed.XposedHelpers;
 public final class LivePhotoMuxer {
 
     private static final String TAG = "[xhs-savefix] ";
-    private static final int MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+    private static final long MAX_VIDEO_BYTES = 250L * 1024 * 1024;
+    private static final long MAX_MEM_READ_BYTES = 64L * 1024 * 1024;
 
     private LivePhotoMuxer() {}
 
@@ -71,12 +72,23 @@ public final class LivePhotoMuxer {
         if (rawBytes == null || rawBytes.length == 0) {
             throw new IOException("empty cover image bytes");
         }
-        Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, bounds);
+        int sample = 1;
+        long pixels = (long) Math.max(0, bounds.outWidth) * (long) Math.max(0, bounds.outHeight);
+        while (pixels > 0L && (pixels / ((long) sample * sample)) > 25000000L) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, opts);
         if (bmp == null) {
             throw new IOException("failed to decode non-JPEG cover image");
         }
         try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            int initCap = Math.max(65536, Math.min(rawBytes.length, 4 * 1024 * 1024));
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(initCap);
             if (!bmp.compress(Bitmap.CompressFormat.JPEG, 98, baos)) {
                 throw new IOException("failed to compress cover bitmap to JPEG");
             }
@@ -87,8 +99,13 @@ public final class LivePhotoMuxer {
     }
 
     static File downloadVideoToFile(List<String> urls, File dst) throws Exception {
+        return downloadVideoToFile(urls, dst, null);
+    }
+
+    static File downloadVideoToFile(List<String> urls, File dst,
+                                    BatchSaveProgress.ProgressListener listener) throws Exception {
         if (urls == null || urls.isEmpty()) {
-            throw new IOException("no live photo video URLs");
+            throw new IOException("no video URLs");
         }
         Exception lastErr = null;
         for (String urlStr : urls) {
@@ -98,39 +115,53 @@ public final class LivePhotoMuxer {
             HttpURLConnection conn = null;
             FileOutputStream fos = null;
             InputStream is = null;
+            boolean abortConn = true;
             try {
                 conn = (HttpURLConnection) new URL(u).openConnection();
                 conn.setRequestMethod("GET");
                 conn.setInstanceFollowRedirects(true);
                 conn.setConnectTimeout(8000);
-                conn.setReadTimeout(20000);
+                conn.setReadTimeout(30000);
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     lastErr = new IOException("HTTP " + code + " for " + u);
                     continue;
                 }
+                long contentLen = android.os.Build.VERSION.SDK_INT >= 24
+                        ? conn.getContentLengthLong() : conn.getContentLength();
+                if (contentLen > MAX_VIDEO_BYTES) {
+                    throw new IOException("video too large (>" + MAX_VIDEO_BYTES + "B)");
+                }
                 File parent = dst.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
                 is = conn.getInputStream();
                 fos = new FileOutputStream(dst);
-                byte[] buf = new byte[16384];
-                int total = 0;
+                byte[] buf = new byte[65536];
+                long total = 0L;
                 int n;
+                if (listener != null) listener.onProgress(0L, contentLen);
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_VIDEO_BYTES) {
-                        throw new IOException("live video too large (>50MB)");
+                        throw new IOException("video too large (>250MB)");
                     }
                     fos.write(buf, 0, n);
+                    if (listener != null) listener.onProgress(total, contentLen);
                 }
                 fos.flush();
                 fos.close();
                 fos = null;
                 is.close();
                 is = null;
+                if (contentLen > 0L && total < contentLen) {
+                    lastErr = new IOException("truncated video (" + total + "/" + contentLen + "B)");
+                    safeDelete(dst);
+                    continue;
+                }
+                abortConn = false;
                 if (total < 1024) {
-                    lastErr = new IOException("live video too small (" + total + "B)");
+                    lastErr = new IOException("video too small (" + total + "B)");
                     safeDelete(dst);
                     continue;
                 }
@@ -145,7 +176,7 @@ public final class LivePhotoMuxer {
                 if (fos != null) {
                     try { fos.close(); } catch (Throwable ignored) {}
                 }
-                if (conn != null) {
+                if (abortConn && conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
             }
@@ -154,14 +185,16 @@ public final class LivePhotoMuxer {
     }
 
     private static final class StreamCandidate {
+        final int codecRank;
         final int defaultStream;
         final long pixels;
         final int bitrate;
         final String masterUrl;
         final List<String> backupUrls;
 
-        StreamCandidate(int defaultStream, long pixels, int bitrate,
+        StreamCandidate(int codecRank, int defaultStream, long pixels, int bitrate,
                         String masterUrl, List<String> backupUrls) {
+            this.codecRank = codecRank;
             this.defaultStream = defaultStream;
             this.pixels = pixels;
             this.bitrate = bitrate;
@@ -200,8 +233,19 @@ public final class LivePhotoMuxer {
                     try {
                         Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
                         if (vi != null) {
-                            Object u = XposedHelpers.callMethod(vi, "c0");
-                            if (u instanceof String) addHttpUrl(ordered, (String) u);
+                            String resolved = DexAutoAdapter.sResolvedViUrlGetter;
+                            String[] getters = (resolved != null && !resolved.isEmpty())
+                                    ? new String[]{resolved, "g0", "e0", "c0"}
+                                    : new String[]{"g0", "e0", "c0"};
+                            for (String gm : getters) {
+                                try {
+                                    Object u = XposedHelpers.callMethod(vi, gm);
+                                    if (u instanceof String) {
+                                        addHttpUrl(ordered, (String) u);
+                                        break;
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -222,24 +266,63 @@ public final class LivePhotoMuxer {
                     Object u = XposedHelpers.getObjectField(vi, "url");
                     if (u instanceof String) addHttpUrl(ordered, (String) u);
                 } catch (Throwable ignored) {}
-                try {
-                    Object u = XposedHelpers.callMethod(vi, "c0");
-                    if (u instanceof String) addHttpUrl(ordered, (String) u);
-                } catch (Throwable ignored) {}
+                for (String gm : new String[]{"g0", "e0", "c0"}) {
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, gm);
+                        if (u instanceof String) {
+                            addHttpUrl(ordered, (String) u);
+                            break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
         } catch (Throwable ignored) {}
 
         return new ArrayList<>(ordered);
     }
 
-    private static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
+    static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
+        parseMediaJsonUrls(jsonStr, out, false);
+    }
+
+    static void parseMediaJsonUrls(String jsonStr, Set<String> out, final boolean preferHighest) {
         if (jsonStr == null || jsonStr.isEmpty()) return;
         try {
             JSONObject root = new JSONObject(jsonStr);
             JSONObject stream = root.optJSONObject("stream");
             if (stream == null) return;
             String[] codecs = {"h264", "h265", "h266"};
-            for (String codec : codecs) {
+            Comparator<StreamCandidate> cmp = new Comparator<StreamCandidate>() {
+                @Override
+                public int compare(StreamCandidate a, StreamCandidate b) {
+                    if (preferHighest) {
+                        if (a.pixels != b.pixels) {
+                            return a.pixels > b.pixels ? -1 : 1;
+                        }
+                        if (a.codecRank != b.codecRank) {
+                            return Integer.compare(a.codecRank, b.codecRank);
+                        }
+                        if (a.bitrate != b.bitrate) {
+                            return Integer.compare(b.bitrate, a.bitrate);
+                        }
+                        return b.defaultStream - a.defaultStream;
+                    }
+                    if (a.defaultStream != b.defaultStream) {
+                        return b.defaultStream - a.defaultStream;
+                    }
+                    if (a.pixels != b.pixels) {
+                        return a.pixels > b.pixels ? -1 : 1;
+                    }
+                    return Integer.compare(b.bitrate, a.bitrate);
+                }
+            };
+            List<StreamCandidate> pooledNonFmp4 = new ArrayList<>();
+            List<StreamCandidate> pooledAll = new ArrayList<>();
+            List<StreamCandidate> h266NonFmp4 = new ArrayList<>();
+            List<StreamCandidate> h266All = new ArrayList<>();
+
+            for (int cIdx = 0; cIdx < codecs.length; cIdx++) {
+                String codec = codecs[cIdx];
                 JSONArray arr = stream.optJSONArray(codec);
                 if (arr == null || arr.length() == 0) continue;
                 List<StreamCandidate> nonFmp4 = new ArrayList<>();
@@ -263,26 +346,43 @@ public final class LivePhotoMuxer {
                             if (!bu.isEmpty()) backups.add(bu);
                         }
                     }
-                    StreamCandidate sc = new StreamCandidate(defStream, pixels, br, master, backups);
+                    StreamCandidate sc = new StreamCandidate(cIdx, defStream, pixels, br, master, backups);
                     all.add(sc);
                     if (!"fmp4".equalsIgnoreCase(format)) {
                         nonFmp4.add(sc);
                     }
                 }
-                List<StreamCandidate> chosen = nonFmp4.isEmpty() ? all : nonFmp4;
-                Collections.sort(chosen, new Comparator<StreamCandidate>() {
-                    @Override
-                    public int compare(StreamCandidate a, StreamCandidate b) {
-                        if (a.defaultStream != b.defaultStream) {
-                            return b.defaultStream - a.defaultStream;
-                        }
-                        if (a.pixels != b.pixels) {
-                            return a.pixels > b.pixels ? -1 : 1;
-                        }
-                        return Integer.compare(b.bitrate, a.bitrate);
+                if (preferHighest) {
+                    if (cIdx <= 1) {
+                        pooledNonFmp4.addAll(nonFmp4);
+                        pooledAll.addAll(all);
+                    } else {
+                        h266NonFmp4.addAll(nonFmp4);
+                        h266All.addAll(all);
                     }
-                });
-                for (StreamCandidate sc : chosen) {
+                } else {
+                    List<StreamCandidate> chosen = nonFmp4.isEmpty() ? all : nonFmp4;
+                    Collections.sort(chosen, cmp);
+                    for (StreamCandidate sc : chosen) {
+                        addHttpUrl(out, sc.masterUrl);
+                        for (String bu : sc.backupUrls) {
+                            addHttpUrl(out, bu);
+                        }
+                    }
+                }
+            }
+            if (preferHighest) {
+                List<StreamCandidate> primary = pooledNonFmp4.isEmpty() ? pooledAll : pooledNonFmp4;
+                Collections.sort(primary, cmp);
+                for (StreamCandidate sc : primary) {
+                    addHttpUrl(out, sc.masterUrl);
+                    for (String bu : sc.backupUrls) {
+                        addHttpUrl(out, bu);
+                    }
+                }
+                List<StreamCandidate> fallback = h266NonFmp4.isEmpty() ? h266All : h266NonFmp4;
+                Collections.sort(fallback, cmp);
+                for (StreamCandidate sc : fallback) {
                     addHttpUrl(out, sc.masterUrl);
                     for (String bu : sc.backupUrls) {
                         addHttpUrl(out, bu);
@@ -353,20 +453,18 @@ public final class LivePhotoMuxer {
             }
         }
 
-        // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP
+        // Tier 2: 标准 Android Google Motion Photo V2 + MicroVideo V1 XMP（流式写入避免 MP4 OOM）
         try {
             byte[] jpegBytes = ensureJpegBytes(readAllBytes(jpegCoverFile));
-            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            byte[] combined = buildMotionPhotoBytes(jpegBytes, mp4Bytes);
             String fileName = "MVIMG_" + safeBase + ".jpg";
-            XhsSaveFix.saveBytesToGallery(appCtx, combined, fileName, "image/jpeg");
+            saveMotionPhotoStreaming(appCtx, jpegBytes, mp4VideoFile, fileName);
             XposedBridge.log(TAG + "livephoto muxed via standard MotionPhoto XMP: " + fileName);
             return SAVE_LIVE_OK;
         } catch (Throwable t) {
             XposedBridge.log(TAG + "MotionPhoto XMP fallback err: " + t);
         }
 
-        // Tier 3: 封面与视频分别入相册兜底（独立捕获，避免封面已入相册却返回失败导致重复保存）
+        // Tier 3: 封面与视频分别入相册兜底（独立捕获，视频流式写入）
         Uri coverUri = null;
         Uri videoUri = null;
         try {
@@ -376,8 +474,7 @@ public final class LivePhotoMuxer {
             XposedBridge.log(TAG + "livephoto separate cover save err: " + t);
         }
         try {
-            byte[] mp4Bytes = readAllBytes(mp4VideoFile);
-            videoUri = XhsSaveFix.saveBytesToGallery(appCtx, mp4Bytes, safeBase + ".mp4", "video/mp4");
+            videoUri = XhsSaveFix.saveVideoFileToGallery(appCtx, mp4VideoFile, safeBase + ".mp4");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "livephoto separate video save err: " + t);
         }
@@ -406,14 +503,17 @@ public final class LivePhotoMuxer {
             Object supported = vlp.getClass().getMethod("isDeviceSupportLivePhoto").invoke(vlp);
             if (!Boolean.TRUE.equals(supported)) return false;
 
-            File dcim = new File("/storage/emulated/0/DCIM/");
+            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (dcim == null) dcim = new File("/storage/emulated/0/DCIM/");
             if (!dcim.exists()) dcim.mkdirs();
+            String dcimPath = dcim.getAbsolutePath();
+            if (!dcimPath.endsWith("/")) dcimPath += "/";
 
             imgIn = new FileInputStream(jpegCoverFile);
             vidIn = new FileInputStream(mp4VideoFile);
             Method encode = vlp.getClass().getMethod("encode",
                     String.class, String.class, InputStream.class, InputStream.class);
-            Object rc = encode.invoke(vlp, "/storage/emulated/0/DCIM/", baseName, imgIn, vidIn);
+            Object rc = encode.invoke(vlp, dcimPath, baseName, imgIn, vidIn);
             if (rc instanceof Integer && ((Integer) rc).intValue() == 0) {
                 XposedBridge.log(TAG + "livephoto muxed via VivoLivePhoto: " + baseName);
                 return true;
@@ -434,26 +534,38 @@ public final class LivePhotoMuxer {
 
     private static boolean trySaveXiaomi(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
+        File outFile = null;
+        boolean useCache = Build.VERSION.SDK_INT >= 29;
         try {
             Class<?> cls = appCl.loadClass("com.xiaomi.livephoto.MiLivePhotoTools");
             Object supported = cls.getMethod("isDeviceSupportLivePhoto").invoke(null);
             if (!Boolean.TRUE.equals(supported)) return false;
-            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
-            if (!dcim.exists()) dcim.mkdirs();
-            File outFile = new File(dcim, baseName + ".jpg");
+            File outDir = useCache
+                    ? ctx.getCacheDir()
+                    : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (outDir == null) outDir = new File("/storage/emulated/0/DCIM/");
+            if (!outDir.exists()) outDir.mkdirs();
+            outFile = new File(outDir, baseName + ".jpg");
             Method mux = cls.getMethod("muxLivephoto",
                     Context.class, String.class, String.class, long.class, String.class);
             Object ok = mux.invoke(null, ctx.getApplicationContext(),
                     jpegCoverFile.getAbsolutePath(), mp4VideoFile.getAbsolutePath(),
                     Long.valueOf(0L), outFile.getAbsolutePath());
             if (Boolean.TRUE.equals(ok) && outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(ctx, outFile);
+                if (useCache) {
+                    saveFileToGalleryStream(ctx, outFile, baseName + ".jpg", "image/jpeg");
+                } else {
+                    scanMediaFile(ctx, outFile);
+                }
                 XposedBridge.log(TAG + "livephoto muxed via MiLivePhotoTools: " + outFile.getName());
                 return true;
             }
             safeDelete(outFile);
         } catch (Throwable t) {
+            safeDelete(outFile);
             XposedBridge.log(TAG + "MiLivePhotoTools err: " + t);
+        } finally {
+            if (useCache) safeDelete(outFile);
         }
         return false;
     }
@@ -461,13 +573,19 @@ public final class LivePhotoMuxer {
     private static boolean trySaveHuawei(Context ctx, ClassLoader appCl,
                                          File jpegCoverFile, File mp4VideoFile, String baseName) {
         FileOutputStream fos = null;
+        File outFile = null;
+        boolean saved = false;
+        boolean useCache = Build.VERSION.SDK_INT >= 29;
         try {
             Class<?> cls = appCl.loadClass("com.huawei.camerakit.livephotosdk.LivePhotoUtils");
             Object supported = cls.getMethod("isDeviceSupportLivePhoto", Context.class).invoke(null, ctx);
             if (!Boolean.TRUE.equals(supported)) return false;
-            File dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
-            if (!dcim.exists()) dcim.mkdirs();
-            File outFile = new File(dcim, baseName + ".jpg");
+            File outDir = useCache
+                    ? ctx.getCacheDir()
+                    : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+            if (outDir == null) outDir = new File("/storage/emulated/0/DCIM/");
+            if (!outDir.exists()) outDir.mkdirs();
+            outFile = new File(outDir, baseName + ".jpg");
             fos = new FileOutputStream(outFile);
             Method save = cls.getMethod("saveLivePhoto",
                     Context.class, FileOutputStream.class, String.class, String.class);
@@ -477,7 +595,12 @@ public final class LivePhotoMuxer {
             fos.close();
             fos = null;
             if (outFile.isFile() && outFile.length() > 0) {
-                scanMediaFile(ctx, outFile);
+                if (useCache) {
+                    saveFileToGalleryStream(ctx, outFile, baseName + ".jpg", "image/jpeg");
+                } else {
+                    scanMediaFile(ctx, outFile);
+                }
+                saved = true;
                 XposedBridge.log(TAG + "livephoto muxed via Huawei LivePhotoUtils: " + outFile.getName());
                 return true;
             }
@@ -487,6 +610,7 @@ public final class LivePhotoMuxer {
             if (fos != null) {
                 try { fos.close(); } catch (Throwable ignored) {}
             }
+            if (!saved || useCache) safeDelete(outFile);
         }
         return false;
     }
@@ -536,14 +660,12 @@ public final class LivePhotoMuxer {
         return false;
     }
 
-    /**
-     * 构造符合 Google Motion Photo V2 + MicroVideo V1 规范的 JPEG+MP4 字节流。
-     */
-    static byte[] buildMotionPhotoBytes(byte[] jpegBytes, byte[] mp4Bytes) throws IOException {
+    private static void saveMotionPhotoStreaming(Context ctx, byte[] jpegBytes,
+                                                 File mp4VideoFile, String displayName) throws IOException {
         if (!isJpeg(jpegBytes)) {
             throw new IOException("cover is not a valid JPEG");
         }
-        int mp4Len = mp4Bytes.length;
+        long mp4Len = mp4VideoFile.length();
         String xmp =
                 "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">\n"
                 + "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
@@ -580,40 +702,168 @@ public final class LivePhotoMuxer {
                 + "    </rdf:Description>\n"
                 + "  </rdf:RDF>\n"
                 + "</x:xmpmeta>";
-
         byte[] header = "http://ns.adobe.com/xap/1.0/\0".getBytes(StandardCharsets.US_ASCII);
         byte[] xmpBytes = xmp.getBytes(StandardCharsets.UTF_8);
-        int payloadLen = header.length + xmpBytes.length;
-        int app1Len = payloadLen + 2;
+        int app1Len = header.length + xmpBytes.length + 2;
         if (app1Len > 0xFFFF) {
             throw new IOException("XMP APP1 segment too large: " + app1Len);
         }
+        java.io.OutputStream os = null;
+        FileInputStream mp4In = null;
+        android.net.Uri pendingUri = null;
+        File legacyDst = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentResolver resolver = ctx.getContentResolver();
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/");
+                cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+                pendingUri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (pendingUri == null) throw new IOException("MediaStore insert returned null");
+                os = resolver.openOutputStream(pendingUri);
+                if (os == null) throw new IOException("openOutputStream returned null");
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM);
+                if (dir == null) dir = new File("/storage/emulated/0/DCIM/");
+                if (!dir.exists()) dir.mkdirs();
+                legacyDst = new File(dir, displayName);
+                os = new FileOutputStream(legacyDst);
+            }
+            byte[] jpegApp1Hdr = new byte[]{
+                    (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE1,
+                    (byte) ((app1Len >> 8) & 0xFF), (byte) (app1Len & 0xFF)
+            };
+            os.write(jpegApp1Hdr);
+            os.write(header);
+            os.write(xmpBytes);
+            os.write(jpegBytes, 2, jpegBytes.length - 2);
+            mp4In = new FileInputStream(mp4VideoFile);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = mp4In.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+            os.close();
+            os = null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                ctx.getContentResolver().update(pendingUri, done, null, null);
+                pendingUri = null;
+            } else if (legacyDst != null) {
+                scanMediaFile(ctx, legacyDst);
+                legacyDst = null;
+            }
+        } finally {
+            if (mp4In != null) {
+                try { mp4In.close(); } catch (Throwable ignored) {}
+            }
+            if (os != null) {
+                try { os.close(); } catch (Throwable ignored) {}
+            }
+            if (pendingUri != null) {
+                XhsSaveFix.deleteGalleryUri(ctx, pendingUri);
+            }
+            if (legacyDst != null) {
+                safeDelete(legacyDst);
+            }
+        }
+    }
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream(jpegBytes.length + mp4Len + app1Len + 4);
-        // SOI
-        out.write(0xFF);
-        out.write(0xD8);
-        // APP1 XMP
-        out.write(0xFF);
-        out.write(0xE1);
-        out.write((app1Len >> 8) & 0xFF);
-        out.write(app1Len & 0xFF);
-        out.write(header);
-        out.write(xmpBytes);
-        // Remaining JPEG
-        out.write(jpegBytes, 2, jpegBytes.length - 2);
-        // Appended MP4
-        out.write(mp4Bytes);
-        return out.toByteArray();
+    private static void saveFileToGalleryStream(Context ctx, File src, String displayName, String mime) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) {
+            throw new IOException("saveFileToGalleryStream requires API >= 29");
+        }
+        android.content.ContentResolver resolver = ctx.getContentResolver();
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+        cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+        cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/");
+        cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new IOException("MediaStore insert returned null");
+        FileInputStream fis = null;
+        java.io.OutputStream os = null;
+        boolean committed = false;
+        try {
+            os = resolver.openOutputStream(uri);
+            if (os == null) throw new IOException("openOutputStream returned null");
+            fis = new FileInputStream(src);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+            os.close();
+            os = null;
+            android.content.ContentValues done = new android.content.ContentValues();
+            done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            committed = true;
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
+            if (os != null) {
+                try { os.close(); } catch (Throwable ignored) {}
+            }
+            if (!committed) {
+                XhsSaveFix.deleteGalleryUri(ctx, uri);
+            }
+        }
     }
 
     static byte[] readAllBytes(File f) throws IOException {
+        long len = f.length();
+        if (len > MAX_MEM_READ_BYTES) {
+            throw new IOException("file too large for memory read (" + len + "B)");
+        }
         FileInputStream fis = new FileInputStream(f);
         try {
-            ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(f.length(), 1024 * 1024));
-            byte[] buf = new byte[16384];
+            if (len > 0L) {
+                int exactLen = (int) len;
+                byte[] out = new byte[exactLen];
+                int off = 0;
+                while (off < exactLen) {
+                    int r = fis.read(out, off, exactLen - off);
+                    if (r <= 0) break;
+                    off += r;
+                }
+                if (off == exactLen) {
+                    int extra = fis.read();
+                    if (extra < 0) return out;
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream(exactLen + 65536);
+                    bo.write(out, 0, off);
+                    bo.write(extra);
+                    byte[] buf = new byte[65536];
+                    long total = off + 1L;
+                    int n;
+                    while ((n = fis.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_MEM_READ_BYTES) {
+                            throw new IOException("file too large for memory read (>" + MAX_MEM_READ_BYTES + "B)");
+                        }
+                        bo.write(buf, 0, n);
+                    }
+                    return bo.toByteArray();
+                }
+                byte[] trimmed = new byte[off];
+                System.arraycopy(out, 0, trimmed, 0, off);
+                return trimmed;
+            }
+            ByteArrayOutputStream bo = new ByteArrayOutputStream(65536);
+            byte[] buf = new byte[65536];
+            long total = 0L;
             int n;
             while ((n = fis.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_MEM_READ_BYTES) {
+                    throw new IOException("file too large for memory read (>" + MAX_MEM_READ_BYTES + "B)");
+                }
                 bo.write(buf, 0, n);
             }
             return bo.toByteArray();

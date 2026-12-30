@@ -2,6 +2,7 @@ package com.chekayo.xhssavefix;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -12,29 +13,37 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * 更新提示(参照 FeishuKit/com.chekayo.feishuantirecall 的 UpdateBanner + 设置注入):
+ * 更新提示与原生设置入口：
  *
  * 1) 打开小红书时:hook 主页 IndexActivityV2.onResume,一次进程内异步拉 version.json
  *    (jsDelivr/fastly/ghproxy/raw 镜像链),远端 versionCode > 本地 时在
  *    android.R.id.content 顶部插一条横幅——点击去下载,✕ 记住忽略该版本。
- * 2) 设置页入口:hook SettingActivityV2.onCreate,右下角加一枚悬浮「SaveFix」药丸,
- *    点开模块面板(当前版本/最新版本/changelog/去下载/忽略此版本)。
- *
- * 本地版本号优先读自身 PackageInfo(com.chekayo.xhssavefix),受 Android 11+ 包可见性或
- * 隐藏应用列表拦截时回退到编译期常量;忽略版本持久化在宿主 filesDir 下的小文件
- * (模块以宿主 uid 运行,直接可写)。
+ * 2) 设置页入口:通过未混淆的 SettingItemDiff 与 MultiTypeAdapter 将「XHS SaveFix」
+ *    作为独立圆角卡片插入小红书原生设置页顶部，并复用宿主深色/浅色模式与点击效果；
+ *    仅当未来宿主大改设置页架构导致原生注入未命中时才回退到右上角悬浮入口。
+ * 3) 模块设置面板与下载源选择均采用小红书原生风格的底部抽屉卡片 UI。
  */
 public final class UpdatePrompt {
 
@@ -42,8 +51,13 @@ public final class UpdatePrompt {
     private static final String SELF_PKG = "com.chekayo.xhssavefix";
     private static final String MAIN_ACTIVITY = "com.xingin.xhs.index.v2.IndexActivityV2";
     private static final String SETTING_ACTIVITY = "com.xingin.matrix.setting.SettingActivityV2";
+    private static final String SETTING_DIFF_CLASS = "com.xingin.redview.setting.SettingItemDiff";
+    private static final String MULTITYPE_ADAPTER_CLASS = "com.drakeet.multitype.MultiTypeAdapter";
+    private static final String ENTRY_TITLE = "XHS SaveFix";
     private static final int BANNER_ID = 0x7ACC0002;
     private static final int PILL_ID = 0x7ACC0003;
+    private static final int TAG_SAVEFIX_ROW = 0x7ACC0021;
+    private static final int TAG_ORIG_BOTTOM_MARGIN = 0x7ACC0022;
     private static final long CHECK_INTERVAL_MS = 2L * 3600 * 1000; // 2h 内复用内存结果并在页面重建时补挂横幅
     private static final long RETRY_INTERVAL_MS = 10L * 60 * 1000;  // 全镜像失败时至少隔 10min 再自动重试
 
@@ -55,42 +69,221 @@ public final class UpdatePrompt {
     static final String SAVE_MODE_COMPRESSED = "compressed";
     static final String SAVE_MODE_ASK = "ask";
 
-    private static final int MODE_RAW_ID = 0x7ACC0011;
-    private static final int MODE_COMPRESSED_ID = 0x7ACC0012;
-    private static final int MODE_ASK_ID = 0x7ACC0013;
+    private static final String[] MAIN_SETTING_MARKERS = {
+            "账号与安全", "通用设置", "隐私设置", "关于小红书", "通知设置",
+            "Account", "General", "Privacy", "About"
+    };
 
-    static String getSaveMode(android.content.Context ctx) {
+    private static volatile String sSaveMode = null;
+
+    static String getSaveMode(Context ctx) {
+        String cached = sSaveMode;
+        if (cached != null) return cached;
         if (ctx == null) return SAVE_MODE_ASK;
+        String mode = SAVE_MODE_ASK;
+        java.io.FileInputStream fis = null;
         try {
             File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            if (!f.exists()) return SAVE_MODE_ASK;
-            byte[] b = new byte[32];
-            java.io.FileInputStream fis = new java.io.FileInputStream(f);
-            int n = fis.read(b);
-            fis.close();
-            if (n <= 0) return SAVE_MODE_ASK;
-            String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
-            if (SAVE_MODE_RAW.equals(val)) return SAVE_MODE_RAW;
-            if (SAVE_MODE_COMPRESSED.equals(val)) return SAVE_MODE_COMPRESSED;
-            return SAVE_MODE_ASK;
-        } catch (Throwable t) {
-            return SAVE_MODE_ASK;
+            if (f.exists()) {
+                byte[] b = new byte[32];
+                fis = new java.io.FileInputStream(f);
+                int n = fis.read(b);
+                if (n > 0) {
+                    String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
+                    if (SAVE_MODE_RAW.equals(val)) mode = SAVE_MODE_RAW;
+                    else if (SAVE_MODE_COMPRESSED.equals(val)) mode = SAVE_MODE_COMPRESSED;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
         }
+        sSaveMode = mode;
+        return mode;
     }
 
-    static void setSaveMode(android.content.Context ctx, String mode) {
-        if (ctx == null) return;
+    static void setSaveMode(Context ctx, String mode) {
         String norm = SAVE_MODE_ASK;
         if (SAVE_MODE_RAW.equalsIgnoreCase(mode)) norm = SAVE_MODE_RAW;
         else if (SAVE_MODE_COMPRESSED.equalsIgnoreCase(mode)) norm = SAVE_MODE_COMPRESSED;
+        sSaveMode = norm;
+        if (ctx == null) return;
+        java.io.FileOutputStream fos = null;
         try {
             File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos = new java.io.FileOutputStream(f);
             fos.write(norm.getBytes("UTF-8"));
-            fos.close();
         } catch (Throwable t) {
             XposedBridge.log(TAG + "persist save mode failed: " + t);
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private static String modeShortLabel(Context ctx) {
+        String m = getSaveMode(ctx);
+        if (SAVE_MODE_RAW.equals(m)) return "CDN直下";
+        if (SAVE_MODE_COMPRESSED.equals(m)) return "原生压缩";
+        return "每次询问";
+    }
+
+    private static volatile Boolean sRemoveWatermarkEnabled = null;
+
+    static boolean isRemoveWatermarkEnabled(Context ctx) {
+        Boolean cached = sRemoveWatermarkEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = true;
+        if (ctx != null) {
+            java.io.FileInputStream fis = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
+            sRemoveWatermarkEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static boolean isRemoveWatermarkEnabledCached() {
+        Boolean cached = sRemoveWatermarkEnabled;
+        return cached == null ? true : cached.booleanValue();
+    }
+
+    static void setRemoveWatermarkEnabled(Context ctx, boolean enabled) {
+        sRemoveWatermarkEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            java.io.FileOutputStream fos = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
+                fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist remove watermark failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    private static volatile Boolean sSkipDuplicateEnabled = null;
+
+    static boolean isSkipDuplicateEnabled(Context ctx) {
+        Boolean cached = sSkipDuplicateEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = false;
+        if (ctx != null) {
+            java.io.FileInputStream fis = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
+            sSkipDuplicateEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static void setSkipDuplicateEnabled(Context ctx, boolean enabled) {
+        sSkipDuplicateEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            java.io.FileOutputStream fos = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
+                fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist skip duplicate failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    private static volatile Boolean sDisabledBadgeEnabled = null;
+
+    static boolean isDisabledBadgeEnabled(Context ctx) {
+        Boolean cached = sDisabledBadgeEnabled;
+        if (cached != null) return cached.booleanValue();
+        boolean val = false;
+        if (ctx != null) {
+            java.io.FileInputStream fis = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
+            sDisabledBadgeEnabled = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static boolean isDisabledBadgeEnabledCached() {
+        Boolean cached = sDisabledBadgeEnabled;
+        return cached == null ? false : cached.booleanValue();
+    }
+
+    static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
+        sDisabledBadgeEnabled = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            java.io.FileOutputStream fos = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
+                fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist disabled badge failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        XhsSaveFix.refreshActiveDisabledBadges();
     }
 
     /** 开源地址与官方电报群(面板里露出) */
@@ -113,42 +306,740 @@ public final class UpdatePrompt {
     private static volatile long lastCheckAt = 0L;
     private static volatile long lastAttemptAt = 0L;
 
+    // 原生设置页注入运行时缓存（零硬编码混淆类名）
+    private static volatile WeakReference<Activity> sSettingAct = null;
+    private static volatile boolean sNativeInjected = false;
+    private static volatile WeakReference<Object> sInjectedBean = null;
+    private static volatile WeakReference<Object> sSettingAdapter = null;
+    private static volatile int sSettingAdapterPos = -1;
+
+    private static volatile Class<?> sBeanClass = null;
+    private static volatile Constructor<?> sBeanCtor = null;
+    private static volatile String[] sBeanFieldNames = null;
+    private static volatile Field sLeftTextField = null;
+    private static volatile Field sRightTextField = null;
+    private static volatile Field sRightTextColorField = null;
+    private static volatile Field sLeftIconResField = null;
+    private static volatile Object sTypeTextTextArrow = null;
+    private static volatile Field sAdapterItemsField = null;
+    private static volatile boolean sAdapterItemsSearched = false;
+
     public static void install(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam lpparam) {
         if (installed) return;
         installed = true;
-        final de.robv.android.xposed.XC_MethodHook onResumeHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    // 每次主页 onResume 都走缓存友好的 runCheck：
-                    // 1) 若冷启动后宿主重建了 content 视图导致横幅被清，立即零网络开销补挂横幅；
-                    // 2) 若进程常驻后台超过 2h，自动重新拉取新版通知。
-                    runCheck((Activity) param.thisObject, null, false, true, null);
-                } catch (Throwable ignored) {
-                }
-            }
-        };
+        final ClassLoader cl = lpparam.classLoader;
+
         try {
-            XposedHelpers.findAndHookMethod(MAIN_ACTIVITY, lpparam.classLoader, "onResume", onResumeHook);
-            XposedBridge.log(TAG + "UpdatePrompt: " + MAIN_ACTIVITY + ".onResume 已 hook");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "UpdatePrompt hook MainActivity failed: " + t);
-        }
-        try {
-            XposedHelpers.findAndHookMethod(SETTING_ACTIVITY, lpparam.classLoader, "onCreate",
+            XposedHelpers.findAndHookMethod(MAIN_ACTIVITY, cl, "onCreate",
                     android.os.Bundle.class, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
-                                addSettingsPill((Activity) param.thisObject);
+                                Activity act = (Activity) param.thisObject;
+                                BatchSaveProgress.trackActivity(act);
+                                isRemoveWatermarkEnabled(act);
+                                isDisabledBadgeEnabled(act);
+                                isSkipDuplicateEnabled(act);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod(MAIN_ACTIVITY, cl, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Activity act = (Activity) param.thisObject;
+                        BatchSaveProgress.trackActivity(act);
+                        isRemoveWatermarkEnabled(act);
+                        isDisabledBadgeEnabled(act);
+                        isSkipDuplicateEnabled(act);
+                        runCheck(act, false, true, null);
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + "UpdatePrompt: " + MAIN_ACTIVITY + ".onResume 已 hook");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "UpdatePrompt hook MainActivity failed: " + t);
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(SETTING_ACTIVITY, cl, "onCreate",
+                    android.os.Bundle.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            Activity act = (Activity) param.thisObject;
+                            isRemoveWatermarkEnabled(act);
+                            isDisabledBadgeEnabled(act);
+                            isSkipDuplicateEnabled(act);
+                            sSettingAct = new WeakReference<>(act);
+                            sNativeInjected = false;
+                            sInjectedBean = null;
+                            sSettingAdapter = null;
+                            sSettingAdapterPos = -1;
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            final Activity act = (Activity) param.thisObject;
+                            sSettingAct = new WeakReference<>(act);
+                            try {
+                                ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
+                                if (content != null) {
+                                    content.postDelayed(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (act.isFinishing()) return;
+                                            if (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed()) return;
+                                            if (!sNativeInjected && getSettingActivity() == act) {
+                                                XposedBridge.log(TAG + "native SettingItemDiff not hit, using fallback pill");
+                                                addSettingsPill(act);
+                                            }
+                                        }
+                                    }, 800L);
+                                }
                             } catch (Throwable t) {
-                                XposedBridge.log(TAG + "settings pill failed: " + t);
+                                XposedBridge.log(TAG + "settings fallback schedule err: " + t);
                             }
                         }
                     });
-            XposedBridge.log(TAG + "UpdatePrompt: " + SETTING_ACTIVITY + ".onCreate 已 hook");
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onDestroy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        XhsSaveFix.onHostActivityDestroyed((Activity) param.thisObject);
+                    }
+                    if (getSettingActivity() == param.thisObject) {
+                        sSettingAct = null;
+                        sNativeInjected = false;
+                        sInjectedBean = null;
+                        sSettingAdapter = null;
+                        sSettingAdapterPos = -1;
+                    }
+                }
+            });
+            XposedBridge.log(TAG + "UpdatePrompt: " + SETTING_ACTIVITY + " lifecycle 已 hook");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "UpdatePrompt hook SettingActivity failed: " + t);
+        }
+
+        // 原生设置列表注入：hook 未混淆的 SettingItemDiff(List oldList, List newList)
+        try {
+            Class<?> diffCls = XposedHelpers.findClass(SETTING_DIFF_CLASS, cl);
+            int ctorHooked = 0;
+            XC_MethodHook diffHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        maybeInjectNativeSettingRow(param.args);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "SettingItemDiff inject err: " + t);
+                    }
+                }
+            };
+            for (Constructor<?> c : diffCls.getDeclaredConstructors()) {
+                XposedBridge.hookMethod(c, diffHook);
+                ctorHooked++;
+            }
+            XposedBridge.log(TAG + "UpdatePrompt: " + SETTING_DIFF_CLASS + " ctors hooked=" + ctorHooked);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "UpdatePrompt hook SettingItemDiff failed: " + t);
+        }
+
+        // 原生设置条目点击拦截：hook 未混淆的 MultiTypeAdapter.onBindViewHolder
+        try {
+            Class<?> adapterCls = XposedHelpers.findClass(MULTITYPE_ADAPTER_CLASS, cl);
+            XposedBridge.hookAllMethods(adapterCls, "onBindViewHolder", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        maybeBindSaveFixRowClick(param.thisObject, param.args);
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + "UpdatePrompt: " + MULTITYPE_ADAPTER_CLASS + ".onBindViewHolder 已 hook");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "UpdatePrompt hook MultiTypeAdapter failed: " + t);
+        }
+    }
+
+    private static Activity getSettingActivity() {
+        WeakReference<Activity> ref = sSettingAct;
+        return ref == null ? null : ref.get();
+    }
+
+    private static String settingRowRightText(Activity act) {
+        if (latestJson != null && act != null) {
+            Result r = parse(latestJson);
+            LocalVersion local = localVersion(act);
+            if (r != null && r.versionCode > local.versionCode && r.versionCode != dismissed(act)) {
+                return "有新版 v" + r.versionName;
+            }
+        }
+        return modeShortLabel(act);
+    }
+
+    private static boolean isMainSettingList(List<?> list) {
+        for (Object item : list) {
+            if (item == null) continue;
+            String ts = item.toString();
+            if (ts == null || !ts.startsWith("SettingNewBean(")) continue;
+            for (String marker : MAIN_SETTING_MARKERS) {
+                if (ts.contains("leftText=" + marker)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean ensureBeanMeta(Object sample) {
+        if (sBeanClass == sample.getClass() && sBeanCtor != null && sLeftTextField != null && sRightTextField != null) {
+            return true;
+        }
+        try {
+            Class<?> cls = sample.getClass();
+            String ts = sample.toString();
+            if (ts == null || !ts.startsWith("SettingNewBean(") || !ts.endsWith(")")) {
+                XposedBridge.log(TAG + "ensureBeanMeta bad toString: " + ts);
+                return false;
+            }
+            String inner = ts.substring("SettingNewBean(".length(), ts.length() - 1);
+            List<String> names = new ArrayList<>();
+            int idx = 0;
+            int len = inner.length();
+            while (idx < len) {
+                int eq = inner.indexOf('=', idx);
+                if (eq <= idx) break;
+                String name = inner.substring(idx, eq).trim();
+                int pos = eq + 1;
+                int depthParen = 0;
+                int depthBracket = 0;
+                int depthBrace = 0;
+                int nextComma = -1;
+                while (pos < len) {
+                    char ch = inner.charAt(pos);
+                    if (ch == '(') depthParen++;
+                    else if (ch == ')' && depthParen > 0) depthParen--;
+                    else if (ch == '[') depthBracket++;
+                    else if (ch == ']' && depthBracket > 0) depthBracket--;
+                    else if (ch == '{') depthBrace++;
+                    else if (ch == '}' && depthBrace > 0) depthBrace--;
+                    else if (ch == ',' && depthParen == 0 && depthBracket == 0 && depthBrace == 0
+                            && pos + 1 < len && inner.charAt(pos + 1) == ' ') {
+                        int lookEq = inner.indexOf('=', pos + 2);
+                        if (lookEq > pos + 2) {
+                            String candidate = inner.substring(pos + 2, lookEq).trim();
+                            if (candidate.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                                nextComma = pos;
+                                break;
+                            }
+                        }
+                    }
+                    pos++;
+                }
+                names.add(name);
+                if (nextComma < 0) break;
+                idx = nextComma + 2;
+            }
+            if (names.size() < 8) {
+                XposedBridge.log(TAG + "ensureBeanMeta too few names=" + names.size());
+                return false;
+            }
+
+            // 查找与字段数量匹配的完整主构造函数
+            Constructor<?> bestCtor = null;
+            for (Constructor<?> c : cls.getDeclaredConstructors()) {
+                if (c.getParameterTypes().length == names.size()) {
+                    bestCtor = c;
+                    break;
+                }
+            }
+            if (bestCtor == null) {
+                StringBuilder sb = new StringBuilder();
+                for (Constructor<?> c : cls.getDeclaredConstructors()) {
+                    sb.append(c.getParameterTypes().length).append(',');
+                }
+                XposedBridge.log(TAG + "ensureBeanMeta no ctor match names=" + names.size() + " ctors=" + sb + " names=" + names);
+                return false;
+            }
+            bestCtor.setAccessible(true);
+
+            // 按非静态字段声明顺序映射 leftText / rightText / rightTextColor / type
+            List<Field> instanceFields = new ArrayList<>();
+            for (Field f : cls.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers())) {
+                    f.setAccessible(true);
+                    instanceFields.add(f);
+                }
+            }
+            int leftIdx = names.indexOf("leftText");
+            int rightIdx = names.indexOf("rightText");
+            int rightColorIdx = names.indexOf("rightTextColor");
+            int leftIconIdx = names.indexOf("leftIconRes");
+            int typeIdx = names.indexOf("type");
+            if (leftIdx < 0 || rightIdx < 0 || typeIdx < 0) {
+                XposedBridge.log(TAG + "ensureBeanMeta missing idx left=" + leftIdx + " right=" + rightIdx + " type=" + typeIdx);
+                return false;
+            }
+
+            // 按字段类型验证匹配（Kotlin 数据类与 toString 顺序一致）
+            Field leftF = findMatchingField(cls, instanceFields, leftIdx, sample, "leftText");
+            Field rightF = findMatchingField(cls, instanceFields, rightIdx, sample, "rightText");
+            Field rightColorF = rightColorIdx >= 0 && rightColorIdx < instanceFields.size()
+                    && instanceFields.get(rightColorIdx).getType() == int.class
+                    ? instanceFields.get(rightColorIdx) : null;
+            Field leftIconF = leftIconIdx >= 0 && leftIconIdx < instanceFields.size()
+                    && (instanceFields.get(leftIconIdx).getType() == int.class
+                        || instanceFields.get(leftIconIdx).getType() == Integer.class)
+                    ? instanceFields.get(leftIconIdx) : null;
+
+            Class<?> typeCls = bestCtor.getParameterTypes()[typeIdx];
+            Object typeVal = null;
+            if (typeCls.isEnum()) {
+                Object[] constants = typeCls.getEnumConstants();
+                if (constants != null) {
+                    for (Object ec : constants) {
+                        if ("TEXT_TEXT_ARROW".equals(String.valueOf(ec))) {
+                            typeVal = ec;
+                            break;
+                        }
+                    }
+                    if (typeVal == null) {
+                        for (Object ec : constants) {
+                            if ("TEXT_ARROW".equals(String.valueOf(ec))) {
+                                typeVal = ec;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (leftF == null || rightF == null || typeVal == null) {
+                XposedBridge.log(TAG + "ensureBeanMeta null meta leftF=" + leftF + " rightF=" + rightF
+                        + " typeVal=" + typeVal + " typeCls=" + typeCls.getName()
+                        + " isEnum=" + typeCls.isEnum() + " typeIdx=" + typeIdx);
+                return false;
+            }
+
+            sBeanClass = cls;
+            sBeanCtor = bestCtor;
+            sBeanFieldNames = names.toArray(new String[0]);
+            sLeftTextField = leftF;
+            sRightTextField = rightF;
+            sRightTextColorField = rightColorF;
+            sLeftIconResField = leftIconF;
+            sTypeTextTextArrow = typeVal;
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ensureBeanMeta err: " + t);
+            return false;
+        }
+    }
+
+    private static Field findMatchingField(Class<?> cls, List<Field> instanceFields,
+                                           int toStringIdx, Object sample, String label) {
+        if (toStringIdx >= 0 && toStringIdx < instanceFields.size()) {
+            Field f = instanceFields.get(toStringIdx);
+            if (f.getType() == String.class) return f;
+        }
+        // Fallback: 从 toString 解析目标值反查唯一 String 字段
+        String ts = sample.toString();
+        String key = label + "=";
+        int start = ts.indexOf(key);
+        if (start >= 0) {
+            start += key.length();
+            int end = ts.indexOf(", ", start);
+            String val = end >= 0 ? ts.substring(start, end) : ts.substring(start, ts.length() - 1);
+            if (!val.isEmpty()) {
+                for (Field f : instanceFields) {
+                    if (f.getType() != String.class) continue;
+                    try {
+                        if (val.equals(f.get(sample))) return f;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object createSaveFixSettingBean(Activity act, Object sample) {
+        if (!ensureBeanMeta(sample)) return null;
+        try {
+            Class<?>[] paramTypes = sBeanCtor.getParameterTypes();
+            String[] names = sBeanFieldNames;
+            Object[] ctorArgs = new Object[paramTypes.length];
+            int sampleRightColor = 0;
+            if (sRightTextColorField != null) {
+                try {
+                    sampleRightColor = sRightTextColorField.getInt(sample);
+                } catch (Throwable ignored) {}
+            }
+            int sampleLeftIconRes = readLeftIconRes(sample);
+            for (int i = 0; i < paramTypes.length; i++) {
+                String n = i < names.length ? names[i] : "";
+                Class<?> t = paramTypes[i];
+                if ("leftText".equals(n)) {
+                    ctorArgs[i] = ENTRY_TITLE;
+                } else if ("rightText".equals(n)) {
+                    ctorArgs[i] = settingRowRightText(act);
+                } else if ("rightTextColor".equals(n) && t == int.class) {
+                    ctorArgs[i] = Integer.valueOf(sampleRightColor);
+                } else if ("leftIconRes".equals(n) && (t == int.class || t == Integer.class)) {
+                    ctorArgs[i] = Integer.valueOf(sampleLeftIconRes);
+                } else if ("isTopRadius".equals(n) && t == boolean.class) {
+                    ctorArgs[i] = Boolean.TRUE;
+                } else if ("isBottomRadius".equals(n) && t == boolean.class) {
+                    ctorArgs[i] = Boolean.TRUE;
+                } else if ("type".equals(n)) {
+                    ctorArgs[i] = sTypeTextTextArrow;
+                } else if (t == String.class) {
+                    ctorArgs[i] = "";
+                } else if (t == int.class) {
+                    ctorArgs[i] = Integer.valueOf(0);
+                } else if (t == boolean.class) {
+                    ctorArgs[i] = Boolean.FALSE;
+                } else if (t == long.class) {
+                    ctorArgs[i] = Long.valueOf(0L);
+                } else {
+                    ctorArgs[i] = null;
+                }
+            }
+            return sBeanCtor.newInstance(ctorArgs);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "createSaveFixSettingBean err: " + t);
+            return null;
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void maybeInjectNativeSettingRow(Object[] args) {
+        Activity act = getSettingActivity();
+        if (act == null) return;
+        if (args == null || args.length < 2 || !(args[1] instanceof List)) {
+            XposedBridge.log(TAG + "SettingItemDiff called with unexpected args len="
+                    + (args == null ? -1 : args.length));
+            return;
+        }
+        List newList = (List) args[1];
+        if (newList.isEmpty()) {
+            XposedBridge.log(TAG + "SettingItemDiff newList empty");
+            return;
+        }
+
+        Object sample = null;
+        Object sampleWithIcon = null;
+        for (int i = 0; i < newList.size(); i++) {
+            Object item = newList.get(i);
+            if (item == null) continue;
+            if (isSaveFixSettingBean(item)) {
+                try {
+                    if (sRightTextField != null) {
+                        sRightTextField.set(item, settingRowRightText(act));
+                    }
+                } catch (Throwable ignored) {}
+                sInjectedBean = new WeakReference<>(item);
+                sNativeInjected = true;
+                return;
+            }
+            String ts = item.toString();
+            if (ts != null && ts.startsWith("SettingNewBean(")) {
+                if (sample == null) sample = item;
+                if (sampleWithIcon == null && parseLeftIconResFromToString(ts) != 0) {
+                    sampleWithIcon = item;
+                }
+            }
+        }
+        if (sampleWithIcon != null) sample = sampleWithIcon;
+        if (sample == null) return;
+        if (!isMainSettingList(newList)) return;
+
+        Object bean = createSaveFixSettingBean(act, sample);
+        if (bean == null) {
+            XposedBridge.log(TAG + "SettingItemDiff createSaveFixSettingBean returned null");
+            return;
+        }
+        newList.add(0, bean);
+        sInjectedBean = new WeakReference<>(bean);
+        sNativeInjected = true;
+        XposedBridge.log(TAG + "native SettingNewBean injected at top of SettingActivityV2");
+    }
+
+    private static boolean isSaveFixSettingBean(Object item) {
+        if (item == null) return false;
+        WeakReference<Object> ref = sInjectedBean;
+        if (ref != null && ref.get() == item) return true;
+        if (sLeftTextField != null && sBeanClass == item.getClass()) {
+            try {
+                return ENTRY_TITLE.equals(sLeftTextField.get(item));
+            } catch (Throwable ignored) {}
+        }
+        if (sBeanClass != null && item.getClass() != sBeanClass) return false;
+        String ts = item.toString();
+        return ts != null && ts.startsWith("SettingNewBean(") && ts.contains("leftText=" + ENTRY_TITLE + ",");
+    }
+
+    private static List<?> getAdapterItems(Object adapter) {
+        if (adapter == null) return null;
+        if (!sAdapterItemsSearched) {
+            sAdapterItemsSearched = true;
+            try {
+                for (Field f : adapter.getClass().getDeclaredFields()) {
+                    if (List.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        sAdapterItemsField = f;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (sAdapterItemsField != null) {
+            try {
+                Object v = sAdapterItemsField.get(adapter);
+                if (v instanceof List) return (List<?>) v;
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Method m = adapter.getClass().getMethod("getItems");
+            Object v = m.invoke(adapter);
+            if (v instanceof List) return (List<?>) v;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void maybeBindSaveFixRowClick(Object adapter, Object[] args) {
+        final Activity act = getSettingActivity();
+        if (act == null || !sNativeInjected || args == null || args.length < 2) return;
+        if (!(args[1] instanceof Integer)) return;
+        int pos = ((Integer) args[1]).intValue();
+        List<?> items = getAdapterItems(adapter);
+        if (items == null || pos < 0 || pos >= items.size()) return;
+        Object item = items.get(pos);
+        Object holder = args[0];
+        if (holder == null) return;
+        final View itemView;
+        try {
+            Object v = XposedHelpers.getObjectField(holder, "itemView");
+            if (!(v instanceof View)) return;
+            itemView = (View) v;
+        } catch (Throwable ignored) {
+            return;
+        }
+
+        if (!isSaveFixSettingBean(item)) {
+            if (Boolean.TRUE.equals(itemView.getTag(TAG_SAVEFIX_ROW))) {
+                itemView.setTag(TAG_SAVEFIX_ROW, null);
+                Object origMargin = itemView.getTag(TAG_ORIG_BOTTOM_MARGIN);
+                if (origMargin instanceof Integer
+                        && itemView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) itemView.getLayoutParams();
+                    lp.bottomMargin = ((Integer) origMargin).intValue();
+                    itemView.setLayoutParams(lp);
+                }
+                itemView.setTag(TAG_ORIG_BOTTOM_MARGIN, null);
+            }
+            return;
+        }
+
+        if (itemView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) itemView.getLayoutParams();
+            if (itemView.getTag(TAG_ORIG_BOTTOM_MARGIN) == null) {
+                itemView.setTag(TAG_ORIG_BOTTOM_MARGIN, Integer.valueOf(lp.bottomMargin));
+            }
+            int gap = dp(act, 12);
+            if (lp.bottomMargin != gap) {
+                lp.bottomMargin = gap;
+                itemView.setLayoutParams(lp);
+            }
+        }
+
+        sSettingAdapter = new WeakReference<>(adapter);
+        sSettingAdapterPos = pos;
+        itemView.setTag(TAG_SAVEFIX_ROW, Boolean.TRUE);
+        final View.OnClickListener clickListener = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!Boolean.TRUE.equals(v.getTag(TAG_SAVEFIX_ROW))) return;
+                Activity cur = getSettingActivity();
+                if (cur != null && !cur.isFinishing()) {
+                    showPanel(cur);
+                }
+            }
+        };
+        itemView.setClickable(true);
+        itemView.setOnClickListener(clickListener);
+        applySaveFixRowIcon(itemView);
+        itemView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (Boolean.TRUE.equals(itemView.getTag(TAG_SAVEFIX_ROW))) {
+                    itemView.setClickable(true);
+                    itemView.setOnClickListener(clickListener);
+                    applySaveFixRowIcon(itemView);
+                }
+            }
+        });
+    }
+
+    private static int readLeftIconRes(Object sample) {
+        if (sample == null) return 0;
+        if (sLeftIconResField != null) {
+            try {
+                Object v = sLeftIconResField.get(sample);
+                if (v instanceof Integer) {
+                    int iv = ((Integer) v).intValue();
+                    if (iv != 0) return iv;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return parseLeftIconResFromToString(sample.toString());
+    }
+
+    private static int parseLeftIconResFromToString(String ts) {
+        if (ts == null) return 0;
+        String key = "leftIconRes=";
+        int idx = ts.indexOf(key);
+        if (idx < 0) return 0;
+        idx += key.length();
+        int end = idx;
+        while (end < ts.length()) {
+            char c = ts.charAt(end);
+            if (c >= '0' && c <= '9') end++;
+            else break;
+        }
+        if (end <= idx) return 0;
+        try {
+            return Integer.parseInt(ts.substring(idx, end));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static TextView findTitleTextView(View v) {
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && ENTRY_TITLE.equals(cs.toString().trim())) {
+                return (TextView) v;
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                TextView found = findTitleTextView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void applySaveFixRowIcon(View itemView) {
+        if (itemView == null) return;
+        try {
+            TextView titleTv = findTitleTextView(itemView);
+            if (titleTv == null) return;
+            android.view.ViewParent p = titleTv.getParent();
+            if (!(p instanceof ViewGroup)) return;
+            ViewGroup row = (ViewGroup) p;
+            int tvIdx = row.indexOfChild(titleTv);
+            android.widget.ImageView iconView = null;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View c = row.getChildAt(i);
+                if (c instanceof android.widget.ImageView) {
+                    iconView = (android.widget.ImageView) c;
+                    if (i < tvIdx) break;
+                }
+            }
+            if (iconView == null) return;
+            iconView.setVisibility(View.VISIBLE);
+            iconView.clearColorFilter();
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                iconView.setImageTintList(null);
+            }
+            iconView.setImageDrawable(new SaveFixIconDrawable(titleTv.getCurrentTextColor()));
+        } catch (Throwable ignored) {}
+    }
+
+    private static final class SaveFixIconDrawable extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path arrowPath = new android.graphics.Path();
+        private final android.graphics.Path trayPath = new android.graphics.Path();
+
+        SaveFixIconDrawable(int color) {
+            paint.setColor(color);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            float s = Math.min(w, h);
+            if (s <= 0f) return;
+
+            float ox = b.left + (w - s) * 0.5f;
+            float oy = b.top + (h - s) * 0.5f;
+            float cx = ox + s * 0.5f;
+            paint.setStrokeWidth(Math.max(2f, s * 0.072f));
+
+            // 垂直下载箭杆
+            canvas.drawLine(cx, oy + s * 0.16f, cx, oy + s * 0.61f, paint);
+
+            // 箭头
+            arrowPath.reset();
+            arrowPath.moveTo(cx - s * 0.17f, oy + s * 0.45f);
+            arrowPath.lineTo(cx, oy + s * 0.62f);
+            arrowPath.lineTo(cx + s * 0.17f, oy + s * 0.45f);
+            canvas.drawPath(arrowPath, paint);
+
+            // 底部圆角托盘
+            float left = ox + s * 0.16f;
+            float right = ox + s * 0.84f;
+            float top = oy + s * 0.60f;
+            float bottom = oy + s * 0.84f;
+            float r = s * 0.10f;
+            trayPath.reset();
+            trayPath.moveTo(left, top);
+            trayPath.lineTo(left, bottom - r);
+            trayPath.quadTo(left, bottom, left + r, bottom);
+            trayPath.lineTo(right - r, bottom);
+            trayPath.quadTo(right, bottom, right, bottom - r);
+            trayPath.lineTo(right, top);
+            canvas.drawPath(trayPath, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private static void refreshInjectedRowText(Activity act) {
+        Object bean = sInjectedBean == null ? null : sInjectedBean.get();
+        if (bean != null && sRightTextField != null) {
+            try {
+                sRightTextField.set(bean, settingRowRightText(act));
+            } catch (Throwable ignored) {}
+        }
+        Object adapter = sSettingAdapter == null ? null : sSettingAdapter.get();
+        int pos = sSettingAdapterPos;
+        if (adapter != null && pos >= 0) {
+            try {
+                XposedHelpers.callMethod(adapter, "notifyItemChanged", Integer.valueOf(pos));
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -159,9 +1050,9 @@ public final class UpdatePrompt {
         final String versionName;
         final String changelog;
         final String downloadUrl;
-        final java.util.List<String> downloads;
+        final List<String> downloads;
 
-        Result(int vc, String vn, String cl, String du, java.util.List<String> dls) {
+        Result(int vc, String vn, String cl, String du, List<String> dls) {
             versionCode = vc;
             versionName = vn;
             changelog = cl;
@@ -174,7 +1065,7 @@ public final class UpdatePrompt {
         try {
             org.json.JSONObject o = new org.json.JSONObject(json);
             String du = "";
-            java.util.List<String> dls = new java.util.ArrayList<String>();
+            List<String> dls = new ArrayList<String>();
             org.json.JSONArray da = o.optJSONArray("downloads");
             if (da != null) {
                 for (int i = 0; i < da.length(); i++) {
@@ -213,13 +1104,21 @@ public final class UpdatePrompt {
                 if (c.getResponseCode() != 200) {
                     continue;
                 }
-                InputStream is = c.getInputStream();
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-                is.close();
-                String text = new String(bo.toByteArray(), "UTF-8");
+                InputStream is = null;
+                byte[] bodyBytes;
+                try {
+                    is = c.getInputStream();
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+                    bodyBytes = bo.toByteArray();
+                } finally {
+                    if (is != null) {
+                        try { is.close(); } catch (Throwable ignored) {}
+                    }
+                }
+                String text = new String(bodyBytes, "UTF-8");
                 Result parsed = parse(text);
                 if (parsed == null || parsed.versionCode <= 0) continue;
                 okSamples++;
@@ -227,7 +1126,6 @@ public final class UpdatePrompt {
                     bestVc = parsed.versionCode;
                     bestJson = text;
                 }
-                // 自动检查命中首个有效实时源即止；手动强刷多采样 1 个镜像取最高 versionCode 防单点缓存滞后
                 if (!sampleMultiple || okSamples >= 2) {
                     break;
                 }
@@ -242,47 +1140,83 @@ public final class UpdatePrompt {
         return bestJson;
     }
 
-    /** 后台检查更新。force=true 忽略缓存强拉;banner=true 有新版时弹主页横幅;cb 在 UI 线程回调结果(可能 null=失败)。 */
     private interface CheckCallback {
         void onResult(Result r);
     }
 
-    private static void runCheck(final Activity act, final TextView tv, final boolean force,
+    private static final List<CheckCallback> PENDING_CBS = new ArrayList<CheckCallback>();
+
+    private static void runCheck(final Activity act, final boolean force,
                                  final boolean banner, final CheckCallback cb) {
         long now = System.currentTimeMillis();
         if (!force) {
             if (latestJson != null && now - lastCheckAt < CHECK_INTERVAL_MS) {
-                deliver(act, tv, parse(latestJson), banner, cb);
+                deliver(act, parse(latestJson), banner, cb);
                 return;
             }
-            if (checkingNow || (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS)) {
-                if (latestJson != null) deliver(act, tv, parse(latestJson), banner, cb);
-                return;
+            synchronized (PENDING_CBS) {
+                if (checkingNow) {
+                    if (cb != null) PENDING_CBS.add(cb);
+                    return;
+                }
+                if (lastAttemptAt > 0 && now - lastAttemptAt < RETRY_INTERVAL_MS) {
+                    if (latestJson != null) deliver(act, parse(latestJson), banner, cb);
+                    else if (cb != null) cb.onResult(null);
+                    return;
+                }
+                checkingNow = true;
+                lastAttemptAt = now;
+            }
+        } else {
+            synchronized (PENDING_CBS) {
+                if (checkingNow) {
+                    if (cb != null) PENDING_CBS.add(cb);
+                    return;
+                }
+                checkingNow = true;
+                lastAttemptAt = now;
             }
         }
-        checkingNow = true;
-        lastAttemptAt = now;
         new Thread(new Runnable() {
             @Override
             public void run() {
                 String json = null;
+                Result parsed = null;
+                final List<CheckCallback> waiters;
                 try {
                     json = fetch(force);
                     if (json != null) {
                         latestJson = json;
                         lastCheckAt = System.currentTimeMillis();
                     }
+                    parsed = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
+                } catch (Throwable ignored) {
                 } finally {
-                    checkingNow = false;
+                    synchronized (PENDING_CBS) {
+                        checkingNow = false;
+                        waiters = new ArrayList<CheckCallback>(PENDING_CBS);
+                        PENDING_CBS.clear();
+                    }
                 }
-                final Result r = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
+                final Result r = parsed;
                 if (act != null) {
                     act.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            deliver(act, tv, r, banner, cb);
+                            deliver(act, r, banner, cb);
+                            for (int i = 0; i < waiters.size(); i++) {
+                                try {
+                                    waiters.get(i).onResult(r);
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     });
+                } else {
+                    for (int i = 0; i < waiters.size(); i++) {
+                        try {
+                            waiters.get(i).onResult(r);
+                        } catch (Throwable ignored) {}
+                    }
                 }
             }
         }, "xhs-savefix-upd").start();
@@ -313,36 +1247,29 @@ public final class UpdatePrompt {
                         return new LocalVersion(vc, vn);
                     }
                 }
-            } catch (Throwable ignored) {
-                // Android 11+ 包可见性限制或隐藏应用列表拦截时回退到编译期常量
-            }
+            } catch (Throwable ignored) {}
         }
         return new LocalVersion(MODULE_VERSION_CODE, MODULE_VERSION);
     }
 
-    private static void deliver(Activity act, TextView tv, Result r, boolean banner, CheckCallback cb) {
+    private static void deliver(Activity act, Result r, boolean banner, CheckCallback cb) {
         LocalVersion local = localVersion(act);
-        if (tv != null) tv.setText(describe(r, act, local));
         if (r != null && banner && r.versionCode > local.versionCode
-                && act != null && r.versionCode != dismissed(act)) {
+                && act != null && !act.isFinishing()
+                && !(android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())
+                && r.versionCode != dismissed(act)) {
             showBanner(act, r, local);
         }
         if (cb != null) cb.onResult(r);
     }
 
-    private static String describe(Result r, Activity act, LocalVersion local) {
-        if (r == null) return "检查失败:所有镜像都不可达,稍后再试";
-        if (r.versionCode <= local.versionCode) return "已是最新版本 v" + local.versionName;
-        StringBuilder sb = new StringBuilder("发现新版本 v").append(r.versionName)
-                .append("（当前 v").append(local.versionName).append("）");
-        if (r.changelog != null && !r.changelog.isEmpty()) sb.append("\n\n").append(r.changelog);
-        if (act != null && r.versionCode == dismissed(act)) sb.append("\n\n（你已选择忽略此版本）");
-        return sb.toString();
-    }
-
     // ---------- 主页横幅 ----------
 
     private static void showBanner(final Activity act, final Result r, final LocalVersion local) {
+        if (act == null || act.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
         try {
             final ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
             if (content == null) return;
@@ -356,7 +1283,7 @@ public final class UpdatePrompt {
             bar.setId(BANNER_ID);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
-            bar.setBackgroundColor(0xFFFF2442); // 小红书红
+            bar.setBackgroundColor(BatchImagePicker.COLOR_XHS_RED);
             bar.setPadding(dp(act, 14), statusBarH(act) + dp(act, 8), dp(act, 10), dp(act, 8));
             if (android.os.Build.VERSION.SDK_INT >= 21) {
                 bar.setElevation(dp(act, 16));
@@ -364,7 +1291,7 @@ public final class UpdatePrompt {
             bar.setClickable(true);
 
             TextView tv = new TextView(act);
-            tv.setText("🔄 XHS SaveFix 有新版 v" + r.versionName
+            tv.setText("XHS SaveFix 有新版 v" + r.versionName
                     + "（当前 v" + local.versionName + "）· 点击更新");
             tv.setTextColor(Color.WHITE);
             tv.setTextSize(14f);
@@ -374,7 +1301,7 @@ public final class UpdatePrompt {
             close.setText("✕");
             close.setTextColor(0xFFFFE1E6);
             close.setTextSize(16f);
-            close.setPadding(dp(act, 14), 0, dp(act, 6), 0);
+            close.setPadding(dp(act, 14), dp(act, 8), dp(act, 8), dp(act, 8));
             bar.addView(close, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -397,12 +1324,13 @@ public final class UpdatePrompt {
             content.addView(bar, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
             bar.bringToFront();
-            // 冷启动时宿主可能稍后重建/插入顶栏视图，延迟复核确保横幅不被覆盖或清空
             content.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        if (act.isFinishing() || r.versionCode == dismissed(act)) return;
+                        if (act.isFinishing()
+                                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())
+                                || r.versionCode == dismissed(act)) return;
                         ViewGroup curContent = (ViewGroup) act.findViewById(android.R.id.content);
                         if (curContent == null) return;
                         View curBar = curContent.findViewById(BANNER_ID);
@@ -421,45 +1349,75 @@ public final class UpdatePrompt {
     }
 
     private static void openDownloadChoice(final Activity act, final Result r) {
-        if (r == null) return;
-        if (r.downloads == null || r.downloads.size() <= 1 || act == null || act.isFinishing()) {
-            openUrl(act, r.downloadUrl);
+        if (r == null || act == null) return;
+        String fallbackUrl = (r.downloadUrl != null && !r.downloadUrl.isEmpty())
+                ? r.downloadUrl : (REPO_URL + "/releases/latest");
+        boolean dead = act.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed());
+        if (r.downloads == null || r.downloads.size() <= 1 || dead) {
+            openUrl(act, fallbackUrl);
             return;
         }
-        final java.util.List<String> urls = r.downloads;
-        String[] labels = new String[urls.size()];
+        final List<String> urls = r.downloads;
+        LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
+        int padH = dp(act, 16);
+        root.setPadding(0, 0, 0, BatchImagePicker.navBarInset(act) + dp(act, 14));
+
+        TextView header = new TextView(act);
+        header.setText("选择下载源 · v" + r.versionName);
+        header.setTextSize(16f);
+        header.setTypeface(null, Typeface.BOLD);
+        header.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        header.setGravity(Gravity.CENTER);
+        header.setPadding(padH, dp(act, 8), padH, dp(act, 14));
+        root.addView(header);
+
+        LinearLayout card = makeGroupCard(act);
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         for (int i = 0; i < urls.size(); i++) {
-            String u = urls.get(i);
+            final String u = urls.get(i);
+            String label;
             if (u.contains("ghproxy") || u.contains("gh-proxy")) {
-                labels[i] = "🚀 国内加速直链 (ghproxy · 推荐)";
+                label = "国内加速直链 (ghproxy · 推荐)";
             } else if (u.contains("fastly.jsdelivr.net")) {
-                labels[i] = "⚡ 国内 CDN 镜像 (Fastly jsDelivr)";
+                label = "国内 CDN 镜像 (Fastly jsDelivr)";
             } else if (u.contains("cdn.jsdelivr.net")) {
-                labels[i] = "🌐 jsDelivr 主镜像 (cdn.jsdelivr.net)";
+                label = "jsDelivr 主镜像";
             } else if (u.contains("t.me/")) {
-                labels[i] = "🍠 Telegram 官方群 (红🍠种地 · 置顶直下)";
+                label = "Telegram 官方群 (置顶直下)";
             } else if (u.contains("Xposed-Modules-Repo")) {
-                labels[i] = "📦 LSPosed 模块仓库 Release 页";
+                label = "LSPosed 模块仓库 Release 页";
             } else {
-                labels[i] = "🐙 GitHub 官方 Release 页";
+                label = "GitHub 官方 Release 页";
             }
+            if (i > 0) card.addView(makeDivider(act));
+            card.addView(makeArrowRow(act, label, "", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    dialog.dismiss();
+                    openUrl(act, u);
+                }
+            }));
         }
-        String title = "下载 XHS SaveFix v" + r.versionName;
-        new AlertDialog.Builder(act)
-                .setTitle(title)
-                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        if (which >= 0 && which < urls.size()) {
-                            openUrl(act, urls.get(which));
-                        }
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        ScrollView scroll = new ScrollView(act);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.leftMargin = padH;
+        cardLp.rightMargin = padH;
+        LinearLayout cardWrap = new LinearLayout(act);
+        cardWrap.setOrientation(LinearLayout.VERTICAL);
+        cardWrap.addView(card, cardLp);
+        scroll.addView(cardWrap, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dialog.show();
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
-    // ---------- 设置页入口 ----------
+    // ---------- 兜底悬浮入口（仅原生注入未命中时启用） ----------
 
     private static void addSettingsPill(final Activity act) {
         try {
@@ -468,24 +1426,27 @@ public final class UpdatePrompt {
 
             TextView pill = new TextView(act);
             pill.setId(PILL_ID);
-            pill.setText("SaveFix ⚙");
-            pill.setTextColor(Color.WHITE);
-            pill.setTextSize(12f);
+            pill.setText("SaveFix");
+            pill.setTextColor(BatchImagePicker.colorTextPrimary(act));
+            pill.setTextSize(12.5f);
             pill.setTypeface(null, Typeface.BOLD);
             pill.setGravity(Gravity.CENTER);
-            pill.setPadding(dp(act, 14), dp(act, 8), dp(act, 14), dp(act, 8));
+            pill.setPadding(dp(act, 14), dp(act, 7), dp(act, 14), dp(act, 7));
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xCCFF2442);
-            bg.setCornerRadius(dp(act, 20));
+            bg.setColor(BatchImagePicker.colorSurface(act));
+            bg.setStroke(Math.max(1, dp(act, 0.5f)), BatchImagePicker.colorDivider(act));
+            bg.setCornerRadius(dp(act, 18));
             pill.setBackground(bg);
-            pill.setElevation(dp(act, 4));
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                pill.setElevation(dp(act, 4));
+            }
             pill.setClickable(true);
 
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.gravity = Gravity.BOTTOM | Gravity.END;
+            lp.gravity = Gravity.TOP | Gravity.END;
             lp.rightMargin = dp(act, 16);
-            lp.bottomMargin = dp(act, 40);
+            lp.topMargin = statusBarH(act) + dp(act, 52);
             pill.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -498,211 +1459,517 @@ public final class UpdatePrompt {
         }
     }
 
+    // ---------- 原生风格分组底部抽屉面板 ----------
+
     private static void showPanel(final Activity act) {
         final LocalVersion local = localVersion(act);
-        final TextView tv = new TextView(act);
-        tv.setTextSize(14f);
-        tv.setLineSpacing(dp(act, 2), 1f);
-        tv.setPadding(dp(act, 20), dp(act, 8), dp(act, 20), dp(act, 4));
+        final int padH = dp(act, 16);
+        final LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
 
-        // 动作行:检查更新 | GitHub 开源 | 去下载(有新版才显示) | 忽略此版本(有新版才显示)
-        final LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(act, 12), dp(act, 6), dp(act, 12), dp(act, 4));
+        // 标题栏
+        LinearLayout topBar = new LinearLayout(act);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(padH, dp(act, 8), padH, dp(act, 10));
 
-        final TextView dlBtn = chip(act, "去下载");
-        final TextView ignBtn = chip(act, "忽略此版本");
-        dlBtn.setVisibility(View.GONE);
-        ignBtn.setVisibility(View.GONE);
+        TextView titleTv = new TextView(act);
+        titleTv.setText(ENTRY_TITLE);
+        titleTv.setTextSize(17f);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        topBar.addView(titleTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView checkBtn = chip(act, "检查更新");
-        checkBtn.setOnClickListener(new View.OnClickListener() {
+        TextView verBadge = new TextView(act);
+        verBadge.setText("v" + local.versionName);
+        verBadge.setTextSize(11.5f);
+        verBadge.setTextColor(BatchImagePicker.colorTextSecondary(act));
+        verBadge.setPadding(dp(act, 7), dp(act, 2), dp(act, 7), dp(act, 2));
+        GradientDrawable vbg = new GradientDrawable();
+        vbg.setColor(BatchImagePicker.colorSecondaryFill(act));
+        vbg.setCornerRadius(dp(act, 10));
+        verBadge.setBackground(vbg);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.leftMargin = dp(act, 8);
+        topBar.addView(verBadge, vlp);
+
+        View spacer = new View(act);
+        topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView closeTv = new TextView(act);
+        closeTv.setText("完成");
+        closeTv.setTextSize(14.5f);
+        closeTv.setTypeface(null, Typeface.BOLD);
+        closeTv.setTextColor(BatchImagePicker.COLOR_XHS_RED);
+        closeTv.setPadding(dp(act, 8), dp(act, 4), dp(act, 2), dp(act, 4));
+        closeTv.setBackground(BatchImagePicker.wrapRipple(act, null, false));
+        closeTv.setClickable(true);
+        closeTv.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                final LocalVersion cur = localVersion(act);
-                tv.setText("当前 v" + cur.versionName + "\n正在检查更新…");
-                runCheck(act, tv, true, false, new CheckCallback() {
+                dialog.dismiss();
+            }
+        });
+        topBar.addView(closeTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout body = new LinearLayout(act);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + dp(act, 18));
+
+        // 分组 1：保存模式（图片 / 视频）
+        body.addView(makeSectionLabel(act, "保存模式（图片 / 视频，立即生效）"));
+        LinearLayout modeCard = makeGroupCard(act);
+        final TextView[] checks = new TextView[3];
+        final String[] modeKeys = {SAVE_MODE_ASK, SAVE_MODE_RAW, SAVE_MODE_COMPRESSED};
+        final String[] modeTitles = {
+                "每次下载时选择",
+                "默认 CDN下载原图 / 视频",
+                "默认原生压缩（JPG / MP4）"
+        };
+        final String[] modeSubs = {
+                "保存图片或视频时弹出清晰度选择抽屉",
+                "直接下载原始文件，跳过二次压缩与加水印",
+                "小红书自带保存流程（受移除水印开关控制）"
+        };
+        final String[] modeToasts = {
+                "已切换：每次下载时选择",
+                "已切换：默认 CDN下载原图 / 视频",
+                "已切换：默认原生压缩（JPG / MP4）"
+        };
+
+        final Runnable refreshChecks = new Runnable() {
+            @Override
+            public void run() {
+                String cur = getSaveMode(act);
+                for (int i = 0; i < 3; i++) {
+                    boolean active = modeKeys[i].equals(cur);
+                    checks[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+                }
+            }
+        };
+
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            if (i > 0) modeCard.addView(makeDivider(act));
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+            row.setBackground(BatchImagePicker.wrapRipple(act, null, false));
+            row.setClickable(true);
+
+            LinearLayout textCol = new LinearLayout(act);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+
+            TextView t = new TextView(act);
+            t.setText(modeTitles[i]);
+            t.setTextSize(15f);
+            t.setTextColor(BatchImagePicker.colorTextPrimary(act));
+            textCol.addView(t);
+
+            TextView sub = new TextView(act);
+            sub.setText(modeSubs[i]);
+            sub.setTextSize(12.5f);
+            sub.setTextColor(BatchImagePicker.colorTextMuted(act));
+            sub.setPadding(0, dp(act, 2), 0, 0);
+            textCol.addView(sub);
+
+            row.addView(textCol, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tick = new TextView(act);
+            tick.setText("✓");
+            tick.setTextSize(16f);
+            tick.setTypeface(null, Typeface.BOLD);
+            tick.setTextColor(BatchImagePicker.COLOR_XHS_RED);
+            tick.setPadding(dp(act, 10), 0, 0, 0);
+            checks[i] = tick;
+            row.addView(tick, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    setSaveMode(act, modeKeys[idx]);
+                    refreshChecks.run();
+                    refreshInjectedRowText(act);
+                    Toast.makeText(act, modeToasts[idx], Toast.LENGTH_SHORT).show();
+                }
+            });
+            modeCard.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        refreshChecks.run();
+        body.addView(modeCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 分组 2：功能开关
+        body.addView(makeSectionLabel(act, "功能开关"));
+        LinearLayout switchCard = makeGroupCard(act);
+        switchCard.addView(makeSwitchRow(
+                act,
+                "移除水印",
+                "原生保存图片、实况与视频时去除作者水印与 AI 标签（默认开启）",
+                isRemoveWatermarkEnabled(act),
+                new SwitchCallback() {
                     @Override
-                    public void onResult(Result r) {
-                        boolean isNew = r != null && r.versionCode > cur.versionCode;
-                        dlBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
-                        ignBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
+                    public void onToggle(boolean enabled) {
+                        setRemoveWatermarkEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启移除水印" : "已关闭移除水印",
+                                Toast.LENGTH_SHORT).show();
                     }
-                });
-            }
-        });
-        TextView ghBtn = chip(act, "GitHub");
-        ghBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openUrl(act, REPO_URL);
-            }
-        });
-        TextView tgBtn = chip(act, "Telegram 群");
-        tgBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openUrl(act, TG_GROUP_URL);
-            }
-        });
-        dlBtn.setOnClickListener(new View.OnClickListener() {
+                }));
+        switchCard.addView(makeDivider(act));
+        switchCard.addView(makeSwitchRow(
+                act,
+                "显示「⊘禁下载」标签",
+                "在作者关闭下载的帖子时间旁标注（默认关闭）",
+                isDisabledBadgeEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setDisabledBadgeEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启「⊘禁下载」标签" : "已关闭「⊘禁下载」标签",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        switchCard.addView(makeDivider(act));
+        switchCard.addView(makeSwitchRow(
+                act,
+                "跳过已保存的相同图片",
+                "保存原图前校验本地相册，已有相同图片则跳过（默认关闭）",
+                isSkipDuplicateEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setSkipDuplicateEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启：保存时跳过相同图片" : "已关闭：保存时跳过相同图片",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        body.addView(switchCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 分组 3：更新与关于
+        body.addView(makeSectionLabel(act, "更新与关于"));
+        LinearLayout aboutCard = makeGroupCard(act);
+
+        final TextView updateRightTv = new TextView(act);
+        updateRightTv.setText("检查中…");
+        updateRightTv.setTextSize(13.5f);
+        updateRightTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+
+        final TextView changelogTv = new TextView(act);
+        changelogTv.setTextSize(12.5f);
+        changelogTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+        changelogTv.setLineSpacing(dp(act, 2), 1f);
+        changelogTv.setPadding(dp(act, 16), 0, dp(act, 16), dp(act, 12));
+        changelogTv.setVisibility(View.GONE);
+
+        final View dlDiv = makeDivider(act);
+        final View ignDiv = makeDivider(act);
+        dlDiv.setVisibility(View.GONE);
+        ignDiv.setVisibility(View.GONE);
+
+        final View dlRow = makeArrowRow(act, "下载新版本", "", true, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Result r = latestJson == null ? null : parse(latestJson);
-                if (r != null) openDownloadChoice(act, r);
+                if (r != null) {
+                    dialog.dismiss();
+                    openDownloadChoice(act, r);
+                }
             }
         });
-        ignBtn.setOnClickListener(new View.OnClickListener() {
+        dlRow.setVisibility(View.GONE);
+
+        final View[] ignRowRef = new View[1];
+        final View ignRow = makeArrowRow(act, "忽略此版本", "", false, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Result r = latestJson == null ? null : parse(latestJson);
                 if (r != null) setDismissed(act, r.versionCode);
-                dlBtn.setVisibility(View.GONE);
-                ignBtn.setVisibility(View.GONE);
+                dlDiv.setVisibility(View.GONE);
+                dlRow.setVisibility(View.GONE);
+                ignDiv.setVisibility(View.GONE);
+                if (ignRowRef[0] != null) ignRowRef[0].setVisibility(View.GONE);
+                changelogTv.setVisibility(View.GONE);
+                refreshInjectedRowText(act);
+                Toast.makeText(act, "已忽略当前新版提示", Toast.LENGTH_SHORT).show();
             }
         });
-        row.addView(checkBtn, chipLp(act));
-        row.addView(ghBtn, chipLp(act));
-        row.addView(tgBtn, chipLp(act));
-        row.addView(dlBtn, chipLp(act));
-        row.addView(ignBtn, chipLp(act));
+        ignRowRef[0] = ignRow;
+        ignRow.setVisibility(View.GONE);
 
-        final LinearLayout box = new LinearLayout(act);
-        box.setOrientation(LinearLayout.VERTICAL);
-
-        // 图片保存模式选择器(运行时立即生效,无需重启)
-        LinearLayout modeBox = new LinearLayout(act);
-        modeBox.setOrientation(LinearLayout.VERTICAL);
-        modeBox.setPadding(dp(act, 20), dp(act, 14), dp(act, 20), dp(act, 8));
-
-        TextView modeTitle = new TextView(act);
-        modeTitle.setText("图片保存模式（立即生效，无需重启）");
-        modeTitle.setTextSize(14f);
-        modeTitle.setTypeface(null, Typeface.BOLD);
-        modeBox.addView(modeTitle, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        android.widget.RadioGroup rg = new android.widget.RadioGroup(act);
-        rg.setOrientation(android.widget.RadioGroup.VERTICAL);
-        rg.setPadding(0, dp(act, 6), 0, 0);
-
-        android.widget.RadioButton rbAsk = new android.widget.RadioButton(act);
-        rbAsk.setId(MODE_ASK_ID);
-        rbAsk.setText("每次下载时选择清晰度（弹窗询问）");
-        rbAsk.setTextSize(13.5f);
-        rg.addView(rbAsk);
-
-        android.widget.RadioButton rbRaw = new android.widget.RadioButton(act);
-        rbRaw.setId(MODE_RAW_ID);
-        rbRaw.setText("默认 CDN 原图直下（无二次压缩）");
-        rbRaw.setTextSize(13.5f);
-        rg.addView(rbRaw);
-
-        android.widget.RadioButton rbCmp = new android.widget.RadioButton(act);
-        rbCmp.setId(MODE_COMPRESSED_ID);
-        rbCmp.setText("默认小红书原生保存（压缩 JPG，无水印）");
-        rbCmp.setTextSize(13.5f);
-        rg.addView(rbCmp);
-
-        String curMode = getSaveMode(act);
-        if (SAVE_MODE_RAW.equals(curMode)) {
-            rg.check(MODE_RAW_ID);
-        } else if (SAVE_MODE_COMPRESSED.equals(curMode)) {
-            rg.check(MODE_COMPRESSED_ID);
-        } else {
-            rg.check(MODE_ASK_ID);
-        }
-        rg.setOnCheckedChangeListener(new android.widget.RadioGroup.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(android.widget.RadioGroup group, int checkedId) {
-                String mode;
-                String msg;
-                if (checkedId == MODE_RAW_ID) {
-                    mode = SAVE_MODE_RAW;
-                    msg = "已切换：默认 CDN 原图直下";
-                } else if (checkedId == MODE_COMPRESSED_ID) {
-                    mode = SAVE_MODE_COMPRESSED;
-                    msg = "已切换：默认小红书原生保存（压缩 JPG）";
-                } else {
-                    mode = SAVE_MODE_ASK;
-                    msg = "已切换：每次下载时弹窗选择清晰度";
-                }
-                setSaveMode(act, mode);
-                android.widget.Toast.makeText(act, msg, android.widget.Toast.LENGTH_SHORT).show();
-            }
-        });
-        modeBox.addView(rg, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(modeBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        View divider = new View(act);
-        divider.setBackgroundColor(0x22000000);
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(act, 1)));
-        divLp.leftMargin = dp(act, 20);
-        divLp.rightMargin = dp(act, 20);
-        divLp.topMargin = dp(act, 4);
-        divLp.bottomMargin = dp(act, 6);
-        box.addView(divider, divLp);
-
-        box.addView(tv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        new AlertDialog.Builder(act)
-                .setTitle("XHS SaveFix v" + local.versionName)
-                .setView(new ScrollViewWrap(act, box))
-                .setNegativeButton("关闭", null)
-                .show();
-
-        runCheck(act, tv, false, false, new CheckCallback() {
+        final CheckCallback onUpdateResult = new CheckCallback() {
             @Override
             public void onResult(Result r) {
-                boolean isNew = r != null && r.versionCode > local.versionCode;
-                dlBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
-                ignBtn.setVisibility(isNew ? View.VISIBLE : View.GONE);
+                if (!dialog.isShowing() || act.isFinishing()
+                        || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+                    return;
+                }
+                LocalVersion cur = localVersion(act);
+                if (r == null) {
+                    updateRightTv.setText("检查失败，点击重试");
+                    updateRightTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+                    dlDiv.setVisibility(View.GONE);
+                    dlRow.setVisibility(View.GONE);
+                    ignDiv.setVisibility(View.GONE);
+                    ignRow.setVisibility(View.GONE);
+                    changelogTv.setVisibility(View.GONE);
+                    return;
+                }
+                boolean isNew = r.versionCode > cur.versionCode;
+                if (isNew) {
+                    updateRightTv.setText("发现新版 v" + r.versionName);
+                    updateRightTv.setTextColor(BatchImagePicker.COLOR_XHS_RED);
+                    if (r.changelog != null && !r.changelog.isEmpty()) {
+                        changelogTv.setText(r.changelog);
+                        changelogTv.setVisibility(View.VISIBLE);
+                    } else {
+                        changelogTv.setText("");
+                        changelogTv.setVisibility(View.GONE);
+                    }
+                    dlDiv.setVisibility(View.VISIBLE);
+                    dlRow.setVisibility(View.VISIBLE);
+                    ignDiv.setVisibility(View.VISIBLE);
+                    ignRow.setVisibility(View.VISIBLE);
+                } else {
+                    updateRightTv.setText("已是最新 v" + cur.versionName);
+                    updateRightTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+                    dlDiv.setVisibility(View.GONE);
+                    dlRow.setVisibility(View.GONE);
+                    ignDiv.setVisibility(View.GONE);
+                    ignRow.setVisibility(View.GONE);
+                    changelogTv.setVisibility(View.GONE);
+                }
+                refreshInjectedRowText(act);
+            }
+        };
+
+        LinearLayout checkRow = makeCustomArrowRow(act, "检查更新", updateRightTv, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                updateRightTv.setText("检查中…");
+                updateRightTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+                runCheck(act, true, false, onUpdateResult);
             }
         });
+        aboutCard.addView(checkRow);
+        aboutCard.addView(changelogTv);
+        aboutCard.addView(dlDiv);
+        aboutCard.addView(dlRow);
+        aboutCard.addView(ignDiv);
+        aboutCard.addView(ignRow);
+        aboutCard.addView(makeDivider(act));
+        aboutCard.addView(makeArrowRow(act, "GitHub 开源仓库", "查看源码", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openUrl(act, REPO_URL);
+            }
+        }));
+        aboutCard.addView(makeDivider(act));
+        aboutCard.addView(makeArrowRow(act, "Telegram 交流群", "红🍠种地", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openUrl(act, TG_GROUP_URL);
+            }
+        }));
+        body.addView(aboutCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ScrollView scroll = new ScrollView(act);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.addView(body, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        BatchImagePicker.enableHalfExpand(root, act, 0.62f, 0.88f);
+        dialog.show();
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
+        runCheck(act, false, false, onUpdateResult);
     }
 
-    /** 面板小按钮(圆角 chip) */
-    private static TextView chip(Activity act, String text) {
-        TextView c = new TextView(act);
-        c.setText(text);
-        c.setTextSize(13f);
-        c.setTextColor(Color.WHITE);
-        c.setPadding(dp(act, 14), dp(act, 7), dp(act, 14), dp(act, 7));
+    private interface SwitchCallback {
+        void onToggle(boolean enabled);
+    }
+
+    private static LinearLayout makeSwitchRow(Activity act, String title, String subtitle,
+                                              boolean initialOn, final SwitchCallback cb) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+        row.setBackground(BatchImagePicker.wrapRipple(act, null, false));
+        row.setClickable(true);
+
+        LinearLayout textCol = new LinearLayout(act);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(act);
+        titleTv.setText(title);
+        titleTv.setTextSize(15f);
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        textCol.addView(titleTv);
+
+        TextView subTv = new TextView(act);
+        subTv.setText(subtitle);
+        subTv.setTextSize(12.5f);
+        subTv.setTextColor(BatchImagePicker.colorTextMuted(act));
+        subTv.setPadding(0, dp(act, 2), 0, 0);
+        textCol.addView(subTv);
+
+        row.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final boolean nightMode = BatchImagePicker.isNightMode(act);
+        final FrameLayout switchTrack = new FrameLayout(act);
+        final GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setCornerRadius(dp(act, 13));
+        switchTrack.setBackground(trackBg);
+
+        final View switchThumb = new View(act);
+        GradientDrawable thumbBg = new GradientDrawable();
+        thumbBg.setShape(GradientDrawable.OVAL);
+        thumbBg.setColor(Color.WHITE);
+        switchThumb.setBackground(thumbBg);
+        final int thumbInset = dp(act, 2);
+        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 22), dp(act, 22));
+        thumbLp.setMargins(thumbInset, 0, thumbInset, 0);
+        switchTrack.addView(switchThumb, thumbLp);
+
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 44), dp(act, 26));
+        trackLp.leftMargin = dp(act, 12);
+        row.addView(switchTrack, trackLp);
+
+        final boolean[] state = {initialOn};
+        final Runnable refresh = new Runnable() {
+            @Override
+            public void run() {
+                boolean on = state[0];
+                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
+                thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
+                switchThumb.setLayoutParams(thumbLp);
+                row.setContentDescription(title + "，" + (on ? "已开启" : "已关闭"));
+            }
+        };
+        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setCheckable(true);
+                info.setChecked(state[0]);
+            }
+        });
+        refresh.run();
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                state[0] = !state[0];
+                refresh.run();
+                if (cb != null) cb.onToggle(state[0]);
+            }
+        });
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private static TextView makeSectionLabel(Context ctx, String text) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(12.5f);
+        tv.setTextColor(BatchImagePicker.colorTextMuted(ctx));
+        tv.setPadding(dp(ctx, 10), dp(ctx, 12), dp(ctx, 10), dp(ctx, 6));
+        return tv;
+    }
+
+    private static LinearLayout makeGroupCard(Context ctx) {
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFFFF2442);
-        bg.setCornerRadius(dp(act, 16));
-        c.setBackground(bg);
-        c.setClickable(true);
-        return c;
+        bg.setColor(BatchImagePicker.colorSurface(ctx));
+        bg.setCornerRadius(dp(ctx, 12));
+        card.setBackground(bg);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            card.setClipToOutline(true);
+        }
+        return card;
     }
 
-    private static LinearLayout.LayoutParams chipLp(Activity act) {
+    private static View makeDivider(Context ctx) {
+        View d = new View(ctx);
+        d.setBackgroundColor(BatchImagePicker.colorDivider(ctx));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(act, 8);
-        return lp;
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(ctx, 0.5f)));
+        lp.leftMargin = dp(ctx, 16);
+        lp.rightMargin = dp(ctx, 16);
+        d.setLayoutParams(lp);
+        return d;
     }
 
-    /** ScrollView 包一层,防止 changelog 过长 + AlertDialog 触摸失效问题 */
-    private static final class ScrollViewWrap extends android.widget.ScrollView {
-        ScrollViewWrap(Activity a, View child) {
-            super(a);
-            addView(child, new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    private static LinearLayout makeArrowRow(Context ctx, String left, String right,
+                                             boolean accentLeft, View.OnClickListener l) {
+        TextView rightTv = new TextView(ctx);
+        rightTv.setText(right);
+        rightTv.setTextSize(13.5f);
+        rightTv.setTextColor(BatchImagePicker.colorTextSecondary(ctx));
+        LinearLayout row = makeCustomArrowRow(ctx, left, rightTv, l);
+        if (accentLeft) {
+            TextView leftTv = (TextView) row.getChildAt(0);
+            leftTv.setTextColor(BatchImagePicker.COLOR_XHS_RED);
+            leftTv.setTypeface(null, Typeface.BOLD);
+        }
+        return row;
+    }
+
+    private static LinearLayout makeCustomArrowRow(Context ctx, String left, TextView rightTv,
+                                                   View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14));
+        row.setBackground(BatchImagePicker.wrapRipple(ctx, null, false));
+        row.setClickable(true);
+        row.setOnClickListener(l);
+
+        TextView leftTv = new TextView(ctx);
+        leftTv.setText(left);
+        leftTv.setTextSize(15f);
+        leftTv.setTextColor(BatchImagePicker.colorTextPrimary(ctx));
+        row.addView(leftTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (rightTv != null) {
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.rightMargin = dp(ctx, 4);
+            row.addView(rightTv, rlp);
         }
 
-        @Override
-        public boolean onTouchEvent(android.view.MotionEvent ev) {
-            requestDisallowInterceptTouchEvent(true);
-            return super.onTouchEvent(ev);
-        }
+        TextView arrow = new TextView(ctx);
+        arrow.setText("›");
+        arrow.setTextSize(19f);
+        arrow.setTextColor(BatchImagePicker.colorTextMuted(ctx));
+        arrow.setPadding(dp(ctx, 2), 0, 0, dp(ctx, 1));
+        row.addView(arrow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
     }
 
     // ---------- 忽略版本持久化 / 工具 ----------
@@ -733,22 +2000,42 @@ public final class UpdatePrompt {
         }
     }
 
-    private static void openUrl(android.content.Context ctx, String url) {
+    private static void openUrl(Context ctx, String url) {
+        if (ctx == null) return;
+        String target = (url == null || url.trim().isEmpty())
+                ? (REPO_URL + "/releases/latest") : url.trim();
         try {
             android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
-                    android.net.Uri.parse(url));
+                    android.net.Uri.parse(target));
             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(i);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "open url failed: " + url);
+            XposedBridge.log(TAG + "open url failed: " + target + " err=" + t);
+            try {
+                Toast.makeText(ctx, "无法打开链接，请确认已安装浏览器", Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
         }
     }
 
-    private static int dp(Activity a, float v) {
-        return (int) (v * a.getResources().getDisplayMetrics().density + 0.5f);
+    private static int dp(Context ctx, float v) {
+        return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    @SuppressWarnings("deprecation")
     private static int statusBarH(Activity a) {
+        if (a != null && android.os.Build.VERSION.SDK_INT >= 23) {
+            try {
+                android.view.Window w = a.getWindow();
+                View decor = w == null ? null : w.getDecorView();
+                android.view.WindowInsets wi = decor == null ? null : decor.getRootWindowInsets();
+                if (wi != null) {
+                    int top = android.os.Build.VERSION.SDK_INT >= 30
+                            ? wi.getInsets(android.view.WindowInsets.Type.statusBars()).top
+                            : wi.getSystemWindowInsetTop();
+                    return Math.max(0, top);
+                }
+            } catch (Throwable ignored) {}
+        }
         int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
         return id > 0 ? a.getResources().getDimensionPixelSize(id) : dp(a, 24);
     }
