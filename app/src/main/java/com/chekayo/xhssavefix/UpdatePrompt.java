@@ -1756,11 +1756,13 @@ public final class UpdatePrompt {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ScrollView scroll = new ScrollView(act);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.addView(body, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        BatchImagePicker.enableHalfExpand(root, act, 0.62f, 0.88f);
         dialog.show();
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
         runCheck(act, false, false, onUpdateResult);

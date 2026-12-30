@@ -3530,7 +3530,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1.95 发帖时间旁标注「⊘ 作者已关闭下载」 ----------
 
+    private static final String DISABLED_BADGE_FULL_TEXT = "作者已关闭下载";
+    private static final String DISABLED_BADGE_MID_TEXT = "已关闭下载";
     private static final String DISABLED_BADGE_TEXT = "禁下载";
+
+    private static boolean hasDisabledBadgeText(CharSequence cs) {
+        if (cs == null || cs.length() == 0) return false;
+        String s = cs.toString();
+        return s.contains(DISABLED_BADGE_FULL_TEXT)
+            || s.contains(DISABLED_BADGE_MID_TEXT)
+            || s.contains(DISABLED_BADGE_TEXT)
+            || s.indexOf('\uFFFC') >= 0;
+    }
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
     private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
     private static final int MAX_DISABLED_RECORDS = 60;
@@ -3690,20 +3701,42 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             && lookupDownloadDisabled(j, j2, ip);
         if (!show) {
             CharSequence cur = tv.getText();
-            if (cur != null && cur.toString().contains(DISABLED_BADGE_TEXT)) {
+            if (hasDisabledBadgeText(cur)) {
                 tv.setText(origText);
             }
             return;
         }
         String origStr = origText.toString();
-        if (origStr.contains(DISABLED_BADGE_TEXT)) return;
+        if (hasDisabledBadgeText(origStr)) return;
+        String sep = origStr.endsWith(" ") ? " " : "  ";
+        String chosen = DISABLED_BADGE_FULL_TEXT;
+        boolean withText = true;
+        int tvW = tv.getWidth();
+        if (tvW > 0) {
+            android.graphics.Paint p = tv.getPaint();
+            float baseW = p.measureText(origStr + sep) + tv.getPaddingLeft() + tv.getPaddingRight();
+            float ts = tv.getTextSize();
+            float iconW = ts * 1.12f;
+            float avail = tvW - baseW;
+            if (avail >= iconW + p.measureText(DISABLED_BADGE_FULL_TEXT)) {
+                chosen = DISABLED_BADGE_FULL_TEXT;
+            } else if (avail >= iconW + p.measureText(DISABLED_BADGE_MID_TEXT)) {
+                chosen = DISABLED_BADGE_MID_TEXT;
+            } else if (avail >= iconW + p.measureText(DISABLED_BADGE_TEXT)) {
+                chosen = DISABLED_BADGE_TEXT;
+            } else {
+                withText = false;
+            }
+        }
         android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(origText);
-        sb.append(origStr.endsWith(" ") ? " " : "  ");
+        sb.append(sep);
         int iconStart = sb.length();
         sb.append("\uFFFC");
-        sb.setSpan(new ProhibitIconSpan(), iconStart, iconStart + 1,
+        sb.setSpan(new ProhibitIconSpan(withText), iconStart, iconStart + 1,
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        sb.append(DISABLED_BADGE_TEXT);
+        if (withText) {
+            sb.append(chosen);
+        }
         tv.setText(sb);
     }
 
@@ -4188,9 +4221,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
         float ts = timeTv.getTextSize();
-        int fullNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_TEXT))
-            + BatchImagePicker.dp(ctx, 2);
-        int iconNeed = Math.round(ts * 0.92f) + BatchImagePicker.dp(ctx, 2);
+        int padBuf = BatchImagePicker.dp(ctx, 2);
+        int fullNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_FULL_TEXT)) + padBuf;
+        int midNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_MID_TEXT)) + padBuf;
+        int shortNeed = Math.round(ts * 1.12f + badge.getPaint().measureText(DISABLED_BADGE_TEXT)) + padBuf;
+        int iconNeed = Math.round(ts * 0.92f) + padBuf;
 
         int inlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 6);
         int tightInlineLeft = rightOff[0] + rightmostView.getWidth() + BatchImagePicker.dp(ctx, 4);
@@ -4208,7 +4243,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         int topMargin;
         int maxW;
         if (fullAvail >= fullNeed) {
-            // 优先同行完整显示「⊘禁下载」
+            // 第1档：同行完整显示「⊘作者已关闭下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_FULL_TEXT);
+            leftMargin = inlineLeft;
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (fullAvail >= midNeed) {
+            // 第2档：同行降级显示「⊘已关闭下载」
+            sb.append("\uFFFC");
+            sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(DISABLED_BADGE_MID_TEXT);
+            leftMargin = inlineLeft;
+            topMargin = baseTimeTop;
+            maxW = fullAvail;
+            restoreKittTopMargin(kittView);
+        } else if (fullAvail >= shortNeed) {
+            // 第3档：同行降级显示「⊘禁下载」
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.append(DISABLED_BADGE_TEXT);
@@ -4217,7 +4270,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             maxW = fullAvail;
             restoreKittTopMargin(kittView);
         } else if (iconAvail >= iconNeed) {
-            // 空间略窄时同行缩减为仅「⊘」图标，绝不换行
+            // 第4档：同行空间极窄时缩减为仅「⊘」图标，绝不换行
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(false), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             leftMargin = tightInlineLeft;
@@ -4225,10 +4278,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             maxW = iconAvail;
             restoreKittTopMargin(kittView);
         } else {
-            // 极端双标签占满整行时，将原时间行下移，把「⊘禁下载」放在时间行上方（对齐整行最左边缘）
+            // 第5档：极端双标签占满整行时，将原时间行下移，把完整「⊘作者已关闭下载」放在时间行上方（对齐整行最左边缘）
             sb.append("\uFFFC");
             sb.setSpan(new ProhibitIconSpan(true), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.append(DISABLED_BADGE_TEXT);
+            sb.append(DISABLED_BADGE_FULL_TEXT);
             leftMargin = leftmostX;
             topMargin = baseTimeTop;
             int rowH = timeTv.getHeight() > 0 ? timeTv.getHeight() : BatchImagePicker.dp(ctx, 18);
@@ -4599,7 +4652,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
                             String curStr = cur.toString();
-                            if (curStr.contains(DISABLED_BADGE_TEXT)) return;
+                            if (hasDisabledBadgeText(curStr)) return;
                             registerActiveTimeSwitchView(tv, cur, j, j2, ip);
                             applyTimeSwitchBadge(tv, cur, j, j2, ip);
                         } catch (Throwable t) {

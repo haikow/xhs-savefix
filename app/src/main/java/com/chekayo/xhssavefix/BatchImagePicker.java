@@ -616,6 +616,11 @@ public final class BatchImagePicker {
         private boolean dismissing = false;
         private View targetScroll = null;
         private VelocityTracker velocityTracker = null;
+        private int peekHeightPx = 0;
+        private int maxHeightPx = 0;
+        private int collapsedOffset = 0;
+        private boolean expanded = true;
+        private boolean initialPeekApplied = false;
 
         BottomSheetSwipeLayout(Context ctx) {
             super(ctx);
@@ -624,6 +629,54 @@ public final class BatchImagePicker {
 
         void bindDialog(AlertDialog dialog) {
             this.boundDialog = dialog;
+        }
+
+        void enablePeekDetent(int peekPx, int maxPx) {
+            this.peekHeightPx = peekPx;
+            this.maxHeightPx = maxPx;
+            this.expanded = false;
+            this.initialPeekApplied = false;
+        }
+
+        void toggleExpand() {
+            if (dismissing || collapsedOffset <= 0) return;
+            expanded = !expanded;
+            animate()
+                    .translationY(expanded ? 0f : collapsedOffset)
+                    .setDuration(220L)
+                    .setInterpolator(new DecelerateInterpolator(1.8f))
+                    .start();
+        }
+
+        private float restTranslationY() {
+            return (!expanded && collapsedOffset > 0) ? collapsedOffset : 0f;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            if (maxHeightPx > 0) {
+                int mode = MeasureSpec.getMode(heightMeasureSpec);
+                int size = MeasureSpec.getSize(heightMeasureSpec);
+                int cap = (mode == MeasureSpec.UNSPECIFIED) ? maxHeightPx : Math.min(size, maxHeightPx);
+                heightMeasureSpec = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (peekHeightPx > 0 && h > peekHeightPx + dp(getContext(), 48)) {
+                collapsedOffset = h - peekHeightPx;
+                if (!initialPeekApplied) {
+                    initialPeekApplied = true;
+                    expanded = false;
+                    setTranslationY(collapsedOffset);
+                }
+            } else {
+                collapsedOffset = 0;
+                expanded = true;
+            }
         }
 
         private void addRawToVelocityTracker(MotionEvent ev) {
@@ -637,9 +690,10 @@ public final class BatchImagePicker {
         }
 
         private void snapBackIfNeeded() {
-            if (!dismissing && getTranslationY() > 0f) {
+            float target = restTranslationY();
+            if (!dismissing && Math.abs(getTranslationY() - target) > 0.5f) {
                 animate()
-                        .translationY(0f)
+                        .translationY(target)
                         .setDuration(180L)
                         .setInterpolator(new DecelerateInterpolator(1.8f))
                         .start();
@@ -692,7 +746,21 @@ public final class BatchImagePicker {
                 if (dragging) return true;
                 float dx = ev.getRawX() - downRawX;
                 float dy = ev.getRawY() - downRawY;
-                if (dy > touchSlop && dy > Math.abs(dx) * 1.15f) {
+                if (!expanded && collapsedOffset > 0) {
+                    if (dy < -touchSlop && Math.abs(dy) > Math.abs(dx) * 1.15f) {
+                        dragging = true;
+                        dragStartRawY = ev.getRawY() - getTranslationY();
+                        return true;
+                    }
+                    if (dy > touchSlop && dy > Math.abs(dx) * 1.15f) {
+                        if (targetScroll != null && targetScroll.canScrollVertically(-1)) {
+                            return false;
+                        }
+                        dragging = true;
+                        dragStartRawY = ev.getRawY() - getTranslationY();
+                        return true;
+                    }
+                } else if (dy > touchSlop && dy > Math.abs(dx) * 1.15f) {
                     if (targetScroll != null && targetScroll.canScrollVertically(-1)) {
                         return false;
                     }
@@ -731,9 +799,13 @@ public final class BatchImagePicker {
                 addRawToVelocityTracker(ev);
                 float dx = ev.getRawX() - downRawX;
                 float dy = ev.getRawY() - downRawY;
-                if (!dragging && dy > touchSlop * 0.5f && dy > Math.abs(dx)) {
-                    dragging = true;
-                    dragStartRawY = ev.getRawY() - getTranslationY();
+                if (!dragging) {
+                    boolean canUp = !expanded && collapsedOffset > 0;
+                    if ((canUp && Math.abs(dy) > touchSlop * 0.5f && Math.abs(dy) > Math.abs(dx))
+                            || (dy > touchSlop * 0.5f && dy > Math.abs(dx))) {
+                        dragging = true;
+                        dragStartRawY = ev.getRawY() - getTranslationY();
+                    }
                 }
                 if (dragging) {
                     float ty = Math.max(0f, ev.getRawY() - dragStartRawY);
@@ -755,9 +827,55 @@ public final class BatchImagePicker {
                     int h = Math.max(getHeight(), dp(getContext(), 200));
                     float dismissDist = Math.min(h * 0.25f, dp(getContext(), 110));
                     float flingVel = dp(getContext(), 750);
-                    if (action == MotionEvent.ACTION_UP
-                            && (getTranslationY() >= dismissDist
-                                || (vy >= flingVel && getTranslationY() > dp(getContext(), 18)))) {
+                    float curTy = getTranslationY();
+                    if (collapsedOffset > 0) {
+                        boolean doExpand = action == MotionEvent.ACTION_UP
+                                && (vy <= -flingVel
+                                    || (!expanded && curTy < collapsedOffset - dp(getContext(), 40))
+                                    || (expanded && curTy < collapsedOffset * 0.35f && vy < flingVel));
+                        boolean doDismiss = action == MotionEvent.ACTION_UP
+                                && (curTy >= collapsedOffset + dismissDist
+                                    || (vy >= flingVel && curTy > collapsedOffset + dp(getContext(), 18))
+                                    || (vy >= flingVel * 1.4f && curTy > dp(getContext(), 32)));
+                        if (doDismiss) {
+                            dismissing = true;
+                            animate()
+                                    .translationY(h)
+                                    .setDuration(170L)
+                                    .setInterpolator(new AccelerateInterpolator(1.2f))
+                                    .withEndAction(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            try {
+                                                if (boundDialog != null && boundDialog.isShowing()) {
+                                                    Window w = boundDialog.getWindow();
+                                                    if (w != null) {
+                                                        w.setWindowAnimations(0);
+                                                    }
+                                                    boundDialog.cancel();
+                                                }
+                                            } catch (Throwable ignored) {}
+                                        }
+                                    })
+                                    .start();
+                        } else if (doExpand) {
+                            expanded = true;
+                            animate()
+                                    .translationY(0f)
+                                    .setDuration(210L)
+                                    .setInterpolator(new DecelerateInterpolator(1.8f))
+                                    .start();
+                        } else {
+                            expanded = false;
+                            animate()
+                                    .translationY(collapsedOffset)
+                                    .setDuration(200L)
+                                    .setInterpolator(new DecelerateInterpolator(1.8f))
+                                    .start();
+                        }
+                    } else if (action == MotionEvent.ACTION_UP
+                            && (curTy >= dismissDist
+                                || (vy >= flingVel && curTy > dp(getContext(), 18)))) {
                         dismissing = true;
                         animate()
                                 .translationY(h)
@@ -834,7 +952,25 @@ public final class BatchImagePicker {
         return root;
     }
 
-    static void applyBottomSheetWindow(AlertDialog dialog, Activity act) {
+    static void enableHalfExpand(LinearLayout root, Activity act, float peekRatio, float maxRatio) {
+        if (!(root instanceof BottomSheetSwipeLayout) || act == null) return;
+        final BottomSheetSwipeLayout swipe = (BottomSheetSwipeLayout) root;
+        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        if (screenH <= 0) return;
+        swipe.enablePeekDetent(Math.round(screenH * peekRatio), Math.round(screenH * maxRatio));
+        if (swipe.getChildCount() > 0) {
+            View handle = swipe.getChildAt(0);
+            handle.setClickable(true);
+            handle.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    swipe.toggleExpand();
+                }
+            });
+        }
+    }
+
+    static void applyBottomSheetWindow(final AlertDialog dialog, Activity act) {
         try {
             dialog.setCanceledOnTouchOutside(true);
             Window w = dialog.getWindow();
@@ -850,9 +986,23 @@ public final class BatchImagePicker {
                 View decor = w.getDecorView();
                 if (decor != null) {
                     decor.setPadding(0, 0, 0, 0);
-                    BottomSheetSwipeLayout swipe = findSwipeLayout(decor);
+                    final BottomSheetSwipeLayout swipe = findSwipeLayout(decor);
                     if (swipe != null) {
                         swipe.bindDialog(dialog);
+                        decor.setOnTouchListener(new View.OnTouchListener() {
+                            @Override
+                            public boolean onTouch(View v, MotionEvent ev) {
+                                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                                    int[] loc = new int[2];
+                                    swipe.getLocationOnScreen(loc);
+                                    if (ev.getRawY() < loc[1]) {
+                                        try { dialog.cancel(); } catch (Throwable ignored) {}
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                        });
                     }
                 }
             }
