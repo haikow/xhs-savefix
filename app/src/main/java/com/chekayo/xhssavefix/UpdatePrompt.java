@@ -264,7 +264,7 @@ public final class UpdatePrompt {
 
     static boolean isDisabledBadgeEnabledCached() {
         Boolean cached = sDisabledBadgeEnabled;
-        return cached == null ? true : cached.booleanValue();
+        return cached == null ? false : cached.booleanValue();
     }
 
     static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
@@ -328,6 +328,22 @@ public final class UpdatePrompt {
         if (installed) return;
         installed = true;
         final ClassLoader cl = lpparam.classLoader;
+
+        try {
+            XposedHelpers.findAndHookMethod(MAIN_ACTIVITY, cl, "onCreate",
+                    android.os.Bundle.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Activity act = (Activity) param.thisObject;
+                                BatchSaveProgress.trackActivity(act);
+                                isRemoveWatermarkEnabled(act);
+                                isDisabledBadgeEnabled(act);
+                                isSkipDuplicateEnabled(act);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable ignored) {}
 
         try {
             XposedHelpers.findAndHookMethod(MAIN_ACTIVITY, cl, "onResume", new XC_MethodHook() {

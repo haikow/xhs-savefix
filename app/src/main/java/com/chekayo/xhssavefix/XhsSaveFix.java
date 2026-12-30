@@ -84,6 +84,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!XHS.equals(lpparam.packageName)) return;
+        try {
+            Object proc = XposedHelpers.getObjectField(lpparam, "processName");
+            if (proc instanceof String && !XHS.equals(proc)) return;
+        } catch (Throwable ignored) {}
 
         hookSaveFix(lpparam);
         hookNoWatermark(lpparam);
@@ -317,6 +321,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return;
         }
 
+        // 缓存 OkHttp 反射句柄，消除每次 HTTP 请求的重复方法查找开销
+        final java.lang.reflect.Method[] okMethods = new java.lang.reflect.Method[8];
+        // [0]=chain.request, [1]=chain.call, [2]=chain.proceed, [3]=req.url, [4]=req.method, [5]=resp.code, [6]=resp.peekBody, [7]=body.string
+        final java.lang.reflect.Field[] callClientField = new java.lang.reflect.Field[1];
+
         // 反射代理实现 okhttp3.Interceptor,插进每个 OkHttpClient 的 application interceptors。
         final Object interceptorProxy = Proxy.newProxyInstance(cl,
             new Class<?>[]{interceptorCls}, new InvocationHandler() {
@@ -332,37 +341,95 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     Object chain = args[0];
                     Object request;
                     try {
-                        request = XposedHelpers.callMethod(chain, "request");
-                    } catch (XposedHelpers.InvocationTargetError e) {
+                        Method mReq = okMethods[0];
+                        if (mReq == null) {
+                            mReq = chain.getClass().getMethod("request");
+                            okMethods[0] = mReq;
+                        }
+                        request = mReq.invoke(chain);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
                         throw e.getCause() == null ? e : e.getCause(); // 还原原始异常
                     }
                     if (sApiClient == null) {
                         try { // 记下真正服务 API 请求的 client(带鉴权链),楼中楼自动展开要用
-                            Object callObj = XposedHelpers.callMethod(chain, "call");
-                            Object cl = XposedHelpers.getObjectField(callObj, "client");
-                            if (cl != null) sApiClient = cl;
+                            Method mCall = okMethods[1];
+                            if (mCall == null) {
+                                mCall = chain.getClass().getMethod("call");
+                                okMethods[1] = mCall;
+                            }
+                            Object callObj = mCall.invoke(chain);
+                            java.lang.reflect.Field cf = callClientField[0];
+                            if (cf == null) {
+                                cf = callObj.getClass().getDeclaredField("client");
+                                cf.setAccessible(true);
+                                callClientField[0] = cf;
+                            }
+                            Object clObj = cf.get(callObj);
+                            if (clObj != null) sApiClient = clObj;
                         } catch (Throwable ignored) {}
                     }
                     Object response;
                     try {
-                        response = XposedHelpers.callMethod(chain, "proceed", request);
-                    } catch (XposedHelpers.InvocationTargetError e) {
-                        // 11-12 崩溃日志实锤:IOException(Canceled/超时/断网等网络抖动)被
-                        // callMethod 包成 InvocationTargetError(Error 子类)穿透 okhttp——
-                        // App 同步调用只 catch IOException,协程/RxJava2 把 Error 视为 fatal
-                        // 直接闪退。这里还原底层异常原样抛出,与无模块时语义一致。
+                        Method mProc = okMethods[2];
+                        if (mProc == null) {
+                            mProc = chain.getClass().getMethod("proceed", request.getClass());
+                            okMethods[2] = mProc;
+                        }
+                        response = mProc.invoke(chain, request);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
                         Throwable c = e.getCause() == null ? e : e.getCause();
                         if (c instanceof java.io.IOException || c instanceof RuntimeException
                                 || c instanceof Error) throw c;
-                        throw new RuntimeException(c); // 少见受检异常兜底,避免 UndeclaredThrowable
+                        throw new RuntimeException(c);
+                    }
+                    String reqUrl = null;
+                    String peekedBody = null;
+                    int respCode = -1;
+                    try {
+                        Method mUrl = okMethods[3];
+                        if (mUrl == null) {
+                            mUrl = request.getClass().getMethod("url");
+                            okMethods[3] = mUrl;
+                        }
+                        reqUrl = String.valueOf(mUrl.invoke(request));
+                    } catch (Throwable ignored) {}
+                    if (reqUrl != null && reqUrl.contains("/api/sns/")) {
+                        try {
+                            Method mCode = okMethods[5];
+                            if (mCode == null) {
+                                mCode = response.getClass().getMethod("code");
+                                okMethods[5] = mCode;
+                            }
+                            respCode = ((Integer) mCode.invoke(response)).intValue();
+                        } catch (Throwable ignored) {}
+                        if (respCode >= 200 && respCode < 300) {
+                            try {
+                                Method mPeek = okMethods[6];
+                                if (mPeek == null) {
+                                    mPeek = response.getClass().getMethod("peekBody", long.class);
+                                    okMethods[6] = mPeek;
+                                }
+                                Object peek = mPeek.invoke(response, Long.valueOf(MAX_BODY));
+                                if (peek != null) {
+                                    Method mStr = okMethods[7];
+                                    if (mStr == null) {
+                                        mStr = peek.getClass().getMethod("string");
+                                        okMethods[7] = mStr;
+                                    }
+                                    peekedBody = (String) mStr.invoke(peek);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        try {
+                            response = maybeVideoSaveFix(reqUrl, peekedBody, response);
+                        } catch (Throwable t) {
+                            XposedBridge.log("[xhs-savefix] video fix err: " + t);
+                        }
                     }
                     try {
-                        response = maybeVideoSaveFix(request, response);
-                    } catch (Throwable t) {
-                        XposedBridge.log("[xhs-savefix] video fix err: " + t);
-                    }
-                    try {
-                        maybeCapture(request, response);
+                        if (reqUrl != null && !isOff()) {
+                            maybeCapture(request, response, reqUrl, respCode, peekedBody, okMethods);
+                        }
                     } catch (Throwable t) {
                         XposedBridge.log("[xhs-harvest] capture err: " + t);
                     }
@@ -448,9 +515,21 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static volatile int sPauseCounter = 0;
     private static volatile int sPauseAt = 5 + (int) (Math.random() * 5); // 每 5-9 个请求插一次阅读停顿
 
+    private static volatile long sFastModeCacheMs = 0L;
+    private static volatile boolean sFastModeCacheVal = false;
+    private static volatile long sOffCacheMs = 0L;
+    private static volatile boolean sOffCacheVal = false;
+    private static volatile long sProbeCacheMs = 0L;
+    private static volatile boolean sProbeCacheVal = false;
+
     private static boolean fastMode() {
-        return new File(OUT_DIR_PRIMARY, "FAST").exists()
+        long now = System.currentTimeMillis();
+        if (now - sFastModeCacheMs < 5000L) return sFastModeCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "FAST").exists()
             || new File(OUT_DIR_FALLBACK, "FAST").exists();
+        sFastModeCacheVal = v;
+        sFastModeCacheMs = now;
+        return v;
     }
 
     /** 下一个请求前要等的毫秒数:verify 0.8-1.5s;stealth 2-6s,每 5-9 个请求加 8-20s 阅读停顿 */
@@ -775,15 +854,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static final java.util.regex.Pattern P_NOTE_ID = java.util.regex.Pattern.compile(
         "\"(?:id|note_id)\"\\s*:\\s*\"([0-9a-f]{16,32})\"");
 
-    private Object maybeVideoSaveFix(Object request, Object response) throws Throwable {
-        if (request == null || response == null) return response;
-        String url = String.valueOf(XposedHelpers.callMethod(request, "url"));
-        // 只看 API 响应,CDN 媒体流(*.xhscdn.com)不进这里
-        if (!url.contains("/api/sns/")) return response;
-
-        Object peek = XposedHelpers.callMethod(response, "peekBody", MAX_BODY);
-        String body = (String) XposedHelpers.callMethod(peek, "string");
-        if (body == null || body.isEmpty()) return response;
+    private Object maybeVideoSaveFix(String url, String body, Object response) throws Throwable {
+        if (url == null || response == null || body == null || body.isEmpty()) return response;
 
         if (url.contains("/note/video/save")) {
             return patchVideoSaveResponse(url, body, response);
@@ -4599,6 +4671,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 "createFromParcel", android.os.Parcel.class, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                         Object res = param.getResult();
                         if (res != null) recordNoteDownloadState(res);
                     }
@@ -4615,6 +4688,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(nkiCls, cl, "accept", Object.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                         try {
                             Object arg = (param.args != null && param.args.length > 0) ? param.args[0] : null;
                             if (arg == null) return;
@@ -4656,6 +4730,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XC_MethodHook vHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                     if (param.args == null) return;
                     for (Object a : param.args) {
                         if (a != null && "com.xingin.entities.notedetail.NoteFeed".equals(a.getClass().getName())) {
@@ -4706,6 +4781,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             long j2 = ((Long) args[1]).longValue();
                             String ip = args[2] instanceof String ? (String) args[2] : "";
                             android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
                             if (hasDisabledBadgeText(cur)) return;
@@ -4729,9 +4805,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                         try {
                             if (!(param.thisObject instanceof android.widget.TextView)) return;
                             if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                            CharSequence rawArg = param.args[0] instanceof CharSequence ? (CharSequence) param.args[0] : null;
+                            if (rawArg != null && rawArg.length() > 48) return;
                             String txt = param.args[0].toString().trim();
                             if (!isPublishTimeText(txt)) return;
 
@@ -4789,31 +4868,54 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private void maybeCapture(Object request, Object response) throws Throwable {
-        if (isOff()) return;
-
-        Object httpUrl = XposedHelpers.callMethod(request, "url");
-        String url = String.valueOf(httpUrl);
-
+    private void maybeCapture(Object request, Object response, String url, int code,
+                              String peekedBody, Method[] okMethods) throws Throwable {
         boolean hit = matches(url);
         if (!hit) {
             // PROBE 模式:白名单外的 /api/sns/ 请求只记 url(不含 body),用于发现新接口路径。
             if (isProbe() && url.contains("/api/sns/")) {
-                int c = (int) XposedHelpers.callMethod(response, "code");
+                int c = code >= 0 ? code : ((Integer) XposedHelpers.callMethod(response, "code")).intValue();
                 writeUrl(url, c);
             }
             return;
         }
 
-        int code = (int) XposedHelpers.callMethod(response, "code");
+        int finalCode = code;
+        if (finalCode < 0) {
+            Method mCode = okMethods[5];
+            if (mCode == null) {
+                mCode = response.getClass().getMethod("code");
+                okMethods[5] = mCode;
+            }
+            finalCode = ((Integer) mCode.invoke(response)).intValue();
+        }
 
-        // peekBody(long) 返回 body 的独立副本,不消费原始流,app 照常拿到数据。
-        Object peek = XposedHelpers.callMethod(response, "peekBody", MAX_BODY);
-        String body = (String) XposedHelpers.callMethod(peek, "string");
+        String body = peekedBody;
+        if (body == null) {
+            Method mPeek = okMethods[6];
+            if (mPeek == null) {
+                mPeek = response.getClass().getMethod("peekBody", long.class);
+                okMethods[6] = mPeek;
+            }
+            Object peek = mPeek.invoke(response, Long.valueOf(MAX_BODY));
+            if (peek != null) {
+                Method mStr = okMethods[7];
+                if (mStr == null) {
+                    mStr = peek.getClass().getMethod("string");
+                    okMethods[7] = mStr;
+                }
+                body = (String) mStr.invoke(peek);
+            }
+        }
         if (body == null || body.isEmpty()) return;
 
-        String method = String.valueOf(XposedHelpers.callMethod(request, "method"));
-        writeLine(buildJson(method, url, code, body));
+        Method mMethod = okMethods[4];
+        if (mMethod == null) {
+            mMethod = request.getClass().getMethod("method");
+            okMethods[4] = mMethod;
+        }
+        String method = String.valueOf(mMethod.invoke(request));
+        writeLine(buildJson(method, url, finalCode, body));
         // 楼中楼自动展开:主评论分页落盘后,把 sub_has_more 的楼排队拉全
         if (url.contains("/note/comment/list")) {
             autoExpandSubComments(url, body);
@@ -4826,13 +4928,23 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static boolean isOff() {
-        return new File(OUT_DIR_PRIMARY, "OFF").exists()
+        long now = System.currentTimeMillis();
+        if (now - sOffCacheMs < 5000L) return sOffCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "OFF").exists()
             || new File(OUT_DIR_FALLBACK, "OFF").exists();
+        sOffCacheVal = v;
+        sOffCacheMs = now;
+        return v;
     }
 
     private static boolean isProbe() {
-        return new File(OUT_DIR_PRIMARY, "PROBE").exists()
+        long now = System.currentTimeMillis();
+        if (now - sProbeCacheMs < 5000L) return sProbeCacheVal;
+        boolean v = new File(OUT_DIR_PRIMARY, "PROBE").exists()
             || new File(OUT_DIR_FALLBACK, "PROBE").exists();
+        sProbeCacheVal = v;
+        sProbeCacheMs = now;
+        return v;
     }
 
     // 探测:把去掉 query 的接口路径去重记到 urls.log(同目录),便于发现 search/user、用户简介、关注列表等 path。
@@ -4859,13 +4971,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     // 一行 ndjson:{"ts","method","url","code","body":<原始响应字符串>}
     private static String buildJson(String method, String url, int code, String body) {
         StringBuilder sb = new StringBuilder(body.length() + 128);
-        sb.append('{')
-          .append("\"ts\":").append(System.currentTimeMillis()).append(',')
-          .append("\"method\":\"").append(esc(method)).append("\",")
-          .append("\"url\":\"").append(esc(url)).append("\",")
-          .append("\"code\":").append(code).append(',')
-          .append("\"body\":\"").append(esc(body)).append('"')
-          .append('}');
+        sb.append("{\"ts\":").append(System.currentTimeMillis()).append(",\"method\":\"");
+        appendEscaped(sb, method);
+        sb.append("\",\"url\":\"");
+        appendEscaped(sb, url);
+        sb.append("\",\"code\":").append(code).append(",\"body\":\"");
+        appendEscaped(sb, body);
+        sb.append("\"}");
         return sb.toString();
     }
 
@@ -4908,9 +5020,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static String esc(String s) {
-        StringBuilder b = new StringBuilder(s.length() + 16);
-        for (int i = 0; i < s.length(); i++) {
+    private static void appendEscaped(StringBuilder b, String s) {
+        if (s == null) return;
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             switch (c) {
                 case '"':  b.append("\\\""); break;
@@ -4919,10 +5032,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 case '\r': b.append("\\r");  break;
                 case '\t': b.append("\\t");  break;
                 default:
-                    if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+                    if (c < 0x20) b.append(String.format(java.util.Locale.US, "\\u%04x", Integer.valueOf(c)));
                     else b.append(c);
             }
         }
-        return b.toString();
     }
 }
