@@ -73,20 +73,40 @@ def compute_next_vn(cur_vn: str, req_vn: str) -> str:
 
 
 def auto_collect_changelog(root: pathlib.Path, since_tag: str) -> tuple[str, str]:
-    rev = f"{since_tag}..HEAD" if since_tag else "-n 10"
-    cmd = ["git", "-C", str(root), "log", "--no-merges", "--pretty=format:%s"]
-    cmd.extend([rev] if since_tag else ["-n", "10"])
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     items: list[str] = []
+    seen: set[str] = set()
+
+    # 1. 优先提取合并提交中的 PR 标题（GitHub Merge pull request #N 的正文首行即完整 PR 标题）
+    merge_cmd = ["git", "-C", str(root), "log", "--merges", "--pretty=format:%b%x00"]
+    merge_cmd.extend([f"{since_tag}..HEAD"] if since_tag else ["-n", "5"])
+    m_res = subprocess.run(merge_cmd, capture_output=True, text=True, check=False)
+    if m_res.returncode == 0 and m_res.stdout:
+        for block in m_res.stdout.split("\x00"):
+            for raw_ln in block.splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.lower().startswith("co-authored-by:"):
+                    continue
+                if ln not in seen:
+                    seen.add(ln)
+                    items.append(ln)
+                break
+
+    # 2. 补充非合并提交摘要（过滤发版提交与冗余文档微调）
+    cmd = ["git", "-C", str(root), "log", "--no-merges", "--pretty=format:%s"]
+    cmd.extend([f"{since_tag}..HEAD"] if since_tag else ["-n", "10"])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode == 0:
         for line in res.stdout.splitlines():
             s = line.strip()
             if not s or s.startswith("chore(release):"):
                 continue
-            items.append(s)
+            if s not in seen:
+                seen.add(s)
+                items.append(s)
+
     if not items:
         items = ["常规稳定性与兼容性维护更新"]
-    summary = items[0][:60]
+    summary = re.sub(r"^(?:feat|fix|perf|refactor|chore|docs)(?:\([^)]*\))?:\s*", "", items[0], flags=re.I).strip()[:60] or items[0][:60]
     changelog = " ".join(f"· {it}" for it in items[:8])
     return summary, changelog
 

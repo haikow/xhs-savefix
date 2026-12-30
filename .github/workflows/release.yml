@@ -1,24 +1,29 @@
-# 统一构建与发版工作流（借鉴 haikow/com.chekayo.feishuantirecall publish.yml）：
-#   方式 A（网页 / 手机浏览器一键发版）：
-#     Actions -> Release -> Run workflow（填更新说明/新版本号，或留空自动递增末位并汇总提交）
-#     -> 云端自动同步更新 3 处版本号 -> 正式密钥签名编译 + SHA-256 指纹强锁 -> 自动落盘 dist/ 镜像包并回写 main + 打 tag -> 发布 Release（+ 可选同步 LSPosed 市场）
-#   方式 B（本地打 tag <vc>-<vn> 推送，如 8-1.3.0）：
-#     云端强校验 tag 与仓库三处版本号一致 -> 正式密钥签名编译 + SHA-256 指纹强锁 -> 发布 Release（+ 可选同步 LSPosed 市场）+ SLSA 构建溯源证明
+# 统一构建与自动发版工作流：
+#   方式 1（GitHub 网页/手机端直接点击绿色 Merge pull request 合入代码到 main）：
+#     只要合入变更涉及模块构建代码（app/**、stubs/**、build.sh），自动递增版本号 -> 正式密钥签名编译 + SHA-256 指纹强锁 ->
+#     回写 dist/ 镜像包并打 tag -> 发布主仓库 Release（含贡献者名单）-> 同步 LSPosed 市场 -> 推送 Telegram 群组并回帖通知 PR！
+#     （纯文档/CI 修改或机器人 chore(release): 回写提交自动幂等跳过，绝不死循环）
+#   方式 2（网页 / 手机浏览器手动指定版本号发版）：
+#     Actions -> Release -> Run workflow（可自定义版本号/更新说明，或留空自动递增末位）
+#   方式 3（本地打 tag <vc>-<vn> 推送，如 10-1.4.0）：
+#     云端强校验 tag 与仓库三处版本号一致 -> 正式密钥签名编译 + SHA-256 指纹强锁 -> 全渠道发布 Release + SLSA 溯源证明
 name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - '[0-9]*-*'
   workflow_dispatch:
     inputs:
       new_version:
-        description: '新版本号 (如 1.3.1；留空则自动将当前版本号末位 +1)'
+        description: '新版本号 (如 1.4.1；留空则自动将当前版本号末位 +1)'
         required: false
         default: ''
         type: string
       summary:
-        description: '简短版本标题摘要 (留空则自动取首条更新说明)'
+        description: '简短版本标题摘要 (留空则自动取合并 PR 标题或首条更新说明)'
         required: false
         default: ''
         type: string
@@ -33,7 +38,7 @@ on:
         default: false
         type: boolean
       existing_tag:
-        description: '重发已有 tag (仅补发历史 tag 时填，如 8-1.3.0；正常发新版请留空)'
+        description: '重发已有 tag (仅补发历史 tag 时填，如 10-1.4.0；正常发新版请留空)'
         required: false
         default: ''
         type: string
@@ -41,7 +46,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: xhs-savefix-release-main
   cancel-in-progress: false
 
 jobs:
@@ -51,6 +56,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: write
+      issues: write
       id-token: write
       attestations: write
     steps:
@@ -63,9 +70,12 @@ jobs:
           INPUT_EXISTING_TAG: ${{ inputs.existing_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
+          if [[ "$REF_FULL" == refs/tags/* ]]; then
             MODE="tag"
             CHECKOUT_REF="$REF_NAME"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_FULL" = "refs/heads/main" ]; then
+            MODE="auto_main"
+            CHECKOUT_REF="refs/heads/main"
           elif [ -n "${INPUT_EXISTING_TAG// /}" ]; then
             MODE="tag"
             CHECKOUT_REF="${INPUT_EXISTING_TAG// /}"
@@ -87,10 +97,59 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: 主干合入防循环与代码变更门禁（非模块代码或发版回写自动跳过）
+        id: guard
+        env:
+          RAW_MODE: ${{ steps.init.outputs.mode }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$RAW_MODE" != "auto_main" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "effective_mode=$RAW_MODE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch origin --tags --force --quiet || true
+          HEAD_MSG="$(git log -1 --pretty=%s)"
+          HEAD_AUTHOR="$(git log -1 --pretty=%an)"
+          HEAD_REL_TAG="$(git tag --points-at HEAD | grep -E '^[0-9]+-[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+
+          echo "HEAD commit: [$HEAD_AUTHOR] $HEAD_MSG (tags: ${HEAD_REL_TAG:-none})"
+
+          if [[ "$HEAD_MSG" == chore\(release\):* ]] || [ "$HEAD_AUTHOR" = "github-actions[bot]" ] || [ -n "$HEAD_REL_TAG" ]; then
+            echo "检测到发版回写提交或当前提交已打版本 Tag，幂等跳过防止重复发版。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "effective_mode=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_CMP="HEAD^1"
+          if [ -n "$BEFORE_SHA" ] && [[ "$BEFORE_SHA" != 0000000000* ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor "$BEFORE_SHA" HEAD 2>/dev/null; then
+              BASE_CMP="$BEFORE_SHA"
+            fi
+          fi
+
+          CHANGED_FILES="$(git diff --name-only "$BASE_CMP" HEAD)"
+          echo "Changed files ($BASE_CMP..HEAD):"
+          echo "$CHANGED_FILES"
+
+          if ! echo "$CHANGED_FILES" | grep -qE '^(app/|stubs/|build\.sh$)'; then
+            echo "本次 main 分支提交仅涉及文档或 CI 配置，未改动模块代码 (app/、stubs/、build.sh)，自动跳过发版。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "effective_mode=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "检测到模块代码已合入 main，启动自动升版与全渠道发布！"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "effective_mode=bump" >> "$GITHUB_OUTPUT"
+
       - name: 自动递增版本号或强校验已有 Tag 一致性
         id: meta
+        if: steps.guard.outputs.skip != 'true'
         env:
-          MODE: ${{ steps.init.outputs.mode }}
+          MODE: ${{ steps.guard.outputs.effective_mode }}
           CHECKOUT_REF: ${{ steps.init.outputs.checkout_ref }}
           INPUT_NEW_VERSION: ${{ inputs.new_version }}
           INPUT_SUMMARY: ${{ inputs.summary }}
@@ -126,11 +185,13 @@ jobs:
           fi
 
       - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        if: steps.guard.outputs.skip != 'true'
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Cache Android SDK components
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: |
@@ -139,6 +200,7 @@ jobs:
           key: sdk-bt34-plat34-v1
 
       - name: Install Android SDK build-tools & platform
+        if: steps.guard.outputs.skip != 'true'
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
@@ -146,6 +208,7 @@ jobs:
           "$SDKM" "build-tools;34.0.0" "platforms;android-34" >/dev/null
 
       - name: Decode signing key (fail-closed)
+        if: steps.guard.outputs.skip != 'true'
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -158,6 +221,7 @@ jobs:
           echo "KEYSTORE=/tmp/release.keystore" >> "$GITHUB_ENV"
 
       - name: Build & verify APK signature fingerprint (fail-closed)
+        if: steps.guard.outputs.skip != 'true'
         env:
           EXPECT_SIG: aab633bae748f061abbfbd052b02085c4f9d1eb7cb309a7297349b62a733ca29
           VN: ${{ steps.meta.outputs.vn }}
@@ -175,7 +239,7 @@ jobs:
           ls -lh "xhs-savefix-${VN}.apk" "dist/xhs-savefix-${VN}.apk"
 
       - name: Generate release notes (with GitHub Contributors & PRs)
-        if: ${{ steps.init.outputs.mode != 'bump' }}
+        if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.effective_mode != 'bump'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -184,7 +248,7 @@ jobs:
           cat release_notes.md
 
       - name: Commit version bump + dist APK & push tag to main
-        if: ${{ steps.init.outputs.mode == 'bump' && !inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.effective_mode == 'bump' && !inputs.dry_run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -204,7 +268,7 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin "refs/tags/${TAG}"
 
       - name: Generate release notes after bump push (with GitHub Contributors & PRs)
-        if: ${{ steps.init.outputs.mode == 'bump' }}
+        if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.effective_mode == 'bump'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -213,12 +277,14 @@ jobs:
           cat release_notes.md
 
       - name: Publish GitHub Release (main repo)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && (github.event_name == 'push' || !inputs.dry_run)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           VN: ${{ steps.meta.outputs.vn }}
           SUMMARY: ${{ steps.meta.outputs.summary }}
+          RAW_MODE: ${{ steps.init.outputs.mode }}
+          TRIGGER_SHA: ${{ github.sha }}
         run: |
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
@@ -241,8 +307,19 @@ jobs:
           curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/version.json" || true
           echo ""
 
+          # 若通过手动点击 Merge pull request 触发，自动在对应 PR 下回帖通知新版链接
+          if [ "$RAW_MODE" = "auto_main" ] && [ -n "$TRIGGER_SHA" ]; then
+            REL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            PRS="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TRIGGER_SHA}/pulls" --jq '.[].number' 2>/dev/null || true)"
+            for p in $PRS; do
+              [ -n "$p" ] || continue
+              gh pr comment "$p" -R "$GITHUB_REPOSITORY" \
+                -b "🚀 已随本次合并自动打包签名并发布新版本 **v${VN}**（tag \`${TAG}\`）：${REL_URL}" || true
+            done
+          fi
+
       - name: Sync Xposed-Modules-Repo market release (optional MARKET_PAT)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && (github.event_name == 'push' || !inputs.dry_run)
         env:
           MARKET_PAT: ${{ secrets.MARKET_PAT }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -257,7 +334,7 @@ jobs:
             "$TAG" "$VN" "xhs-savefix-${VN}.apk" release_notes.md "$SUMMARY"
 
       - name: Publish to Telegram group topic (optional TG_BOT_TOKEN + TG_CHAT_ID)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && (github.event_name == 'push' || !inputs.dry_run)
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -273,12 +350,12 @@ jobs:
           bash tools/ci/tg_publish.sh "xhs-savefix-${VN}.apk" tg_announce.html
 
       - name: Attest build provenance (SLSA)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && (github.event_name == 'push' || !inputs.dry_run)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'xhs-savefix-*.apk'
 
       - name: Dry-run summary
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        if: steps.guard.outputs.skip != 'true' && github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: |
           echo "DRY-RUN 完成：目标 tag=${{ steps.meta.outputs.tag }} 编译、正式签名指纹强校验与版本三方一致性校验已全部通过，未改写 main 且未对外发布 (dry_run=true)"

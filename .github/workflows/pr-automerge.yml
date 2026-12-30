@@ -1,25 +1,29 @@
-# 云端无人值守 PR 自动审核 + 分级自动合入 + 一键发版工作流：
+# 云端无人值守 PR 自动审批 + 零延迟自动合入 + 自动发版工作流：
 #
 # 触发通道（全程只运行 main 分支受信任脚本，外部 fork PR 永远拿不到任何 Secret）：
-#   1. workflow_run (pr-check 完成后): 自动跑 G0~G8 机械硬门禁 + .class 字节码常量池对比 + AI 深度审查，
-#      更新 PR 审查报告；符合 Tier A 小型安全修复时自动批准并挂入冷静期队列（默认 2 小时，可通过仓库变量 AUTOMERGE_DELAY_HOURS 调整，设为 0 则立即合入发版）。
-#   2. schedule (每小时巡检): 检查已过冷静期且无 /hold 的 Tier A PR，自动合入并自动升版、正式签名打包、双端发 Release（含贡献者名单）。
-#   3. issue_comment (/approve-release | /approve-merge | /hold | /unhold): 仅仓库 Owner 评论生效，手机端一句话完成合入与发版。
-#   4. workflow_dispatch: 支持手动指定任意 PR 编号进行在线审查演练（dry_run=true 可验证历史已合并 PR）。
+#   1. workflow_run (pr-check 完成后): 自动跑 G0~G8 机械硬门禁 + .class 字节码常量池对比 + AI/CodeRabbit 审查；
+#      无重大安全或崩溃问题时（无论大小 PR）直接自动 Approve、合入 main 并自动升版签名发布 Release（默认 0 小时延迟，若需冷静期可设置仓库变量 AUTOMERGE_DELAY_HOURS）。
+#   2. pull_request_review / issue_comment (coderabbitai[bot] 异步完成大型 PR 审查时):
+#      若大型 PR 的 CodeRabbit 评审晚于 pr-check 完成，评审一提交即自动唤醒复核并立即完成审批、合入与发版。
+#   3. issue_comment (/approve-release | /approve-merge | /hold | /unhold): 仅仓库 Owner 评论生效。
+#   4. schedule (每小时巡检): 兜底处理设置了 AUTOMERGE_DELAY_HOURS > 0 的队列。
+#   5. workflow_dispatch: 支持手动指定任意 PR 编号进行在线审查演练（dry_run=true 可验证历史已合并 PR）。
 name: pr-automerge
 
 on:
   workflow_run:
     workflows: ["pr-check"]
     types: [completed]
+  pull_request_review:
+    types: [submitted]
   issue_comment:
-    types: [created]
+    types: [created, edited]
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: '指定要审查的 PR 编号（留空则执行冷静期队列巡检）'
+        description: '指定要审查的 PR 编号（留空则执行待合入队列巡检）'
         required: false
         default: ''
         type: string
@@ -32,18 +36,26 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-automerge-${{ github.event.workflow_run.id || github.event.issue.number || 'sweep' }}
+  group: pr-automerge-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || inputs.pr_number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
-  # ---------------- 1. 自动审查（workflow_run 或 手动指定 PR） ----------------
+  # ---------------- 1. 自动审查 + 自动批准 + 零延迟自动合入发版 ----------------
   auto-review:
-    name: 硬门禁 + 字节码 + AI 自动审查
+    name: 硬门禁 + 字节码 + AI 自动审批合入
     if: >-
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'pull_request_review' &&
+       github.event.pull_request.state == 'open' &&
+       startsWith(github.event.review.user.login, 'coderabbitai')) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       github.event.issue.state == 'open' &&
+       startsWith(github.event.comment.user.login, 'coderabbitai') &&
+       contains(github.event.comment.body, 'recent_review_status_start')) ||
       (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
       pull-requests: write
@@ -59,13 +71,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: 获取 PR 构建构件与元数据
+      - name: 获取 PR 构建构件与字节码常量池元数据
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVENT_PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
           INPUT_PR: ${{ inputs.pr_number }}
         run: |
           mkdir -p /tmp/pr_meta
@@ -83,8 +96,72 @@ jobs:
               BUILD_OK="false"
             fi
           else
-            PR_NUM="${INPUT_PR// /}"
-            BUILD_OK="true"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              PR_NUM="${INPUT_PR// /}"
+            else
+              PR_NUM="${EVENT_PR_NUM// /}"
+            fi
+            PR_JSON="$(gh pr view "$PR_NUM" -R "$GITHUB_REPOSITORY" --json state,headRefOid)"
+            PR_STATE="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("state",""))' "$PR_JSON")"
+            HEAD_SHA="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("headRefOid",""))' "$PR_JSON")"
+
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$PR_STATE" != "OPEN" ]; then
+              echo "PR #$PR_NUM state is $PR_STATE, skipping asynchronous review wakeup."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # 若由 CodeRabbit 异步回调唤醒，且当前 head_sha 已经给出 AUTO_QUEUE 或 BLOCKED 终态，则幂等跳过避免重复刷评论
+            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+              ALREADY_DONE="$(python3 - "$GITHUB_REPOSITORY" "$PR_NUM" "$HEAD_SHA" <<'PY'
+          import json, re, subprocess, sys
+          repo, pr, sha = sys.argv[1:4]
+          res = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/issues/{pr}/comments?per_page=100"], capture_output=True, text=True)
+          s = res.stdout.strip()
+          dec, idx, items = json.JSONDecoder(), 0, []
+          while idx < len(s):
+              obj, end = dec.raw_decode(s, idx)
+              if isinstance(obj, list): items.extend(obj)
+              idx = end
+              while idx < len(s) and s[idx].isspace(): idx += 1
+          for c in reversed(items):
+              b = c.get("body") or ""
+              if "<!-- xhs-savefix-auto-review -->" in b:
+                  m = re.search(r"<!--\s*automerge-meta:\s*(\{.*?\})\s*-->", b)
+                  if m:
+                      meta = json.loads(m.group(1))
+                      if meta.get("sha") == sha and meta.get("decision") in ("AUTO_QUEUE", "BLOCKED"):
+                          print("yes")
+                  break
+          PY
+              )"
+              if [ "$ALREADY_DONE" = "yes" ]; then
+                echo "PR #$PR_NUM @ $HEAD_SHA already evaluated to terminal decision, skipping."
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+
+            # 自动拉取该 PR head_sha 对应的 pr-check 编译与字节码常量池构件
+            MATCH_RUN="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-check.yml/runs?head_sha=$HEAD_SHA&per_page=10" --jq '.workflow_runs[] | select(.event=="pull_request" and .status=="completed") | "\(.id):\(.conclusion)"' | head -n 1 || true)"
+            if [ -z "$MATCH_RUN" ]; then
+              if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+                echo "pr-check for $HEAD_SHA has not completed yet; workflow_run will handle review once pr-check finishes."
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              BUILD_OK="true"
+            else
+              CHK_ID="${MATCH_RUN%%:*}"
+              CHK_CONC="${MATCH_RUN#*:}"
+              echo "Downloading pr-build-meta from pr-check run $CHK_ID (conclusion=$CHK_CONC)..."
+              gh run download "$CHK_ID" -R "$GITHUB_REPOSITORY" -n pr-build-meta -D /tmp/pr_meta || true
+              if [ "$CHK_CONC" = "success" ]; then
+                BUILD_OK="true"
+              else
+                BUILD_OK="false"
+              fi
+            fi
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "pr=$PR_NUM" >> "$GITHUB_OUTPUT"
@@ -102,7 +179,7 @@ jobs:
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '0' }}
           PR_NUM: ${{ steps.meta.outputs.pr }}
           BUILD_OK: ${{ steps.meta.outputs.build_ok }}
           IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -139,12 +216,12 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             "${EXTRA[@]}"
 
-      - name: 零冷静期模式立即自动合入（仅当 AUTOMERGE_DELAY_HOURS=0 且 Tier A 全绿）
+      - name: 零延迟自动合入（无重大问题立即合入 main）
         id: instant_merge
         if: steps.meta.outputs.skip != 'true' && steps.review.outputs.merge_now == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '0' }}
         run: |
           python3 tools/ci/automerge_orchestrator.py sweep \
             --repo "$GITHUB_REPOSITORY" \
@@ -157,7 +234,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: 自动升版、正式签名打包并双端发版
+      - name: Cache Android SDK components
+        if: steps.instant_merge.outputs.do_release == 'true'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/build-tools/34.0.0
+            /usr/local/lib/android/sdk/platforms/android-34
+          key: sdk-bt34-plat34-v1
+
+      - name: 自动升版、正式签名打包并全渠道发版
         if: steps.instant_merge.outputs.do_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -176,13 +262,14 @@ jobs:
         with:
           subject-path: 'xhs-savefix-*.apk'
 
-  # ---------------- 2. 冷静期到期巡检 & 维护者评论指令处理 ----------------
+  # ---------------- 2. 队列巡检 & 维护者评论指令处理 ----------------
   merge-and-release:
-    name: 冷静期自动合入 / 维护者指令放行发版
+    name: 队列巡检 / 维护者指令放行发版
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') ||
       (github.event_name == 'issue_comment' &&
+       github.action == 'created' &&
        github.event.issue.pull_request != null &&
        github.event.comment.user.login == github.repository_owner &&
        (startsWith(github.event.comment.body, '/approve-release') ||
@@ -191,6 +278,9 @@ jobs:
         startsWith(github.event.comment.body, '/unhold')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      group: xhs-savefix-release-main
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -204,7 +294,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: 执行指令或巡检冷静期队列
+      - name: 执行指令或巡检待合入队列
         id: act
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -212,7 +302,7 @@ jobs:
           PR_NUM: ${{ github.event.issue.number }}
           ACTOR: ${{ github.event.comment.user.login }}
           COMMENT_BODY: ${{ github.event.comment.body }}
-          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '2' }}
+          DELAY_HOURS: ${{ vars.AUTOMERGE_DELAY_HOURS || '0' }}
           IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""云端无人值守 PR 审合编排器（评论渲染 / 标签与冷静期管理 / 到期自动合入 / 维护者指令放行）。"""
+"""云端无人值守 PR 审合编排器（评论渲染 / 自动 Approval / 零延迟自动合入发版 / 维护者指令放行）。"""
 
 from __future__ import annotations
 
@@ -18,10 +18,10 @@ COMMENT_MARKER = "<!-- xhs-savefix-auto-review -->"
 META_RE = re.compile(r"<!--\s*automerge-meta:\s*(\{.*?\})\s*-->")
 
 LABELS_SPEC = {
-    "automerge:pending": ("0E8A16", "通过门禁与AI复核，冷静期结束后自动合入发版"),
+    "automerge:pending": ("0E8A16", "通过门禁与AI复核，自动审批合入并发版"),
     "automerge:hold": ("D93F0B", "维护者已挂起，禁止自动合入"),
     "automerge:blocked": ("B60205", "命中安全硬门禁或高危拦截"),
-    "needs-human-signoff": ("FBCA04", "已完成自动审查，等待维护者 /approve-merge 或 /approve-release"),
+    "needs-human-signoff": ("FBCA04", "存在重大问题或涉及受保护构建配置，等待维护者确认"),
 }
 
 
@@ -30,6 +30,23 @@ def run_gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess[s
     if check and res.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed: {res.stderr.strip()}")
     return res
+
+
+def parse_paginated_json_list(raw: str) -> list[dict]:
+    items: list[dict] = []
+    s = (raw or "").strip()
+    if not s:
+        return items
+    dec = json.JSONDecoder()
+    idx = 0
+    while idx < len(s):
+        obj, end = dec.raw_decode(s, idx)
+        if isinstance(obj, list):
+            items.extend(x for x in obj if isinstance(x, dict))
+        idx = end
+        while idx < len(s) and s[idx].isspace():
+            idx += 1
+    return items
 
 
 def ensure_labels(repo: str) -> None:
@@ -77,17 +94,7 @@ def notify_webhook(title: str, text: str) -> None:
 
 def upsert_review_comment(repo: str, pr: int, body: str) -> None:
     res = run_gh(["api", "--paginate", f"repos/{repo}/issues/{pr}/comments?per_page=100"])
-    comments: list[dict] = []
-    s = res.stdout.strip()
-    dec = json.JSONDecoder()
-    idx = 0
-    while idx < len(s):
-        obj, end = dec.raw_decode(s, idx)
-        if isinstance(obj, list):
-            comments.extend(obj)
-        idx = end
-        while idx < len(s) and s[idx].isspace():
-            idx += 1
+    comments = parse_paginated_json_list(res.stdout)
 
     existing_id = None
     for c in comments:
@@ -144,38 +151,57 @@ def write_gh_output(path: str, kv: dict[str, str]) -> None:
             f.write(f"{k}={v}\n")
 
 
+def resolve_mergeable(repo: str, pr: int, initial: str) -> str:
+    state = (initial or "").upper()
+    if state and state != "UNKNOWN":
+        return state
+    for _ in range(6):
+        time.sleep(3)
+        res = run_gh(["pr", "view", str(pr), "-R", repo, "--json", "mergeable", "--jq", ".mergeable"], check=False)
+        state = res.stdout.strip().upper()
+        if state and state != "UNKNOWN":
+            return state
+    return state or "UNKNOWN"
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     gate = json.loads(pathlib.Path(args.gate_json).read_text(encoding="utf-8"))
     ai = json.loads(pathlib.Path(args.ai_json).read_text(encoding="utf-8"))
     pr = int(args.pr)
     repo = args.repo
+    owner = repo.split("/")[0]
     delay_hours = float(args.delay_hours)
 
     pr_info = json.loads(
-        run_gh(["pr", "view", str(pr), "-R", repo, "--json", "state,labels,headRefOid,url"]).stdout
+        run_gh(["pr", "view", str(pr), "-R", repo, "--json", "state,isDraft,labels,headRefOid,url"]).stdout
     )
     state = pr_info.get("state", "")
+    is_draft = bool(pr_info.get("isDraft", False) or gate.get("is_draft", False))
     cur_labels = {lb["name"] for lb in (pr_info.get("labels") or [])}
-    has_hold = "automerge:hold" in cur_labels
+    has_hold = "automerge:hold" in cur_labels or owner_placed_hold(repo, pr, owner)
     pr_url = pr_info.get("url", f"https://github.com/{repo}/pull/{pr}")
 
-    if gate["tier"] == "BLOCKED" or ai["verdict"] == "REJECT" or int(ai["risk_score"]) >= 8:
+    if is_draft:
+        decision = "DRAFT"
+        badge = "📝 **草稿 PR（待标记为 Ready for review 后将自动执行审批与合入）**"
+    elif gate["tier"] == "BLOCKED" or ai["verdict"] == "REJECT" or int(ai["risk_score"]) >= 8:
         decision = "BLOCKED"
         badge = "🛑 **拦截（命中安全红线或高风险缺陷，禁止自动合入）**"
     elif (
         gate["tier"] == "TIER_A_CANDIDATE"
         and ai["verdict"] == "AUTO_MERGE"
-        and int(ai["risk_score"]) <= 2
+        and int(ai["risk_score"]) <= 4
+        and not (ai.get("blocking_issues") or [])
         and not has_hold
     ):
         decision = "AUTO_QUEUE"
         if delay_hours <= 0:
-            badge = "🟢 **Tier A 自动放行（硬门禁 + 字节码 + AI 复核全绿，立即自动合入并发版）**"
+            badge = "🟢 **自动审批放行（安全硬门禁 + 字节码 + AI 审查无重大问题，立即自动合入并发版）**"
         else:
-            badge = f"🟢 **Tier A 已入自动合入队列（冷静期 `{delay_hours:g}` 小时后无 `/hold` 将自动合入并发版）**"
+            badge = f"🟢 **已自动批准入队（冷静期 `{delay_hours:g}` 小时后无 `/hold` 将自动合入并发版）**"
     else:
         decision = "MANUAL_SIGNOFF"
-        badge = "🟡 **Tier B 待维护者一键签字（自动编译与审查已完成，评论指令即可云端合入发版）**"
+        badge = "🟡 **待维护者确认（检出需关注问题、处于评审等待中或触碰受保护配置，可评论指令或直接点 Merge 合入发版）**"
 
     now_ts = int(time.time())
     eta_str = dt.datetime.fromtimestamp(now_ts + int(delay_hours * 3600), tz=dt.timezone.utc).strftime(
@@ -186,6 +212,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             "pr": pr,
             "sha": gate["head_sha"],
             "decision": decision,
+            "provider": ai.get("provider", ""),
             "queued_at": now_ts,
             "delay_hours": delay_hours,
         },
@@ -219,10 +246,11 @@ def cmd_review(args: argparse.Namespace) -> int:
 {findings_md}
 {extra_blocks_md}
 ---
-**维护者快捷指令**（仅仓库 Owner 评论生效）：
-- `/approve-release`（或 `/approve-release 1.3.1`）：立即合入本 PR 并自动递增版本号、正式签名打包、双端发布 Release
-- `/approve-merge`：仅立即合入本 PR 到 `main`（暂不发版，适合攒多个 PR 一起发）
-- `/hold`：挂起并取消冷静期自动合入{f"（预计自动合入时间：`{eta_str}`）" if (decision == "AUTO_QUEUE" and delay_hours > 0) else ""}
+**维护者快捷方式**（仅仓库 Owner 生效）：
+- 直接点击 GitHub 页面绿色 **`Merge pull request`** 按钮：合并后将自动升版、正式签名打包并全渠道发版
+- `/approve-release`（或 `/approve-release 1.4.1`）：评论指令立即合入并自动发版
+- `/approve-merge`：仅合入 `main` 暂不发版
+- `/hold`：挂起并取消自动合入{f"（预计自动合入时间：`{eta_str}`）" if (decision == "AUTO_QUEUE" and delay_hours > 0) else ""}
 """
 
     if args.dry_run:
@@ -242,16 +270,36 @@ def cmd_review(args: argparse.Namespace) -> int:
                 add=["automerge:pending"],
                 remove=["needs-human-signoff", "automerge:blocked"],
             )
-            run_gh(
-                ["pr", "review", str(pr), "-R", repo, "--approve", "-b", f"自动审查通过 (commit `{gate['head_sha'][:10]}`)"],
+            apr = run_gh(
+                [
+                    "pr",
+                    "review",
+                    str(pr),
+                    "-R",
+                    repo,
+                    "--approve",
+                    "-b",
+                    f"自动审查通过：无重大安全或崩溃隐患，自动批准合入 (commit `{gate['head_sha'][:10]}`)",
+                ],
                 check=False,
             )
+            if apr.returncode == 0:
+                print(f"PR #{pr} approved via GitHub Review API")
+            else:
+                sys.stderr.write(f"Notice: gh pr review --approve returned {apr.returncode}: {apr.stderr.strip()}\n")
         elif decision == "BLOCKED":
             set_pr_labels(
                 repo,
                 pr,
                 add=["automerge:blocked"],
                 remove=["automerge:pending", "needs-human-signoff"],
+            )
+        elif decision == "DRAFT":
+            set_pr_labels(
+                repo,
+                pr,
+                add=[],
+                remove=["automerge:pending", "automerge:blocked", "needs-human-signoff"],
             )
         else:
             set_pr_labels(
@@ -279,20 +327,13 @@ def owner_placed_hold(repo: str, pr: int, owner: str) -> bool:
     res = run_gh(["api", "--paginate", f"repos/{repo}/issues/{pr}/comments?per_page=100"], check=False)
     if res.returncode != 0:
         return False
-    for line in res.stdout.splitlines():
-        pass
-    try:
-        comments = json.loads(res.stdout)
-        if isinstance(comments, list):
-            for c in reversed(comments):
-                if (c.get("user") or {}).get("login") == owner:
-                    txt = (c.get("body") or "").strip()
-                    if txt.startswith("/unhold"):
-                        return False
-                    if txt.startswith("/hold"):
-                        return True
-    except Exception:
-        pass
+    for c in reversed(parse_paginated_json_list(res.stdout)):
+        if (c.get("user") or {}).get("login") == owner:
+            txt = (c.get("body") or "").strip()
+            if txt.startswith("/unhold"):
+                return False
+            if txt.startswith("/hold"):
+                return True
     return False
 
 
@@ -300,17 +341,27 @@ def find_automerge_meta(repo: str, pr: int) -> dict | None:
     res = run_gh(["api", "--paginate", f"repos/{repo}/issues/{pr}/comments?per_page=100"], check=False)
     if res.returncode != 0:
         return None
-    try:
-        comments = json.loads(res.stdout)
-        for c in reversed(comments):
-            body = c.get("body") or ""
-            if COMMENT_MARKER in body:
-                m = META_RE.search(body)
-                if m:
+    for c in reversed(parse_paginated_json_list(res.stdout)):
+        body = c.get("body") or ""
+        if COMMENT_MARKER in body:
+            m = META_RE.search(body)
+            if m:
+                try:
                     return json.loads(m.group(1))
-    except Exception:
-        return None
+                except Exception:
+                    return None
     return None
+
+
+def pr_touches_release_code(repo: str, pr: int) -> bool:
+    res = run_gh(["api", "--paginate", f"repos/{repo}/pulls/{pr}/files?per_page=100"], check=False)
+    if res.returncode != 0:
+        return True
+    for f in parse_paginated_json_list(res.stdout):
+        fn = f.get("filename") or ""
+        if fn.startswith("app/") or fn.startswith("stubs/") or fn == "build.sh":
+            return True
+    return False
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
@@ -328,15 +379,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 "--label",
                 "automerge:pending",
                 "--json",
-                "number,title,author,headRefOid,mergeable,labels,statusCheckRollup",
+                "number,title,author,headRefOid,mergeable,isDraft,labels,statusCheckRollup",
             ]
         ).stdout
     )
     merged: list[int] = []
+    merged_needs_release = False
     now_ts = int(time.time())
 
     for pr_obj in prs:
         num = int(pr_obj["number"])
+        if pr_obj.get("isDraft"):
+            print(f"PR #{num}: still draft, skipping")
+            continue
         head_sha = pr_obj.get("headRefOid", "")
         labels = {lb["name"] for lb in (pr_obj.get("labels") or [])}
         if "automerge:hold" in labels or owner_placed_hold(repo, num, owner):
@@ -362,14 +417,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             print(f"PR #{num}: cooling period active ({left_min} min remaining)")
             continue
 
-        if pr_obj.get("mergeable") != "MERGEABLE":
-            print(f"PR #{num}: mergeable={pr_obj.get('mergeable')}, skipping until clean")
+        mergeable_state = resolve_mergeable(repo, num, pr_obj.get("mergeable", ""))
+        if mergeable_state != "MERGEABLE":
+            print(f"PR #{num}: mergeable={mergeable_state}, skipping until clean")
             continue
 
         checks = pr_obj.get("statusCheckRollup") or []
         pr_check_ok = any(
             (c.get("name") == "版本一致性 + APK 完整编译验签" or "编译" in str(c.get("name", "")))
-            and c.get("conclusion") == "SUCCESS"
+            and str(c.get("conclusion", "")).upper() == "SUCCESS"
             for c in checks
         )
         if not pr_check_ok:
@@ -380,6 +436,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             print(f"[DRY-RUN] Would auto-merge PR #{num} ({head_sha[:10]})")
             continue
 
+        touches_code = pr_touches_release_code(repo, num)
         pr_author = ((pr_obj.get("author") or {}).get("login") or "").strip()
         coauthor = build_coauthor_trailer(pr_author)
         merge_cmd = [
@@ -396,12 +453,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             merge_cmd.extend(["--body", coauthor])
         mres = run_gh(merge_cmd, check=False)
         if mres.returncode == 0:
-            print(f"Auto-merged PR #{num}!")
-            set_pr_labels(repo, num, add=[], remove=["automerge:pending"])
+            print(f"Auto-merged PR #{num} (touches_code={touches_code})!")
+            set_pr_labels(repo, num, add=[], remove=["automerge:pending", "needs-human-signoff"])
             merged.append(num)
+            if touches_code:
+                merged_needs_release = True
             notify_webhook(
-                f"[XHS SaveFix] 已自动合入 PR #{num}",
-                f"{pr_obj.get('title')}\n正在自动递增版本并打包发布 Release…",
+                f"[XHS SaveFix] 已自动审批合入 PR #{num}",
+                f"{pr_obj.get('title')}\n"
+                + ("正在自动递增版本并打包发布 Release…" if touches_code else "纯文档更新，无需重发 APK。"),
             )
         else:
             sys.stderr.write(f"WARN: merge PR #{num} failed: {mres.stderr}\n")
@@ -409,7 +469,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     write_gh_output(
         args.github_output,
         {
-            "do_release": "true" if merged else "false",
+            "do_release": "true" if (merged and merged_needs_release) else "false",
             "merged_prs": ",".join(str(x) for x in merged),
             "target_version": "",
         },
@@ -458,6 +518,10 @@ def cmd_command(args: argparse.Namespace) -> int:
             return 0
 
         head_sha = pr_info["headRefOid"]
+        run_gh(
+            ["pr", "review", str(pr), "-R", repo, "--approve", "-b", f"维护者指令 `{cmd}` 批准合入"],
+            check=False,
+        )
         pr_author = ((pr_info.get("author") or {}).get("login") or "").strip()
         coauthor = build_coauthor_trailer(pr_author)
         merge_cmd = ["pr", "merge", str(pr), "-R", repo, "--merge", "--match-head-commit", head_sha]
@@ -528,13 +592,13 @@ def main() -> int:
     p_rev.add_argument("--pr", type=int, required=True)
     p_rev.add_argument("--gate-json", required=True)
     p_rev.add_argument("--ai-json", required=True)
-    p_rev.add_argument("--delay-hours", default="2")
+    p_rev.add_argument("--delay-hours", default="0")
     p_rev.add_argument("--dry-run", action="store_true")
     p_rev.add_argument("--github-output", default="")
 
     p_swp = sub.add_parser("sweep")
     p_swp.add_argument("--repo", required=True)
-    p_swp.add_argument("--delay-hours", default="2")
+    p_swp.add_argument("--delay-hours", default="0")
     p_swp.add_argument("--dry-run", action="store_true")
     p_swp.add_argument("--github-output", default="")
 
