@@ -328,7 +328,13 @@ public final class BatchSaveProgress {
                 msg = "下载失败\n请稍后重试";
             }
             String notifMsg = msg == null ? "" : msg.replace('\n', ' ');
-            finishInternal(success, msg, notifMsg, success ? 1900L : 2600L);
+            finishInternal(success, msg, notifMsg, success ? 1900L : 2600L, true);
+        }
+
+        void finishFallback(String finalMsg) {
+            String msg = (finalMsg == null || finalMsg.isEmpty()) ? "下载失败，改用原生保存" : finalMsg;
+            String notifMsg = msg.replace('\n', ' ');
+            finishInternal(false, msg, notifMsg, 2600L, false);
         }
 
         void cancelSilent() {
@@ -347,6 +353,11 @@ public final class BatchSaveProgress {
         }
 
         private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
+            finishInternal(success, finalMsg, notifMsg, hideDelayMs, true);
+        }
+
+        private void finishInternal(boolean success, String finalMsg, String notifMsg,
+                                    long hideDelayMs, boolean countOverlapFailure) {
             String effectiveFinal = finalMsg;
             String effectiveNotif = notifMsg;
             synchronized (STATE_LOCK) {
@@ -357,7 +368,7 @@ public final class BatchSaveProgress {
                 this.customStatus = null;
                 ACTIVE_SESSIONS.remove(this);
                 if (!ACTIVE_SESSIONS.isEmpty()) {
-                    if (!success) sOverlapFailedCount++;
+                    if (!success && countOverlapFailure) sOverlapFailedCount++;
                 } else {
                     if (sOverlapFailedCount > 0) {
                         String overlapSuffix = "（另有 " + sOverlapFailedCount + " 项失败）";

@@ -1192,8 +1192,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static volatile long sLastCacheCleanupMs = 0L;
     private static final java.util.Set<String> sActiveTempFiles =
         java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
-    private static final java.util.Set<String> IN_FLIGHT_RAW_TOKENS =
-        java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final class RawWaiter {
+        final android.app.Activity act;
+        final Object okCb;
+        final Object errCb;
+
+        RawWaiter(android.app.Activity act, Object okCb, Object errCb) {
+            this.act = act;
+            this.okCb = okCb;
+            this.errCb = errCb;
+        }
+    }
+
+    private static final java.util.Map<String, java.util.List<RawWaiter>> IN_FLIGHT_RAW_WAITERS =
+        new java.util.HashMap<>();
 
     static void registerActiveTemp(File f) {
         if (f != null) sActiveTempFiles.add(f.getName());
@@ -1311,9 +1323,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             final Object[] origArgs, final boolean saveToGallery,
                                             final boolean requireJpeg) {
         final boolean trackToken = saveToGallery && token != null && !token.isEmpty();
-        if (trackToken && !IN_FLIGHT_RAW_TOKENS.add(token)) {
-            XposedBridge.log("[xhs-savefix] raw-cdn duplicate tap skipped (in-flight): " + token);
-            return;
+        if (trackToken) {
+            synchronized (IN_FLIGHT_RAW_WAITERS) {
+                java.util.List<RawWaiter> existing = IN_FLIGHT_RAW_WAITERS.get(token);
+                if (existing != null) {
+                    existing.add(new RawWaiter(act, origArgs[6], origArgs[7]));
+                    XposedBridge.log("[xhs-savefix] raw-cdn duplicate tap coalesced (in-flight): " + token);
+                    return;
+                }
+                IN_FLIGHT_RAW_WAITERS.put(token, new java.util.ArrayList<RawWaiter>());
+            }
         }
         final BatchSaveProgress.Session prog = saveToGallery
             ? BatchSaveProgress.startSingle(act, "CDN 原图")
@@ -1328,6 +1347,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
+                File sharedCallbackFile = null;
+                boolean sharedOk = false;
                 try {
                     cleanupStaleRawCache(act.getCacheDir());
                     String safeId = makeSafeTokenId(token);
@@ -1348,25 +1369,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                         }
                         sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
-                        final File stubFile = new File(act.getCacheDir(),
+                        File stubFile = new File(act.getCacheDir(),
                             "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
                         try { stubFile.createNewFile(); } catch (Throwable ignored) {}
-                        act.runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
-                                try {
-                                    if (origArgs[6] != null) {
-                                        XposedHelpers.callMethod(origArgs[6], "invoke", stubFile);
-                                    }
-                                } catch (Throwable cbErr) {
-                                    XposedBridge.log("[xhs-savefix] raw-cdn fast-dup callback err: " + cbErr);
-                                } finally {
-                                    SUPPRESS_NATIVE_SAVE_UI.remove();
-                                    scheduleDeleteFile(stubFile, 3000L);
-                                }
-                            }
-                        });
+                        sharedCallbackFile = stubFile;
+                        sharedOk = true;
                         return;
                     }
 
@@ -1397,25 +1404,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                             }
                             sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
-                            final File stubFile = new File(act.getCacheDir(),
+                            File stubFile = new File(act.getCacheDir(),
                                 "XHS_RAW_DUP_" + System.currentTimeMillis() + ".tmp");
                             try { stubFile.createNewFile(); } catch (Throwable ignored) {}
-                            act.runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
-                                    try {
-                                        if (origArgs[6] != null) {
-                                            XposedHelpers.callMethod(origArgs[6], "invoke", stubFile);
-                                        }
-                                    } catch (Throwable cbErr) {
-                                        XposedBridge.log("[xhs-savefix] raw-cdn dup callback err: " + cbErr);
-                                    } finally {
-                                        SUPPRESS_NATIVE_SAVE_UI.remove();
-                                        scheduleDeleteFile(stubFile, 3000L);
-                                    }
-                                }
-                            });
+                            sharedCallbackFile = stubFile;
+                            sharedOk = true;
                             return;
                         }
                         android.net.Uri savedUri = saveBytesToGallery(act, finalBytes, displayName, mime);
@@ -1430,8 +1423,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             prog.finishSingle(true, doneMsg);
                         }
                         sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
+                        sharedOk = true;
                         try {
-                            final File cacheFile = new File(act.getCacheDir(), displayName);
+                            File cacheFile = new File(act.getCacheDir(), displayName);
                             FileOutputStream cfos = new FileOutputStream(cacheFile);
                             try {
                                 cfos.write(finalBytes);
@@ -1439,22 +1433,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             } finally {
                                 try { cfos.close(); } catch (Throwable ignored) {}
                             }
-                            act.runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
-                                    try {
-                                        if (origArgs[6] != null) {
-                                            XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
-                                        }
-                                    } catch (Throwable cbErr) {
-                                        XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
-                                    } finally {
-                                        SUPPRESS_NATIVE_SAVE_UI.remove();
-                                        scheduleDeleteFile(cacheFile, 3000L);
-                                    }
-                                }
-                            });
+                            sharedCallbackFile = cacheFile;
                         } catch (Throwable cacheErr) {
                             XposedBridge.log("[xhs-savefix] raw-cdn post-commit cache err (gallery saved): " + cacheErr);
                         }
@@ -1491,7 +1470,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn failed (" + err + "), fallback to native save");
                     if (prog != null) {
-                        prog.finishSingle(false, "原图下载失败，改用原生保存");
+                        prog.finishFallback("原图下载失败，改用原生保存");
                     }
                     act.runOnUiThread(new Runnable() {
                         @Override
@@ -1500,7 +1479,67 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         }
                     });
                 } finally {
-                    if (trackToken) IN_FLIGHT_RAW_TOKENS.remove(token);
+                    final java.util.List<RawWaiter> waiters;
+                    if (trackToken) {
+                        synchronized (IN_FLIGHT_RAW_WAITERS) {
+                            waiters = IN_FLIGHT_RAW_WAITERS.remove(token);
+                        }
+                    } else {
+                        waiters = null;
+                    }
+                    if (trackToken) {
+                        final File cbFile = sharedCallbackFile;
+                        final boolean isOk = sharedOk;
+                        BatchSaveProgress.runOnMain(new Runnable() {
+                            @Override
+                            public void run() {
+                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
+                                try {
+                                    if (isOk) {
+                                        if (origArgs[6] != null && cbFile != null) {
+                                            try {
+                                                XposedHelpers.callMethod(origArgs[6], "invoke", cbFile);
+                                            } catch (Throwable cbErr) {
+                                                XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                            }
+                                        } else if (origArgs[7] != null) {
+                                            try {
+                                                XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
+                                            } catch (Throwable ignored) {}
+                                        }
+                                        if (waiters != null) {
+                                            for (RawWaiter w : waiters) {
+                                                try {
+                                                    if (w.okCb != null && cbFile != null) {
+                                                        XposedHelpers.callMethod(w.okCb, "invoke", cbFile);
+                                                    } else if (w.errCb != null) {
+                                                        XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                                    }
+                                                } catch (Throwable wErr) {
+                                                    XposedBridge.log("[xhs-savefix] raw-cdn waiter cb err: " + wErr);
+                                                }
+                                            }
+                                        }
+                                    } else if (waiters != null) {
+                                        for (RawWaiter w : waiters) {
+                                            try {
+                                                if (w.errCb != null) {
+                                                    XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                                }
+                                            } catch (Throwable wErr) {
+                                                XposedBridge.log("[xhs-savefix] raw-cdn waiter err cb err: " + wErr);
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    SUPPRESS_NATIVE_SAVE_UI.remove();
+                                    if (cbFile != null) {
+                                        scheduleDeleteFile(cbFile, 3000L);
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }, "xhs-savefix-rawcdn");
@@ -1508,8 +1547,34 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         try {
             t.start();
         } catch (Throwable startErr) {
-            if (trackToken) IN_FLIGHT_RAW_TOKENS.remove(token);
+            final java.util.List<RawWaiter> waiters;
+            if (trackToken) {
+                synchronized (IN_FLIGHT_RAW_WAITERS) {
+                    waiters = IN_FLIGHT_RAW_WAITERS.remove(token);
+                }
+            } else {
+                waiters = null;
+            }
             if (prog != null) prog.finishSingle(false, "原图下载启动失败");
+            BatchSaveProgress.runOnMain(new Runnable() {
+                @Override
+                public void run() {
+                    if (origArgs[7] != null) {
+                        try {
+                            XposedHelpers.callMethod(origArgs[7], "invoke", Integer.valueOf(-1));
+                        } catch (Throwable ignored) {}
+                    }
+                    if (waiters != null) {
+                        for (RawWaiter w : waiters) {
+                            if (w.errCb != null) {
+                                try {
+                                    XposedHelpers.callMethod(w.errCb, "invoke", Integer.valueOf(-1));
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                }
+            });
             XposedBridge.log("[xhs-savefix] raw-cdn thread start err: " + startErr);
         }
     }
@@ -1857,9 +1922,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     prog.finishSingle(true, doneMsg);
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn video failed (" + err + "), fallback native");
-                    prog.finishSingle(false, "视频直下失败，改用原生保存");
                     if (fallbackNative != null) {
+                        prog.finishFallback("视频直下失败，改用原生保存");
                         fallbackNative.run();
+                    } else {
+                        prog.finishSingle(false, "视频直下失败");
                     }
                 } finally {
                     LivePhotoMuxer.safeDelete(tmpFile);
