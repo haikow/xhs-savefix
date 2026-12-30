@@ -989,6 +989,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static final java.util.List<Runnable> sAskCancels = new java.util.ArrayList<>();
 
     private static volatile long sLastCacheCleanupMs = 0L;
+    private static final java.util.Set<String> sActiveTempFiles =
+        java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    static void registerActiveTemp(File f) {
+        if (f != null) sActiveTempFiles.add(f.getName());
+    }
+
+    static void unregisterActiveTemp(File f) {
+        if (f != null) sActiveTempFiles.remove(f.getName());
+    }
 
     private static void cleanupStaleRawCache(File cacheDir) {
         if (cacheDir == null || !cacheDir.isDirectory()) return;
@@ -1003,6 +1013,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 File f = files[i];
                 if (f != null && f.isFile() && f.lastModified() < cutoff) {
                     String n = f.getName();
+                    if (sActiveTempFiles.contains(n)) continue;
                     if (n.startsWith("XHS_RAW_") || n.startsWith("xhs_raw_vid_")
                             || n.startsWith("xhs_live_") || n.startsWith("xhs_nlive_")) {
                         LivePhotoMuxer.safeDelete(f);
@@ -1192,14 +1203,6 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             return;
                         }
                         saveBytesToGallery(act, finalBytes, displayName, mime);
-                        final File cacheFile = new File(act.getCacheDir(), displayName);
-                        FileOutputStream cfos = new FileOutputStream(cacheFile);
-                        try {
-                            cfos.write(finalBytes);
-                            cfos.flush();
-                        } finally {
-                            try { cfos.close(); } catch (Throwable ignored) {}
-                        }
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
                         if (prog != null) {
@@ -1210,22 +1213,34 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             prog.finishSingle(true, doneMsg);
                         }
                         sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
-                        act.runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
-                                try {
-                                    if (origArgs[6] != null) {
-                                        XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
-                                    }
-                                } catch (Throwable cbErr) {
-                                    XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
-                                } finally {
-                                    SUPPRESS_NATIVE_SAVE_UI.remove();
-                                    scheduleDeleteFile(cacheFile, 3000L);
-                                }
+                        try {
+                            final File cacheFile = new File(act.getCacheDir(), displayName);
+                            FileOutputStream cfos = new FileOutputStream(cacheFile);
+                            try {
+                                cfos.write(finalBytes);
+                                cfos.flush();
+                            } finally {
+                                try { cfos.close(); } catch (Throwable ignored) {}
                             }
-                        });
+                            act.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    SUPPRESS_NATIVE_SAVE_UI.set(Boolean.TRUE);
+                                    try {
+                                        if (origArgs[6] != null) {
+                                            XposedHelpers.callMethod(origArgs[6], "invoke", cacheFile);
+                                        }
+                                    } catch (Throwable cbErr) {
+                                        XposedBridge.log("[xhs-savefix] raw-cdn callback err: " + cbErr);
+                                    } finally {
+                                        SUPPRESS_NATIVE_SAVE_UI.remove();
+                                        scheduleDeleteFile(cacheFile, 3000L);
+                                    }
+                                }
+                            });
+                        } catch (Throwable cacheErr) {
+                            XposedBridge.log("[xhs-savefix] raw-cdn post-commit cache err (gallery saved): " + cacheErr);
+                        }
                     } else {
                         final File cacheFile = new File(act.getCacheDir(), displayName);
                         FileOutputStream cfos = new FileOutputStream(cacheFile);
@@ -2510,10 +2525,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 if (isOk || isErr) {
                                     android.app.Activity curAct = BatchSaveProgress.getCurrentActivityOr(null);
                                     if (curAct == null) return;
-                                    param.setResult(null);
-                                    if (!isSuppressingNativeSaveUi()) {
-                                        BatchSaveProgress.showTransient(
-                                            curAct, isOk, isOk ? msg : (msg + "\n请检查网络或权限后重试"));
+                                    if (isSuppressingNativeSaveUi()) {
+                                        if (sNativeBatchDepth.get() == 0) {
+                                            param.setResult(null);
+                                        }
+                                        return;
+                                    }
+                                    boolean shown = BatchSaveProgress.showTransient(
+                                        curAct, isOk, isOk ? msg : (msg + "\n请检查网络或权限后重试"));
+                                    if (shown) {
+                                        param.setResult(null);
                                     }
                                 }
                             }

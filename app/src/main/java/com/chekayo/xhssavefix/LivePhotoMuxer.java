@@ -161,9 +161,6 @@ public final class LivePhotoMuxer {
             } catch (Exception e) {
                 lastErr = e;
                 safeDelete(dst);
-                if (e.getMessage() != null && e.getMessage().startsWith("video too large")) {
-                    break;
-                }
             } finally {
                 if (is != null) {
                     try { is.close(); } catch (Throwable ignored) {}

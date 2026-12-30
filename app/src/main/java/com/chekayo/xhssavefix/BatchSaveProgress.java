@@ -265,22 +265,22 @@ public final class BatchSaveProgress {
         }
 
         void finish(int okCount, int liveOkCount, int skippedCount) {
+            int failCount = Math.max(0, total - okCount - skippedCount);
+            String failSuffix = failCount > 0 ? ("（失败 " + failCount + "）") : "";
             String finalMsg;
             String notifMsg;
             if (skippedCount > 0 && okCount == 0) {
-                finalMsg = "下载成功\n已跳过下载相册已有图片";
-                notifMsg = "下载成功，已跳过下载相册已有 " + skippedCount + " 张图片";
+                finalMsg = "下载成功" + failSuffix + "\n已跳过下载相册已有图片";
+                notifMsg = "下载成功，已跳过下载相册已有 " + skippedCount + " 张图片" + failSuffix;
             } else if (skippedCount > 0) {
                 finalMsg = liveOkCount > 0
-                        ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）\n已跳过下载相册已有 " + skippedCount + " 张图片")
-                        : ("下载成功 " + okCount + " 张\n已跳过下载相册已有 " + skippedCount + " 张图片");
+                        ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片")
+                        : ("下载成功 " + okCount + " 张" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片");
                 notifMsg = finalMsg.replace('\n', '，') + "（" + modeLabel + "）";
             } else if (okCount == 0 && skippedCount == 0) {
                 finalMsg = "保存失败（0/" + total + " 张）\n请检查网络或存储权限后重试";
                 notifMsg = "保存失败（0/" + total + " 张，" + modeLabel + "）";
             } else {
-                int failCount = Math.max(0, total - okCount);
-                String failSuffix = failCount > 0 ? ("（失败 " + failCount + "）") : "";
                 finalMsg = liveOkCount > 0
                         ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）" + failSuffix)
                         : ("保存完成 " + okCount + "/" + total + " 张" + failSuffix);
@@ -379,9 +379,9 @@ public final class BatchSaveProgress {
         return s;
     }
 
-    static void showTransient(Activity optAct, boolean success, String msg) {
+    static boolean showTransient(Activity optAct, boolean success, String msg) {
         Activity act = isAlive(optAct) ? optAct : getCurrentActivityOr(null);
-        if (act == null) return;
+        if (act == null) return false;
         ensureLifecycleHook(act);
         String display = (msg == null || msg.isEmpty())
                 ? (success ? "保存成功" : "下载失败\n请稍后重试") : msg;
@@ -395,13 +395,13 @@ public final class BatchSaveProgress {
                             break;
                         }
                     }
-                    if (!allNative) return;
+                    if (!allNative) return false;
                     for (Session s : ACTIVE_SESSIONS) {
                         s.finished.compareAndSet(false, true);
                     }
                     ACTIVE_SESSIONS.clear();
                 } else {
-                    return;
+                    return false;
                 }
             }
             if (sAutoHideTask != null) {
@@ -428,6 +428,7 @@ public final class BatchSaveProgress {
             MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
         }
         refreshPillOnMain();
+        return true;
     }
 
     static Session start(Activity act, String modeLabel, int total) {
