@@ -220,7 +220,8 @@ public final class BatchImagePicker {
                 Math.min((screenW - padH * 2 - gap * (cols - 1)) / cols, Math.round(screenH * 0.28f)));
 
         final LinearLayout root = makeBottomSheetRoot(act, false);
-        root.setPadding(padH, 0, padH, navBarInset(act) + dp(act, 14));
+        int navInset = navBarInset(act);
+        root.setPadding(padH, 0, padH, navInset + dp(act, 14));
         if (root instanceof BottomSheetSwipeLayout) {
             ((BottomSheetSwipeLayout) root).setMaxHeightRatio(0.90f);
         }
@@ -260,9 +261,16 @@ public final class BatchImagePicker {
         scroll.addView(grid, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        int scrollHeight = items.size() > cols * 2
-                ? Math.min((int) (screenH * (screenW > screenH ? 0.45f : 0.52f)), cellSize * 3 + gap * 3)
-                : ViewGroup.LayoutParams.WRAP_CONTENT;
+        int rowCount = (items.size() + cols - 1) / cols;
+        int desiredGridH = rowCount * cellSize + Math.max(0, rowCount - 1) * gap;
+        int maxSheetH = Math.round(screenH * 0.90f);
+        int chromeH = dp(act, 184) + navInset;
+        int maxScrollH = Math.max(dp(act, 84), maxSheetH - chromeH);
+        int capRatioH = (int) (screenH * (screenW > screenH ? 0.45f : 0.52f));
+        int scrollHeight = Math.min(desiredGridH, Math.min(maxScrollH, Math.max(capRatioH, cellSize * 3 + gap * 3)));
+        if (desiredGridH <= maxScrollH && items.size() <= cols * 2) {
+            scrollHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
+        }
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight));
 
@@ -521,11 +529,15 @@ public final class BatchImagePicker {
             }
         });
 
+        final boolean[] handled = {false};
+
         btnRaw.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (handled[0]) return;
                 List<ImgItem> chosen = collectSelected(items);
                 if (chosen.isEmpty()) return;
+                handled[0] = true;
                 dialog.dismiss();
                 downloadBatchRaw(act, appCl, chosen);
             }
@@ -534,8 +546,10 @@ public final class BatchImagePicker {
         btnCmp.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (handled[0]) return;
                 List<ImgItem> chosen = collectSelected(items);
                 if (chosen.isEmpty()) return;
+                handled[0] = true;
                 dialog.dismiss();
                 downloadBatchNative(act, appCl, chosen);
             }
@@ -544,6 +558,8 @@ public final class BatchImagePicker {
         btnCancel.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (handled[0]) return;
+                handled[0] = true;
                 dialog.dismiss();
             }
         });
@@ -680,10 +696,13 @@ public final class BatchImagePicker {
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             if (maxRatio > 0f || peekRatio > 0f) {
-                int availH = getResources().getDisplayMetrics().heightPixels;
-                int mode = MeasureSpec.getMode(heightMeasureSpec);
-                if (mode != MeasureSpec.UNSPECIFIED) {
-                    availH = Math.min(availH, MeasureSpec.getSize(heightMeasureSpec));
+                int availH = 0;
+                Activity host = findActivity(getContext());
+                if (host != null && host.getWindow() != null && host.getWindow().getDecorView() != null) {
+                    availH = host.getWindow().getDecorView().getHeight();
+                }
+                if (availH <= 0) {
+                    availH = getResources().getDisplayMetrics().heightPixels;
                 }
                 if (availH > 0) {
                     if (maxRatio > 0f) maxHeightPx = Math.round(availH * maxRatio);
@@ -1380,9 +1399,9 @@ public final class BatchImagePicker {
         final int total = selected.size();
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
         final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩JPG", total);
-        final int[] ok = {0};
-        final int[] liveOk = {0};
-        final int[] skipped = {0};
+        final AtomicInteger ok = new AtomicInteger(0);
+        final AtomicInteger liveOk = new AtomicInteger(0);
+        final AtomicInteger skipped = new AtomicInteger(0);
         final java.util.concurrent.atomic.AtomicBoolean batchDone =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable finishBatchOnce = new Runnable() {
@@ -1390,7 +1409,7 @@ public final class BatchImagePicker {
             public void run() {
                 if (!batchDone.compareAndSet(false, true)) return;
                 XhsSaveFix.sNativeBatchDepth.decrementAndGet();
-                prog.finish(ok[0], liveOk[0], skipped[0]);
+                prog.finish(ok.get(), liveOk.get(), skipped.get());
             }
         };
         XhsSaveFix.sNativeBatchDepth.incrementAndGet();
@@ -1404,8 +1423,8 @@ public final class BatchImagePicker {
 
     private static void runNextNative(final Context appCtx, final Activity seedAct,
                                       final ClassLoader appCl, final List<ImgItem> selected,
-                                      final int idx, final int[] ok, final int[] liveOk,
-                                      final int[] skipped, final BatchSaveProgress.Session prog,
+                                      final int idx, final AtomicInteger ok, final AtomicInteger liveOk,
+                                      final AtomicInteger skipped, final BatchSaveProgress.Session prog,
                                       final Runnable finishBatchOnce) {
         final int total = selected.size();
         if (idx >= total) {
@@ -1414,8 +1433,9 @@ public final class BatchImagePicker {
         }
         final ImgItem item = selected.get(idx);
         final boolean isLive = item.isLivePhoto();
-        final boolean[] advanced = {false};
-        final java.util.concurrent.atomic.AtomicBoolean workerStarted =
+        final java.util.concurrent.atomic.AtomicBoolean advanced =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean itemClaimed =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable advance = new Runnable() {
             @Override
@@ -1423,9 +1443,8 @@ public final class BatchImagePicker {
                 BatchSaveProgress.runOnMain(new Runnable() {
                     @Override
                     public void run() {
-                        if (advanced[0]) return;
-                        advanced[0] = true;
-                        prog.step(idx + 1, ok[0] + skipped[0]);
+                        if (!advanced.compareAndSet(false, true)) return;
+                        prog.step(idx + 1, ok.get() + skipped.get());
                         try {
                             runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog, finishBatchOnce);
                         } catch (Throwable t) {
@@ -1439,7 +1458,7 @@ public final class BatchImagePicker {
         BatchSaveProgress.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (!advanced[0] && !workerStarted.get()) {
+                if (itemClaimed.compareAndSet(false, true)) {
                     XposedBridge.log(TAG + "batch-native item " + item.index + " timed out after 25s, advancing");
                     advance.run();
                 }
@@ -1448,8 +1467,9 @@ public final class BatchImagePicker {
         final FileCallback onOk = new FileCallback() {
             @Override
             public void onSaved(final File coverFile) {
+                if (!itemClaimed.compareAndSet(false, true)) return;
                 if (!isLive) {
-                    ok[0]++;
+                    ok.incrementAndGet();
                     advance.run();
                     return;
                 }
@@ -1457,7 +1477,6 @@ public final class BatchImagePicker {
                     advance.run();
                     return;
                 }
-                workerStarted.set(true);
                 XhsSaveFix.registerActiveTemp(coverFile);
                 try {
                     Thread muxThread = new Thread(new Runnable() {
@@ -1485,18 +1504,18 @@ public final class BatchImagePicker {
                             if (res == LivePhotoMuxer.SAVE_LIVE_OK) {
                                 XhsSaveFix.unregisterActiveTemp(coverFile);
                                 LivePhotoMuxer.safeDelete(coverFile);
-                                ok[0]++;
-                                liveOk[0]++;
+                                ok.incrementAndGet();
+                                liveOk.incrementAndGet();
                             } else if (res == LivePhotoMuxer.SAVE_COVER_ONLY) {
                                 XhsSaveFix.unregisterActiveTemp(coverFile);
                                 LivePhotoMuxer.safeDelete(coverFile);
-                                ok[0]++;
+                                ok.incrementAndGet();
                             } else {
                                 try {
                                     byte[] covBytes = LivePhotoMuxer.ensureJpegBytes(LivePhotoMuxer.readAllBytes(coverFile));
                                     String name = "XHS_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + ".jpg";
                                     XhsSaveFix.saveBytesToGallery(appCtx, covBytes, name, "image/jpeg");
-                                    ok[0]++;
+                                    ok.incrementAndGet();
                                 } catch (Throwable e2) {
                                     XposedBridge.log(TAG + "batch-native cover fallback err: " + e2);
                                 } finally {
@@ -1510,7 +1529,6 @@ public final class BatchImagePicker {
                     muxThread.setDaemon(true);
                     muxThread.start();
                 } catch (Throwable t) {
-                    workerStarted.set(false);
                     XhsSaveFix.unregisterActiveTemp(coverFile);
                     XposedBridge.log(TAG + "muxThread start err: " + t);
                     advance.run();
@@ -1520,15 +1538,18 @@ public final class BatchImagePicker {
         final Runnable onErr = new Runnable() {
             @Override
             public void run() {
+                if (!itemClaimed.compareAndSet(false, true)) return;
                 advance.run();
             }
         };
         BatchSaveProgress.runOnMain(new Runnable() {
             @Override
             public void run() {
+                if (itemClaimed.get()) return;
                 try {
                     Activity liveAct = BatchSaveProgress.getCurrentActivityOr(seedAct);
                     if (liveAct == null) {
+                        if (!itemClaimed.compareAndSet(false, true)) return;
                         if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
                             Thread fb = new Thread(new Runnable() {
                                 @Override
@@ -1536,10 +1557,10 @@ public final class BatchImagePicker {
                                     try {
                                         int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
                                         if (r == 3) {
-                                            skipped[0]++;
+                                            skipped.incrementAndGet();
                                         } else if (r > 0) {
-                                            ok[0]++;
-                                            if (r == 2) liveOk[0]++;
+                                            ok.incrementAndGet();
+                                            if (r == 2) liveOk.incrementAndGet();
                                         }
                                     } catch (Throwable t) {
                                         XposedBridge.log(TAG + "batch-native fb err: " + t);
@@ -1551,7 +1572,7 @@ public final class BatchImagePicker {
                             fb.setDaemon(true);
                             fb.start();
                         } else {
-                            onErr.run();
+                            advance.run();
                         }
                         return;
                     }
@@ -1559,7 +1580,7 @@ public final class BatchImagePicker {
                     if (!started) onErr.run();
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + "runNextNative dispatch err: " + t);
-                    advance.run();
+                    if (itemClaimed.compareAndSet(false, true)) advance.run();
                 }
             }
         });

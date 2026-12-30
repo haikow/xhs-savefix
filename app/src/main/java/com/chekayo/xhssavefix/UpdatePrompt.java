@@ -407,6 +407,9 @@ public final class UpdatePrompt {
             XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onDestroy", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        XhsSaveFix.onHostActivityDestroyed((Activity) param.thisObject);
+                    }
                     if (getSettingActivity() == param.thisObject) {
                         sSettingAct = null;
                         sNativeInjected = false;
@@ -2029,7 +2032,7 @@ public final class UpdatePrompt {
                     int top = android.os.Build.VERSION.SDK_INT >= 30
                             ? wi.getInsets(android.view.WindowInsets.Type.statusBars()).top
                             : wi.getSystemWindowInsetTop();
-                    if (top > 0) return top;
+                    return Math.max(0, top);
                 }
             } catch (Throwable ignored) {}
         }

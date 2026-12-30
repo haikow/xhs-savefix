@@ -1152,8 +1152,32 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static final Object ASK_LOCK = new Object();
     private static boolean sAskDialogOpen = false;
+    private static java.lang.ref.WeakReference<android.app.AlertDialog> sActiveAskDialog = null;
+    private static java.lang.ref.WeakReference<android.app.Activity> sActiveAskAct = null;
     private static final java.util.List<AskConsumer> sAskWaiters = new java.util.ArrayList<>();
     private static final java.util.List<Runnable> sAskCancels = new java.util.ArrayList<>();
+
+    static void onHostActivityDestroyed(android.app.Activity act) {
+        if (act == null) return;
+        android.app.AlertDialog toDismiss = null;
+        boolean cancelWaiters = false;
+        synchronized (ASK_LOCK) {
+            android.app.Activity askAct = sActiveAskAct == null ? null : sActiveAskAct.get();
+            if (askAct == act) {
+                toDismiss = sActiveAskDialog == null ? null : sActiveAskDialog.get();
+                sActiveAskDialog = null;
+                sActiveAskAct = null;
+                sAskDialogOpen = false;
+                cancelWaiters = true;
+            }
+        }
+        if (toDismiss != null) {
+            try { toDismiss.dismiss(); } catch (Throwable ignored) {}
+        }
+        if (cancelWaiters) {
+            cancelAskWaiters();
+        }
+    }
 
     private static volatile long sLastCacheCleanupMs = 0L;
     private static final java.util.Set<String> sActiveTempFiles =
@@ -1232,6 +1256,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         java.util.List<AskConsumer> toRun;
         synchronized (ASK_LOCK) {
             sAskDialogOpen = false;
+            sActiveAskDialog = null;
+            sActiveAskAct = null;
             toRun = new java.util.ArrayList<>(sAskWaiters);
             sAskWaiters.clear();
             sAskCancels.clear();
@@ -1247,6 +1273,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         java.util.List<Runnable> toCancel;
         synchronized (ASK_LOCK) {
             sAskDialogOpen = false;
+            sActiveAskDialog = null;
+            sActiveAskAct = null;
             toCancel = new java.util.ArrayList<>(sAskCancels);
             sAskWaiters.clear();
             sAskCancels.clear();
@@ -1616,6 +1644,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         });
 
         dialog.show();
+        synchronized (ASK_LOCK) {
+            sActiveAskDialog = new java.lang.ref.WeakReference<>(dialog);
+            sActiveAskAct = new java.lang.ref.WeakReference<>(act);
+        }
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
@@ -2246,6 +2278,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         });
         dialog.show();
+        synchronized (ASK_LOCK) {
+            sActiveAskDialog = new java.lang.ref.WeakReference<>(dialog);
+            sActiveAskAct = new java.lang.ref.WeakReference<>(act);
+        }
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
     }
 
@@ -2353,12 +2389,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             };
 
                             synchronized (ASK_LOCK) {
+                                if (sAskDialogOpen) {
+                                    android.app.Activity askAct = sActiveAskAct == null ? null : sActiveAskAct.get();
+                                    android.app.AlertDialog askDlg = sActiveAskDialog == null ? null : sActiveAskDialog.get();
+                                    boolean stale = askAct == null || askAct.isFinishing()
+                                        || (android.os.Build.VERSION.SDK_INT >= 17 && askAct.isDestroyed())
+                                        || (askDlg != null && !askDlg.isShowing());
+                                    if (!stale) {
+                                        sAskWaiters.add(dispatchChoice);
+                                        sAskCancels.add(cancelChoice);
+                                        return; // 并发调用共享同一个弹窗
+                                    }
+                                    sAskDialogOpen = false;
+                                    sActiveAskDialog = null;
+                                    sActiveAskAct = null;
+                                    sAskWaiters.clear();
+                                    sAskCancels.clear();
+                                }
                                 sAskWaiters.add(dispatchChoice);
                                 sAskCancels.add(cancelChoice);
-                                if (sAskDialogOpen) {
-                                    return; // 并发调用共享同一个弹窗
-                                }
                                 sAskDialogOpen = true;
+                                sActiveAskAct = new java.lang.ref.WeakReference<>(act);
                             }
 
                             act.runOnUiThread(new Runnable() {
@@ -3374,8 +3425,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         if (off == exactLen) {
                             data = exact;
                         } else {
-                            data = new byte[off];
-                            System.arraycopy(exact, 0, data, 0, off);
+                            throw new java.io.IOException("truncated image (" + off + "/" + exactLen + "B)");
                         }
                     } else {
                         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(exactLen + 65536);
@@ -3895,6 +3945,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
     private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
+    private static final int TAG_LAID_OUT_EXTRA = 0x7ACC0043;
     private static final int TAG_KITT_TIME_TV = 0x7ACC0044;
     private static final int TAG_TS_GEN = 0x7ACC0045;
 
@@ -3980,19 +4031,24 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static void putTimeState(long tSec, long uSec, String ip, boolean disabled) {
-        if (tSec <= 0L && uSec <= 0L) return;
+        putTimeState(tSec, uSec, ip, disabled, true);
+    }
+
+    private static boolean putTimeState(long tSec, long uSec, String ip, boolean disabled, boolean notifyUi) {
+        if (tSec <= 0L && uSec <= 0L) return false;
         if (sDisabledByTimeKey.size() > 300) {
             sDisabledByTimeKey.clear();
         }
         String ipNorm = ip == null ? "" : ip.trim();
         Boolean flag = Boolean.valueOf(disabled);
+        boolean changed = false;
         if (tSec > 0L) {
-            sDisabledByTimeKey.put("ti:" + tSec + "|" + ipNorm, flag);
-            sDisabledByTimeKey.put("t:" + tSec, flag);
+            if (!flag.equals(sDisabledByTimeKey.put("ti:" + tSec + "|" + ipNorm, flag))) changed = true;
+            if (!flag.equals(sDisabledByTimeKey.put("t:" + tSec, flag))) changed = true;
         }
         if (uSec > 0L) {
-            sDisabledByTimeKey.put("ui:" + uSec + "|" + ipNorm, flag);
-            sDisabledByTimeKey.put("u:" + uSec, flag);
+            if (!flag.equals(sDisabledByTimeKey.put("ui:" + uSec + "|" + ipNorm, flag))) changed = true;
+            if (!flag.equals(sDisabledByTimeKey.put("u:" + uSec, flag))) changed = true;
         }
         synchronized (sDisabledRecords) {
             if (sDisabledRecords.size() >= MAX_DISABLED_RECORDS) {
@@ -4000,40 +4056,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
             sDisabledRecords.add(new DisabledNoteRecord(tSec, uSec, ipNorm, disabled));
         }
-        final java.util.List<ActiveKittEntry> snapshot;
-        synchronized (sActiveKittViews) {
-            snapshot = new java.util.ArrayList<>(sActiveKittViews);
-        }
-        final java.util.List<ActiveTimeSwitchEntry> tsSnapshot;
-        synchronized (sActiveTimeSwitchViews) {
-            tsSnapshot = new java.util.ArrayList<>(sActiveTimeSwitchViews);
-        }
-        if (!snapshot.isEmpty() || !tsSnapshot.isEmpty()) {
-            BatchSaveProgress.runOnMain(new Runnable() {
-                @Override
-                public void run() {
-                    for (int i = 0; i < snapshot.size(); i++) {
-                        ActiveKittEntry e = snapshot.get(i);
-                        android.widget.TextView tv = e.tvRef.get();
-                        android.view.ViewGroup parent = e.parentRef.get();
-                        if (tv != null && parent != null) {
-                            try {
-                                updateKittDisabledBadge(tv, parent, 0);
-                            } catch (Throwable ignored) {}
-                        }
-                    }
-                    for (int i = 0; i < tsSnapshot.size(); i++) {
-                        ActiveTimeSwitchEntry e = tsSnapshot.get(i);
-                        android.widget.TextView tv = e.tvRef.get();
-                        if (tv != null) {
-                            try {
-                                applyTimeSwitchBadge(tv, e.origText, e.j, e.j2, e.ip);
-                            } catch (Throwable ignored) {}
-                        }
-                    }
-                }
-            });
-        }
+        if (!notifyUi || !changed) return changed;
+        refreshActiveDisabledBadges();
+        return true;
     }
 
     private static void registerActiveTimeSwitchView(android.widget.TextView tv, CharSequence origText,
@@ -4411,6 +4436,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static void restoreKittTopMargin(android.view.View kittView) {
         if (kittView == null) return;
+        kittView.setTag(TAG_LAID_OUT_EXTRA, null);
         Object orig = kittView.getTag(TAG_ORIG_KITT_TOP_MARGIN);
         if (orig instanceof Integer && kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
             android.view.ViewGroup.MarginLayoutParams lp =
@@ -4583,14 +4609,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
         int extraTop = 0;
         if (kittView != null) {
-            final int tagLaidOutExtra = 0x7ACC0043;
             if (!kittView.isLayoutRequested()) {
                 int curTopMargin = (kittView.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams)
                     ? ((android.view.ViewGroup.MarginLayoutParams) kittView.getLayoutParams()).topMargin : 0;
                 extraTop = Math.max(0, curTopMargin - getOrigKittTopMargin(kittView));
-                kittView.setTag(tagLaidOutExtra, Integer.valueOf(extraTop));
+                kittView.setTag(TAG_LAID_OUT_EXTRA, Integer.valueOf(extraTop));
             } else {
-                Object laid = kittView.getTag(tagLaidOutExtra);
+                Object laid = kittView.getTag(TAG_LAID_OUT_EXTRA);
                 if (laid instanceof Integer) {
                     extraTop = Math.max(0, ((Integer) laid).intValue());
                 }
@@ -4690,15 +4715,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
         badge.setText(sb);
 
-        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-            android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lineH,
-            android.view.Gravity.TOP | android.view.Gravity.START);
-        lp.leftMargin = leftMargin;
-        lp.topMargin = topMargin;
-        badge.setLayoutParams(lp);
+        android.view.ViewGroup.LayoutParams curLp = badge.getLayoutParams();
+        boolean lpChanged = !(curLp instanceof android.widget.FrameLayout.LayoutParams)
+            || ((android.widget.FrameLayout.LayoutParams) curLp).leftMargin != leftMargin
+            || ((android.widget.FrameLayout.LayoutParams) curLp).topMargin != topMargin
+            || curLp.height != lineH;
+        if (lpChanged) {
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lineH,
+                android.view.Gravity.TOP | android.view.Gravity.START);
+            lp.leftMargin = leftMargin;
+            lp.topMargin = topMargin;
+            badge.setLayoutParams(lp);
+        }
         badge.setMaxWidth(maxW);
-        badge.setVisibility(android.view.View.VISIBLE);
-        badge.bringToFront();
+        if (badge.getVisibility() != android.view.View.VISIBLE) {
+            badge.setVisibility(android.view.View.VISIBLE);
+        }
+        if (containerParent.getChildCount() > 0
+                && containerParent.getChildAt(containerParent.getChildCount() - 1) != badge) {
+            badge.bringToFront();
+        }
     }
 
     private static boolean lookupDownloadDisabled(long j, long j2, String ip) {
@@ -4812,11 +4849,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
         try {
             org.json.JSONObject root = new org.json.JSONObject(body);
-            scanJsonForDownloadState(root, 0);
+            boolean[] anyChanged = {false};
+            scanJsonForDownloadState(root, 0, anyChanged);
+            if (anyChanged[0]) {
+                refreshActiveDisabledBadges();
+            }
         } catch (Throwable ignored) {}
     }
 
-    private static void scanJsonForDownloadState(Object node, int depth) {
+    private static void scanJsonForDownloadState(Object node, int depth, boolean[] anyChanged) {
         if (node == null || depth > 10) return;
         if (node instanceof org.json.JSONObject) {
             org.json.JSONObject obj = (org.json.JSONObject) node;
@@ -4865,7 +4906,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 long uSec = parseUnixSeconds(obj.opt("last_update_time"));
                 if (uSec <= 0L) uSec = parseUnixSeconds(obj.opt("update_time"));
                 String ip = obj.optString("ip_location", "");
-                putTimeState(tSec, uSec, ip, disabled);
+                if (putTimeState(tSec, uSec, ip, disabled, false)) {
+                    anyChanged[0] = true;
+                }
                 if (disabled) {
                     XposedBridge.log("[xhs-savefix] api note download disabled detected: id="
                         + obj.optString("id", "") + " t=" + tSec + " u=" + uSec + " ip=" + ip);
@@ -4876,7 +4919,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 String k = keys.next();
                 Object child = obj.opt(k);
                 if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
-                    scanJsonForDownloadState(child, depth + 1);
+                    scanJsonForDownloadState(child, depth + 1, anyChanged);
                 }
             }
         } else if (node instanceof org.json.JSONArray) {
@@ -4884,7 +4927,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             for (int i = 0; i < arr.length(); i++) {
                 Object child = arr.opt(i);
                 if (child instanceof org.json.JSONObject || child instanceof org.json.JSONArray) {
-                    scanJsonForDownloadState(child, depth + 1);
+                    scanJsonForDownloadState(child, depth + 1, anyChanged);
                 }
             }
         }
@@ -5125,41 +5168,28 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
                         try {
                             if (!(param.thisObject instanceof android.widget.TextView)) return;
-                            if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
-                            CharSequence rawArg = param.args[0] instanceof CharSequence ? (CharSequence) param.args[0] : null;
                             final android.widget.TextView tv = (android.widget.TextView) param.thisObject;
                             final boolean wasTimeTv = Boolean.TRUE.equals(tv.getTag(TAG_KITT_TIME_TV));
-                            if (!wasTimeTv && rawArg != null && rawArg.length() > 48) return;
-                            String txt = param.args[0].toString().trim();
-                            if (!isPublishTimeText(txt)) {
+                            boolean featureOn = UpdatePrompt.isDisabledBadgeEnabledCached();
+                            if (!featureOn || param.args == null || param.args.length < 1 || param.args[0] == null) {
                                 if (wasTimeTv) {
-                                    tv.setTag(TAG_KITT_TIME_TV, null);
-                                    android.view.ViewParent p = tv.getParent();
-                                    int hops = 0;
-                                    while (p != null && hops < 12) {
-                                        if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(p.getClass().getName())
-                                                && p instanceof android.view.View) {
-                                            android.view.View kittC = (android.view.View) p;
-                                            restoreKittTopMargin(kittC);
-                                            if (kittC.getParent() instanceof android.view.ViewGroup) {
-                                                android.view.View oldBadge = ((android.view.ViewGroup) kittC.getParent()).findViewById(BADGE_VIEW_ID);
-                                                if (oldBadge != null) oldBadge.setVisibility(android.view.View.GONE);
-                                            }
-                                            break;
-                                        }
-                                        p = p.getParent();
-                                        hops++;
-                                    }
+                                    clearKittBadgeForTv(tv);
                                 }
                                 return;
                             }
-
+                            CharSequence rawArg = param.args[0] instanceof CharSequence ? (CharSequence) param.args[0] : null;
+                            if (!wasTimeTv && rawArg != null && rawArg.length() > 48) return;
                             android.app.Activity act = BatchImagePicker.findActivity(tv.getContext());
                             if (act != null && act.getClass().getName().endsWith("IndexActivityV2")) return;
-                            tv.setTag(TAG_KITT_TIME_TV, Boolean.TRUE);
+                            String txt = param.args[0].toString().trim();
+                            if (!isPublishTimeText(txt)) {
+                                if (wasTimeTv) {
+                                    clearKittBadgeForTv(tv);
+                                }
+                                return;
+                            }
 
                             // 异步查找并挂载（避免 setText 阶段 DslKittContainer 尚未 attach 到父 FrameLayout）
                             tv.post(new Runnable() {
@@ -5168,9 +5198,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 @Override
                                 public void run() {
                                     try {
-                                        if (!isViewAttached(tv) || !Boolean.TRUE.equals(tv.getTag(TAG_KITT_TIME_TV))) {
-                                            return;
-                                        }
+                                        if (!isViewAttached(tv)) return;
                                         android.view.View kittContainer = null;
                                         android.view.ViewParent p = tv.getParent();
                                         int hops = 0;
@@ -5179,6 +5207,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             if (cn.contains("NoteDetailUnderContentWidgetAreaView")
                                                     || cn.contains("CommentItemView")
                                                     || cn.contains("SubComment")) {
+                                                tv.setTag(TAG_KITT_TIME_TV, null);
                                                 return;
                                             }
                                             if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(cn)
@@ -5195,6 +5224,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             }
                                             return;
                                         }
+                                        tv.setTag(TAG_KITT_TIME_TV, Boolean.TRUE);
                                         android.view.ViewParent kp = kittContainer.getParent();
                                         if (!(kp instanceof android.widget.FrameLayout)) return;
                                         android.widget.FrameLayout containerParent = (android.widget.FrameLayout) kp;
@@ -5211,6 +5241,27 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hooked TextTokenCustomView.setText (kitt disabled badge)");
         } catch (Throwable t) {
             XposedBridge.log("[xhs-savefix] hook TextTokenCustomView.setText failed (non-fatal): " + t);
+        }
+    }
+
+    private static void clearKittBadgeForTv(android.widget.TextView tv) {
+        if (tv == null) return;
+        tv.setTag(TAG_KITT_TIME_TV, null);
+        android.view.ViewParent p = tv.getParent();
+        int hops = 0;
+        while (p != null && hops < 12) {
+            if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(p.getClass().getName())
+                    && p instanceof android.view.View) {
+                android.view.View kittC = (android.view.View) p;
+                restoreKittTopMargin(kittC);
+                if (kittC.getParent() instanceof android.view.ViewGroup) {
+                    android.view.View oldBadge = ((android.view.ViewGroup) kittC.getParent()).findViewById(BADGE_VIEW_ID);
+                    if (oldBadge != null) oldBadge.setVisibility(android.view.View.GONE);
+                }
+                break;
+            }
+            p = p.getParent();
+            hops++;
         }
     }
 
