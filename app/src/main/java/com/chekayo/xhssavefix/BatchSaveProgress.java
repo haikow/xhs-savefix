@@ -97,8 +97,19 @@ public final class BatchSaveProgress {
     private static final java.util.concurrent.atomic.AtomicBoolean PILL_REFRESH_PENDING =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final int TAG_DISMISSING = 0x7ACC0032;
+    private static final int TAG_MULTILINE = 0x7ACC0033;
     private static volatile long sLastNotifPermCheckMs = 0L;
     private static volatile boolean sLastNotifPermOk = false;
+    private static volatile NotificationManager sCachedNm = null;
+
+    private static NotificationManager getNotificationManager(Context appCtx) {
+        NotificationManager nm = sCachedNm;
+        if (nm != null) return nm;
+        if (appCtx == null) return null;
+        nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) sCachedNm = nm;
+        return nm;
+    }
 
     static Activity getCurrentActivityOr(Activity fallback) {
         if (sHasResumedAct) {
@@ -195,6 +206,8 @@ public final class BatchSaveProgress {
         volatile android.net.Uri lastSavedUri = null;
         volatile String lastSavedMime = null;
         long lastUiMs = 0L;
+        long lastStatusUiMs = 0L;
+        boolean lastStatusIndet = false;
         long lastNotifyMs = 0L;
 
         void setSavedMedia(android.net.Uri uri, String mime) {
@@ -236,7 +249,7 @@ public final class BatchSaveProgress {
                 boolean shouldPost = notifPosted
                         || tot >= SINGLE_NOTIF_BYTES_THRESHOLD
                         || (now - startMs) >= SINGLE_NOTIF_TIME_THRESHOLD_MS;
-                if (shouldPost && (!notifPosted || now - lastNotifyMs >= 350L || (tot > 0L && dl >= tot))) {
+                if (shouldPost && (!notifPosted || now - lastNotifyMs >= 500L || (tot > 0L && dl >= tot))) {
                     lastNotifyMs = now;
                     notifPosted = true;
                     String text = formatSingleByteText(this.bytesDone, this.bytesTotal);
@@ -248,9 +261,16 @@ public final class BatchSaveProgress {
 
         void setStatus(String status, float fraction) {
             if (this.finished.get()) return;
+            boolean first = (this.customStatus == null);
+            boolean indet = (fraction < 0f);
             this.customStatus = status;
             this.itemFraction = fraction;
-            refreshPillOnMain();
+            long now = System.currentTimeMillis();
+            if (first || fraction >= 1f || indet != this.lastStatusIndet || now - this.lastStatusUiMs >= 65L) {
+                this.lastStatusUiMs = now;
+                this.lastStatusIndet = indet;
+                refreshPillOnMain();
+            }
         }
 
         void step(int doneCount, int okCount) {
@@ -262,7 +282,7 @@ public final class BatchSaveProgress {
             this.itemFraction = 0f;
             this.customStatus = null;
             long now = System.currentTimeMillis();
-            if (doneCount == 0 || doneCount >= total || now - lastNotifyMs >= 350L) {
+            if (doneCount == 0 || doneCount >= total || now - lastNotifyMs >= 500L) {
                 lastNotifyMs = now;
                 notifPosted = true;
                 notifyMultiProgress(appCtx, notifId, modeLabel, doneCount, okCount, total);
@@ -672,7 +692,7 @@ public final class BatchSaveProgress {
             boolean isError = !inProgress && !success;
             int bgColor = isError
                     ? (night ? 0xD93A1E22 : 0xE6FFF2F3)
-                    : (night ? 0xCC242426 : 0xD8FFFFFF);
+                    : (night ? 0xDC242426 : 0xE3FFFFFF);
             int strokeColor = isError
                     ? (night ? 0x66FF4D5E : 0x4DFF2442)
                     : (night ? 0x33FFFFFF : 0x1F000000);
@@ -852,7 +872,10 @@ public final class BatchSaveProgress {
                 labelTv.setTypeface(null, Typeface.NORMAL);
                 labelTv.setTextColor(night ? 0xFFF2F2F2 : 0xFF222222);
                 labelTv.setSingleLine(false);
-                labelTv.setMaxLines(2);
+                labelTv.setMaxLines(3);
+                if (Build.VERSION.SDK_INT >= 21) {
+                    labelTv.setFontFeatureSettings("tnum");
+                }
                 labelTv.setLineSpacing(dp(act, 2f), 1.0f);
                 labelTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 pill.addView(labelTv, new LinearLayout.LayoutParams(
@@ -897,8 +920,14 @@ public final class BatchSaveProgress {
                         : (night ? 0xFFC2C2C6 : 0xFF666666);
                 labelTv.setTextColor(primaryColor);
                 int nl = safeText.indexOf('\n');
-                if (nl > 0 && nl < safeText.length() - 1) {
-                    labelTv.setTypeface(Typeface.DEFAULT);
+                boolean isMultiLine = (nl > 0 && nl < safeText.length() - 1);
+                Object prevMulti = labelTv.getTag(TAG_MULTILINE);
+                if (!(prevMulti instanceof Boolean) || ((Boolean) prevMulti).booleanValue() != isMultiLine) {
+                    labelTv.setTag(TAG_MULTILINE, Boolean.valueOf(isMultiLine));
+                    labelTv.setTypeface(isMultiLine ? Typeface.DEFAULT : Typeface.DEFAULT_BOLD);
+                    labelTv.setMaxLines(isMultiLine ? 4 : 3);
+                }
+                if (isMultiLine) {
                     android.text.SpannableString ss = new android.text.SpannableString(safeText);
                     ss.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
                             0, nl, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -908,7 +937,6 @@ public final class BatchSaveProgress {
                             nl + 1, safeText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     labelTv.setText(ss);
                 } else {
-                    labelTv.setTypeface(Typeface.DEFAULT_BOLD);
                     labelTv.setText(safeText);
                 }
                 labelTv.setTag(renderKey);
@@ -1114,7 +1142,7 @@ public final class BatchSaveProgress {
                                             int done, int ok, int total) {
         if (appCtx == null) return;
         try {
-            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = getNotificationManager(appCtx);
             if (!canPostNotification(appCtx, nm)) return;
             ensureChannel(nm);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
@@ -1142,7 +1170,7 @@ public final class BatchSaveProgress {
                                            String body, int progressPerMille) {
         if (appCtx == null) return;
         try {
-            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = getNotificationManager(appCtx);
             if (!canPostNotification(appCtx, nm)) return;
             ensureChannel(nm);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
@@ -1165,7 +1193,7 @@ public final class BatchSaveProgress {
                                        boolean isVideo, android.net.Uri lastUri, String lastMime) {
         if (appCtx == null) return;
         try {
-            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = getNotificationManager(appCtx);
             if (!canPostNotification(appCtx, nm)) return;
             ensureChannel(nm);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26

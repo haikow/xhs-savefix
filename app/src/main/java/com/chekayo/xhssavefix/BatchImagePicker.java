@@ -213,13 +213,17 @@ public final class BatchImagePicker {
         DisplayMetrics dm = act.getResources().getDisplayMetrics();
         final int screenW = dm.widthPixels;
         final int screenH = dm.heightPixels;
+        final int cols = (screenW > screenH) ? 5 : COLS;
         final int padH = dp(act, 16);
         final int gap = dp(act, 6);
-        final int cellSize = Math.max(dp(act, 72),
-                (screenW - padH * 2 - gap * (COLS - 1)) / COLS);
+        final int cellSize = Math.max(dp(act, 64),
+                Math.min((screenW - padH * 2 - gap * (cols - 1)) / cols, Math.round(screenH * 0.28f)));
 
         final LinearLayout root = makeBottomSheetRoot(act, false);
         root.setPadding(padH, 0, padH, navBarInset(act) + dp(act, 14));
+        if (root instanceof BottomSheetSwipeLayout) {
+            ((BottomSheetSwipeLayout) root).setMaxHeightRatio(0.90f);
+        }
 
         // --- Header ---
         LinearLayout header = new LinearLayout(act);
@@ -241,7 +245,7 @@ public final class BatchImagePicker {
         GradientDrawable toggleBg = new GradientDrawable();
         toggleBg.setColor(0x1AFF2442);
         toggleBg.setCornerRadius(dp(act, 14));
-        toggleAllBtn.setBackground(toggleBg);
+        toggleAllBtn.setBackground(wrapRipple(act, toggleBg, false));
         toggleAllBtn.setClickable(true);
         header.addView(toggleAllBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -256,8 +260,8 @@ public final class BatchImagePicker {
         scroll.addView(grid, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        int scrollHeight = items.size() > 6
-                ? Math.min((int) (screenH * 0.52f), cellSize * 3 + gap * 3)
+        int scrollHeight = items.size() > cols * 2
+                ? Math.min((int) (screenH * (screenW > screenH ? 0.45f : 0.52f)), cellSize * 3 + gap * 3)
                 : ViewGroup.LayoutParams.WRAP_CONTENT;
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight));
@@ -343,10 +347,10 @@ public final class BatchImagePicker {
             }
         };
 
-        // Populate 3-column rows
+        // Populate grid rows
         LinearLayout curRow = null;
         for (int i = 0; i < n; i++) {
-            if (i % COLS == 0) {
+            if (i % cols == 0) {
                 curRow = new LinearLayout(act);
                 curRow.setOrientation(LinearLayout.HORIZONTAL);
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -449,7 +453,7 @@ public final class BatchImagePicker {
             });
 
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, cellSize, 1f);
-            if (pos % COLS != COLS - 1) clp.rightMargin = gap;
+            if (pos % cols != cols - 1) clp.rightMargin = gap;
             curRow.addView(cell, clp);
 
             // Async thumbnail fetch (with 6MB LRU cache)
@@ -483,21 +487,20 @@ public final class BatchImagePicker {
             }
         }
         // Pad incomplete last row with empty spacers
-        int rem = n % COLS;
+        int rem = n % cols;
         if (rem != 0 && curRow != null) {
-            for (int k = rem; k < COLS; k++) {
+            for (int k = rem; k < cols; k++) {
                 View spacer = new View(act);
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, cellSize, 1f);
-                if (k != COLS - 1) slp.rightMargin = gap;
+                if (k != cols - 1) slp.rightMargin = gap;
                 curRow.addView(spacer, slp);
             }
         }
 
         refreshUi.run();
 
-        final AlertDialog dialog = new AlertDialog.Builder(act)
-                .setView(root)
-                .create();
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
 
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
@@ -622,6 +625,8 @@ public final class BatchImagePicker {
         private VelocityTracker velocityTracker = null;
         private int peekHeightPx = 0;
         private int maxHeightPx = 0;
+        private float peekRatio = 0f;
+        private float maxRatio = 0f;
         private int collapsedOffset = 0;
         private boolean expanded = true;
         private boolean initialPeekApplied = false;
@@ -633,6 +638,22 @@ public final class BatchImagePicker {
 
         void bindDialog(AlertDialog dialog) {
             this.boundDialog = dialog;
+        }
+
+        void setMaxHeightRatio(float maxRatio) {
+            this.maxRatio = maxRatio;
+            if (maxRatio > 0f) {
+                int screenH = getResources().getDisplayMetrics().heightPixels;
+                if (screenH > 0) this.maxHeightPx = Math.round(screenH * maxRatio);
+            }
+        }
+
+        void enablePeekDetentRatios(float peekRatio, float maxRatio) {
+            this.peekRatio = peekRatio;
+            this.maxRatio = maxRatio;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            enablePeekDetent(screenH > 0 ? Math.round(screenH * peekRatio) : 0,
+                    screenH > 0 ? Math.round(screenH * maxRatio) : 0);
         }
 
         void enablePeekDetent(int peekPx, int maxPx) {
@@ -658,6 +679,17 @@ public final class BatchImagePicker {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            if (maxRatio > 0f || peekRatio > 0f) {
+                int availH = getResources().getDisplayMetrics().heightPixels;
+                int mode = MeasureSpec.getMode(heightMeasureSpec);
+                if (mode != MeasureSpec.UNSPECIFIED) {
+                    availH = Math.min(availH, MeasureSpec.getSize(heightMeasureSpec));
+                }
+                if (availH > 0) {
+                    if (maxRatio > 0f) maxHeightPx = Math.round(availH * maxRatio);
+                    if (peekRatio > 0f) peekHeightPx = Math.round(availH * peekRatio);
+                }
+            }
             if (maxHeightPx > 0) {
                 int mode = MeasureSpec.getMode(heightMeasureSpec);
                 int size = MeasureSpec.getSize(heightMeasureSpec);
@@ -954,7 +986,7 @@ public final class BatchImagePicker {
         root.setBackground(bg);
 
         FrameLayout handleHit = new FrameLayout(act);
-        handleHit.setPadding(0, dp(act, 10), 0, dp(act, 6));
+        handleHit.setPadding(0, dp(act, 14), 0, dp(act, 10));
         View handle = new View(act);
         GradientDrawable hbg = new GradientDrawable();
         hbg.setColor(isNightMode(act) ? 0x44FFFFFF : 0x22000000);
@@ -971,9 +1003,7 @@ public final class BatchImagePicker {
     static void enableHalfExpand(LinearLayout root, Activity act, float peekRatio, float maxRatio) {
         if (!(root instanceof BottomSheetSwipeLayout) || act == null) return;
         final BottomSheetSwipeLayout swipe = (BottomSheetSwipeLayout) root;
-        int screenH = act.getResources().getDisplayMetrics().heightPixels;
-        if (screenH <= 0) return;
-        swipe.enablePeekDetent(Math.round(screenH * peekRatio), Math.round(screenH * maxRatio));
+        swipe.enablePeekDetentRatios(peekRatio, maxRatio);
         if (swipe.getChildCount() > 0) {
             View handle = swipe.getChildAt(0);
             handle.setClickable(true);
@@ -1025,12 +1055,35 @@ public final class BatchImagePicker {
         } catch (Throwable ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
     static int navBarInset(Context ctx) {
+        if (ctx instanceof Activity && Build.VERSION.SDK_INT >= 23) {
+            try {
+                Window w = ((Activity) ctx).getWindow();
+                View decor = w == null ? null : w.getDecorView();
+                android.view.WindowInsets wi = decor == null ? null : decor.getRootWindowInsets();
+                if (wi != null) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        return Math.max(0, wi.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom);
+                    }
+                    return Math.max(0, wi.getSystemWindowInsetBottom());
+                }
+            } catch (Throwable ignored) {}
+        }
         try {
             int id = ctx.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
             if (id > 0) return ctx.getResources().getDimensionPixelSize(id);
         } catch (Throwable ignored) {}
         return dp(ctx, 16);
+    }
+
+    static android.graphics.drawable.Drawable wrapRipple(Context ctx,
+                                                        android.graphics.drawable.Drawable bg,
+                                                        boolean onRed) {
+        int rippleColor = onRed ? 0x33FFFFFF : (isNightMode(ctx) ? 0x26FFFFFF : 0x1A000000);
+        android.graphics.drawable.Drawable mask = (bg == null) ? new ColorDrawable(Color.WHITE) : null;
+        return new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleColor), bg, mask);
     }
 
     static TextView makeCancelBtn(Context ctx) {
@@ -1040,6 +1093,7 @@ public final class BatchImagePicker {
         tv.setTextColor(colorTextSecondary(ctx));
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(0, dp(ctx, 10), 0, dp(ctx, 2));
+        tv.setBackground(wrapRipple(ctx, null, false));
         tv.setClickable(true);
         return tv;
     }
@@ -1053,7 +1107,7 @@ public final class BatchImagePicker {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(ctx, 21));
-        tv.setBackground(bg);
+        tv.setBackground(wrapRipple(ctx, bg, bgColor == COLOR_XHS_RED));
         tv.setClickable(true);
         return tv;
     }

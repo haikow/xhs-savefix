@@ -1561,9 +1561,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
-            .setView(root)
-            .create();
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         final boolean[] handled = {false};
 
         btnRaw.setOnClickListener(new android.view.View.OnClickListener() {
@@ -2156,9 +2155,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act)
-            .setView(root)
-            .create();
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         final boolean[] handled = {false};
 
         btnImg.setOnClickListener(new android.view.View.OnClickListener() {

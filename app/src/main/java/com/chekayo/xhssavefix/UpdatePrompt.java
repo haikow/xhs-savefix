@@ -1298,7 +1298,7 @@ public final class UpdatePrompt {
             close.setText("✕");
             close.setTextColor(0xFFFFE1E6);
             close.setTextSize(16f);
-            close.setPadding(dp(act, 14), 0, dp(act, 6), 0);
+            close.setPadding(dp(act, 14), dp(act, 8), dp(act, 8), dp(act, 8));
             bar.addView(close, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1370,7 +1370,8 @@ public final class UpdatePrompt {
         root.addView(header);
 
         LinearLayout card = makeGroupCard(act);
-        final AlertDialog dialog = new AlertDialog.Builder(act).setView(root).create();
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
         for (int i = 0; i < urls.size(); i++) {
             final String u = urls.get(i);
             String label;
@@ -1461,7 +1462,8 @@ public final class UpdatePrompt {
         final LocalVersion local = localVersion(act);
         final int padH = dp(act, 16);
         final LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
-        final AlertDialog dialog = new AlertDialog.Builder(act).setView(root).create();
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        dialog.setView(root, 0, 0, 0, 0);
 
         // 标题栏
         LinearLayout topBar = new LinearLayout(act);
@@ -1500,6 +1502,7 @@ public final class UpdatePrompt {
         closeTv.setTypeface(null, Typeface.BOLD);
         closeTv.setTextColor(BatchImagePicker.COLOR_XHS_RED);
         closeTv.setPadding(dp(act, 8), dp(act, 4), dp(act, 2), dp(act, 4));
+        closeTv.setBackground(BatchImagePicker.wrapRipple(act, null, false));
         closeTv.setClickable(true);
         closeTv.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1555,6 +1558,7 @@ public final class UpdatePrompt {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+            row.setBackground(BatchImagePicker.wrapRipple(act, null, false));
             row.setClickable(true);
 
             LinearLayout textCol = new LinearLayout(act);
@@ -1706,6 +1710,10 @@ public final class UpdatePrompt {
         final CheckCallback onUpdateResult = new CheckCallback() {
             @Override
             public void onResult(Result r) {
+                if (!dialog.isShowing() || act.isFinishing()
+                        || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+                    return;
+                }
                 LocalVersion cur = localVersion(act);
                 if (r == null) {
                     updateRightTv.setText("检查失败，点击重试");
@@ -1799,6 +1807,7 @@ public final class UpdatePrompt {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+        row.setBackground(BatchImagePicker.wrapRipple(act, null, false));
         row.setClickable(true);
 
         LinearLayout textCol = new LinearLayout(act);
@@ -1891,6 +1900,9 @@ public final class UpdatePrompt {
         bg.setColor(BatchImagePicker.colorSurface(ctx));
         bg.setCornerRadius(dp(ctx, 12));
         card.setBackground(bg);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            card.setClipToOutline(true);
+        }
         return card;
     }
 
@@ -1926,6 +1938,7 @@ public final class UpdatePrompt {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14));
+        row.setBackground(BatchImagePicker.wrapRipple(ctx, null, false));
         row.setClickable(true);
         row.setOnClickListener(l);
 
@@ -2005,7 +2018,21 @@ public final class UpdatePrompt {
         return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    @SuppressWarnings("deprecation")
     private static int statusBarH(Activity a) {
+        if (a != null && android.os.Build.VERSION.SDK_INT >= 23) {
+            try {
+                android.view.Window w = a.getWindow();
+                View decor = w == null ? null : w.getDecorView();
+                android.view.WindowInsets wi = decor == null ? null : decor.getRootWindowInsets();
+                if (wi != null) {
+                    int top = android.os.Build.VERSION.SDK_INT >= 30
+                            ? wi.getInsets(android.view.WindowInsets.Type.statusBars()).top
+                            : wi.getSystemWindowInsetTop();
+                    if (top > 0) return top;
+                }
+            } catch (Throwable ignored) {}
+        }
         int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
         return id > 0 ? a.getResources().getDimensionPixelSize(id) : dp(a, 24);
     }
