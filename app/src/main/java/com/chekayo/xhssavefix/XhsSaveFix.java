@@ -104,6 +104,84 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1. SaveFix ----------
 
+    private static Method probeBooleanGetter(Class<?> cls, String fieldName, String... fallbacks) {
+        if (cls != null && fieldName != null && !fieldName.isEmpty()) {
+            try {
+                java.lang.reflect.Field f = null;
+                Class<?> cur = cls;
+                while (cur != null && cur != Object.class) {
+                    try {
+                        f = cur.getDeclaredField(fieldName);
+                        break;
+                    } catch (NoSuchFieldException ignored) {
+                        cur = cur.getSuperclass();
+                    }
+                }
+                if (f != null && f.getType() == boolean.class) {
+                    f.setAccessible(true);
+                    java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+                    ctor.setAccessible(true);
+                    Object probe = ctor.newInstance();
+                    for (Method m : cls.getDeclaredMethods()) {
+                        if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                        if (m.getParameterTypes().length != 0) continue;
+                        if (m.getReturnType() != boolean.class) continue;
+                        try {
+                            m.setAccessible(true);
+                            f.setBoolean(probe, false);
+                            if (!Boolean.FALSE.equals(m.invoke(probe))) continue;
+                            f.setBoolean(probe, true);
+                            if (Boolean.TRUE.equals(m.invoke(probe))) return m;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (cls != null && fallbacks != null) {
+            for (String name : fallbacks) {
+                if (name == null || name.isEmpty()) continue;
+                try {
+                    Method m = cls.getDeclaredMethod(name);
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == boolean.class) {
+                        m.setAccessible(true);
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethodOrByParams(Class<?> cls, String preferredName, Class<?>... pts) {
+        if (cls == null) return null;
+        if (preferredName != null && !preferredName.isEmpty()) {
+            try {
+                Method m = cls.getDeclaredMethod(preferredName, pts);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
+        }
+        for (Method m : cls.getDeclaredMethods()) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            if (pts.length == 1 && pts[0] == int.class && m.getName().startsWith("set")) continue;
+            Class<?>[] mp = m.getParameterTypes();
+            if (mp.length != pts.length) continue;
+            boolean ok = true;
+            for (int i = 0; i < pts.length; i++) {
+                if (mp[i] != pts[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
     private static Object makeEnabledFunctionSwitch(Class<?> fsCls, String type) throws Throwable {
         Object sw = fsCls.getDeclaredConstructor().newInstance();
         XposedHelpers.setObjectField(sw, "type", type);
@@ -118,42 +196,55 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private void hookSaveFix(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 旧门:disable_save -> getter b() 恒 false,DownloadController.onDownloadClick 放行。
+        // 旧门:disable_save -> 动态哨兵探测 getter(回退 b()),恒 false,DownloadController.onDownloadClick 放行。
         try {
-            XposedHelpers.findAndHookMethod(CFG, lpparam.classLoader, "b", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.FALSE);
-                }
-            });
-            XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig.b() (disableSaveMedia) -> false");
+            Class<?> cfgCls = lpparam.classLoader.loadClass(CFG);
+            Method mDisableSave = probeBooleanGetter(cfgCls, "disableSaveMedia", "b");
+            if (mDisableSave != null) {
+                XposedBridge.hookMethod(mDisableSave, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.FALSE);
+                    }
+                });
+                XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig." + mDisableSave.getName()
+                    + "() (disableSaveMedia) -> false");
+            } else {
+                XposedBridge.log("[xhs-savefix] MediaSaveConfig disableSaveMedia getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook b() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook MediaSaveConfig disableSaveMedia failed: " + t);
         }
 
         // 新门(issue #2):服务端权限数组 FunctionSwitch[type/enable/reason(/toast)]。
-        // enable getter 恒为 a();type getter 在 9.56.0 因新增 toast 字段由 c() 变为 d(),
-        // 直接读未混淆字段 "type" 以兼容各版本。仅对图片/视频下载类型强制 enable=true,
-        // 不动 edit/privacy 等作者自己的管理开关。
+        // enable getter 动态哨兵探测(回退 a());直接读未混淆字段 "type" 以兼容各版本。
+        // 仅对图片/视频下载类型强制 enable=true,不动 edit/privacy 等作者自己的管理开关。
         try {
-            XposedHelpers.findAndHookMethod(FUNCTION_SWITCH, lpparam.classLoader, "a",
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            if (Boolean.TRUE.equals(param.getResult())) return;
-                            Object type = XposedHelpers.getObjectField(param.thisObject, "type");
-                            if ("image_download".equals(type) || "video_download".equals(type)) {
-                                param.setResult(Boolean.TRUE);
+            Class<?> fsCls = lpparam.classLoader.loadClass(FUNCTION_SWITCH);
+            Method mEnable = probeBooleanGetter(fsCls, "enable", "a");
+            if (mEnable != null) {
+                XposedBridge.hookMethod(mEnable,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (Boolean.TRUE.equals(param.getResult())) return;
+                                Object type = XposedHelpers.getObjectField(param.thisObject, "type");
+                                if ("image_download".equals(type) || "video_download".equals(type)) {
+                                    param.setResult(Boolean.TRUE);
+                                }
+                            } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
+                                XposedBridge.log("[xhs-savefix] FunctionSwitch enable cb err: " + t);
                             }
-                        } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
-                            XposedBridge.log("[xhs-savefix] FunctionSwitch.a() cb err: " + t);
                         }
-                    }
-                });
-            XposedBridge.log("[xhs-savefix] hooked FunctionSwitch.a() (image/video_download enable) -> true");
+                    });
+                XposedBridge.log("[xhs-savefix] hooked FunctionSwitch." + mEnable.getName()
+                    + "() (image/video_download enable) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] FunctionSwitch enable getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook FunctionSwitch.a() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook FunctionSwitch enable failed: " + t);
         }
 
         // 空窗期兜底: 首次点进未缓存帖子时,详情接口未返回前 NoteFeed.functionSwitch 为 null 或缺少下载项。
@@ -228,11 +319,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook NoteFeed functionSwitch fallback failed (non-fatal): " + t);
         }
 
-        // 兼容旧字段:shareInfo.function_entries 的 Operate.disable getter a(),
-        // type getter 在 9.56.0 由 g() 变为 h()(g() 现返回 tag);直接读未混淆字段 "type" 以兼容各版本。
+        // 兼容旧字段:shareInfo.function_entries 的 Operate.disable 动态哨兵探测(回退 a()),
+        // 直接读未混淆字段 "type" 以兼容各版本。
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.ShareInfoDetail$Operate",
-                lpparam.classLoader, "a", new XC_MethodHook() {
+            Class<?> opCls = lpparam.classLoader.loadClass("com.xingin.entities.ShareInfoDetail$Operate");
+            Method mDisable = probeBooleanGetter(opCls, "disable", "a");
+            if (mDisable != null) {
+                XposedBridge.hookMethod(mDisable, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -242,62 +335,64 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 param.setResult(Boolean.FALSE);
                             }
                         } catch (Throwable t) { // 宿主改混淆名时不许异常穿透进保存菜单
-                            XposedBridge.log("[xhs-savefix] Operate.a() cb err: " + t);
+                            XposedBridge.log("[xhs-savefix] Operate disable cb err: " + t);
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked ShareInfoDetail$Operate.a() (image/video_download disable) -> false");
+                XposedBridge.log("[xhs-savefix] hooked ShareInfoDetail$Operate." + mDisable.getName()
+                    + "() (image/video_download disable) -> false");
+            } else {
+                XposedBridge.log("[xhs-savefix] ShareInfoDetail$Operate disable getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook Operate.a() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook Operate disable failed: " + t);
         }
     }
 
     // ---------- 1.5 去水印 ----------
 
     private void hookNoWatermark(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 作者水印:disable_watermark -> getter c() 恒 true(=不画水印)。
+        // 作者水印:disable_watermark -> 动态哨兵探测 getter(回退 c()),恒 true(=不画水印)。
         // 合成器判定 if(!disableWaterMark && wm!=null) draw,见 jm7.j.a()。
         try {
-            XposedHelpers.findAndHookMethod(CFG, lpparam.classLoader, "c", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (UpdatePrompt.isRemoveWatermarkEnabledCached()) {
-                        param.setResult(Boolean.TRUE);
+            Class<?> cfgCls = lpparam.classLoader.loadClass(CFG);
+            Method mDisableWm = probeBooleanGetter(cfgCls, "disableWaterMark", "c");
+            if (mDisableWm != null) {
+                XposedBridge.hookMethod(mDisableWm, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (UpdatePrompt.isRemoveWatermarkEnabledCached()) {
+                            param.setResult(Boolean.TRUE);
+                        }
                     }
-                }
-            });
-            XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig.c() (disableWaterMark) -> true");
+                });
+                XposedBridge.log("[xhs-savefix] hooked MediaSaveConfig." + mDisableWm.getName()
+                    + "() (disableWaterMark) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] MediaSaveConfig disableWaterMark getter not found");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook c() failed: " + t);
+            XposedBridge.log("[xhs-savefix] hook MediaSaveConfig disableWaterMark failed: " + t);
         }
 
-        // AI生成标签:disable_ai -> 9.33.x/9.54.x 为 ImageBean.u(),9.56.0 偏移为 w()
-        // (9.56.0 的 u() 返回 CoProduceNoteInfo)。校验返回类型为 boolean.class 后再 hook,
-        // 避免版本错位时返回 Boolean 触发 ClassCastException。
+        // AI生成标签:disable_ai -> 动态哨兵探测 getter(回退 getDisableAi/w/u)。
         try {
-            Class<?> imgCls = XposedHelpers.findClass("com.xingin.entities.ImageBean", lpparam.classLoader);
-            boolean hookedAi = false;
-            for (String mName : new String[]{"getDisableAi", "w", "u"}) {
-                try {
-                    Method m = imgCls.getDeclaredMethod(mName);
-                    if (m.getReturnType() == boolean.class) {
-                        XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
-                                if (UpdatePrompt.isRemoveWatermarkEnabledCached()
-                                        && !Boolean.TRUE.equals(param.getResult())) {
-                                    param.setResult(Boolean.TRUE);
-                                }
-                            }
-                        });
-                        XposedBridge.log("[xhs-savefix] hooked ImageBean." + mName + "() (disable_ai) -> true");
-                        hookedAi = true;
-                        break;
+            Class<?> imgCls = lpparam.classLoader.loadClass("com.xingin.entities.ImageBean");
+            Method mAi = probeBooleanGetter(imgCls, "disableAi", "getDisableAi", "w", "u");
+            if (mAi != null) {
+                XposedBridge.hookMethod(mAi, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (UpdatePrompt.isRemoveWatermarkEnabledCached()
+                                && !Boolean.TRUE.equals(param.getResult())) {
+                            param.setResult(Boolean.TRUE);
+                        }
                     }
-                } catch (NoSuchMethodException ignored) {}
-            }
-            if (!hookedAi) {
-                XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: no boolean getter in {getDisableAi,w,u}");
+                });
+                XposedBridge.log("[xhs-savefix] hooked ImageBean." + mAi.getName()
+                    + "() (disable_ai) -> true");
+            } else {
+                XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: no boolean getter found");
             }
         } catch (Throwable t) {
             XposedBridge.log("[xhs-savefix] hook ImageBean disable_ai failed: " + t);
@@ -2410,16 +2505,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         }
                     });
                 try {
-                    XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, shareTrackMethod,
-                        int.class, "kotlin.jvm.functions.Function0",
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                param.setResult(null);
-                            }
-                        });
+                    Class<?> fn0Cls = lpparam.classLoader.loadClass("kotlin.jvm.functions.Function0");
+                    Method mShareTrack = findMethodOrByParams(clsObj, shareTrackMethod, int.class, fn0Cls);
+                    if (mShareTrack != null) {
+                        XposedBridge.hookMethod(mShareTrack,
+                            new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(MethodHookParam param) {
+                                    param.setResult(null);
+                                }
+                            });
+                    }
                 } catch (Throwable ignored) {}
-                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, progressIntMethod, int.class,
+                Method mProgInt = findMethodOrByParams(clsObj, progressIntMethod, int.class);
+                if (mProgInt != null) XposedBridge.hookMethod(mProgInt,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
@@ -2449,8 +2548,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             }
                         }
                     });
-                XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, progressSuffixMethod,
-                    int.class, String.class,
+                Method mProgSuffix = findMethodOrByParams(clsObj, progressSuffixMethod, int.class, String.class);
+                if (mProgSuffix != null) XposedBridge.hookMethod(mProgSuffix,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
@@ -3560,16 +3659,40 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookBatchSaveLongPress(final XC_LoadPackage.LoadPackageParam lpparam) {
         final ClassLoader cl = lpparam.classLoader;
 
-        // 1) 追踪当前浏览的 NoteFeed(供分享面板等无直传 NoteFeed 的入口使用)
+        // 1) 追踪当前浏览的 NoteFeed(哨兵动态定位 imageList getter,兼容各版本混淆名偏移)
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.notedetail.NoteFeed", cl, "i0",
-                new XC_MethodHook() {
+            Class<?> nfCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed");
+            Method imgListGetter = null;
+            try {
+                Object probe = nfCls.getDeclaredConstructor().newInstance();
+                List<Object> sentinel = new java.util.ArrayList<>();
+                XposedHelpers.setObjectField(probe, "imageList", sentinel);
+                for (Method m : nfCls.getDeclaredMethods()) {
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    if (m.getParameterTypes().length != 0) continue;
+                    if (m.getReturnType() != List.class) continue;
+                    try {
+                        m.setAccessible(true);
+                        if (m.invoke(probe) == sentinel) {
+                            imgListGetter = m;
+                            break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+            if (imgListGetter == null) {
+                try {
+                    imgListGetter = nfCls.getDeclaredMethod("i0");
+                } catch (NoSuchMethodException ignored) {}
+            }
+            if (imgListGetter != null) {
+                XposedBridge.hookMethod(imgListGetter, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             Object nf = param.thisObject;
                             if (nf == null || nf == getCurrentNoteFeed()) return;
-                            Object list = XposedHelpers.getObjectField(nf, "imageList");
+                            Object list = param.getResult();
                             if (list instanceof List && !((List<?>) list).isEmpty()) {
                                 sCurrentNoteFeed = new java.lang.ref.WeakReference<>(nf);
                                 recordNoteDownloadState(nf);
@@ -3588,8 +3711,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
+                XposedBridge.log("[xhs-savefix] hooked NoteFeed." + imgListGetter.getName()
+                    + "() (imageList tracker)");
+            } else {
+                XposedBridge.log("[xhs-savefix] NoteFeed imageList getter not found (non-fatal)");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook NoteFeed.i0 failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook NoteFeed imageList tracker failed (non-fatal): " + t);
         }
 
         // 2) 追踪长按/分享底部弹窗,便于长按保存按钮时自动收起原面板
@@ -4739,62 +4867,91 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookDownloadDisabledBadge(XC_LoadPackage.LoadPackageParam lpparam) {
         final ClassLoader cl = lpparam.classLoader;
 
-        // 1) 从 Parcelable 反序列化处捕获 NoteFeed 原始下载权限标志
+        // 1) 从 Parcelable 反序列化处捕获 NoteFeed 原始下载权限标志（优先读 CREATOR.getClass()，回退 NoteFeed$a）
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.entities.notedetail.NoteFeed$a", cl,
-                "createFromParcel", android.os.Parcel.class, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
-                        Object res = param.getResult();
-                        if (res != null) recordNoteDownloadState(res);
-                    }
-                });
+            Class<?> creatorCls = null;
+            try {
+                Class<?> nfCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed");
+                Object creator = nfCls.getField("CREATOR").get(null);
+                if (creator != null) creatorCls = creator.getClass();
+            } catch (Throwable ignored) {}
+            if (creatorCls == null) {
+                creatorCls = cl.loadClass("com.xingin.entities.notedetail.NoteFeed$a");
+            }
+            Method cfp = creatorCls.getDeclaredMethod("createFromParcel", android.os.Parcel.class);
+            XposedBridge.hookMethod(cfp, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                    Object res = param.getResult();
+                    if (res != null) recordNoteDownloadState(res);
+                }
+            });
+            XposedBridge.log("[xhs-savefix] hooked " + creatorCls.getName() + ".createFromParcel (disabled badge)");
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook NoteFeed$a.createFromParcel failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook NoteFeed CREATOR.createFromParcel failed (non-fatal): " + t);
         }
 
-        // 2) 图文详情页 NoteDetailNKIPresenter$c (9.60.1) / $d (9.56.0): 绑定时间前记录当前 NoteFeed 状态
+        // 2) 图文详情页 NoteDetailNKIPresenter$c (9.60.1) / $d (9.56.0) + 内部类结构回退
+        XC_MethodHook nkiAcceptHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
+                try {
+                    Object arg = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                    if (arg == null) return;
+                    Object val = null;
+                    try {
+                        val = XposedHelpers.getObjectField(arg, "value");
+                    } catch (Throwable ignored) {
+                        val = arg;
+                    }
+                    if (val != null) {
+                        Object nf = null;
+                        try {
+                            nf = XposedHelpers.getObjectField(val, "a");
+                        } catch (Throwable ignored) {}
+                        if (nf != null && nf.getClass().getName().endsWith("NoteFeed")) {
+                            recordNoteDownloadState(nf);
+                            sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(nf)));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                sThreadBindDisabled.remove();
+            }
+        };
+        boolean nkiHooked = false;
         for (final String nkiCls : new String[]{
                 "com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter$c",
                 "com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter$d"}) {
             try {
-                XposedHelpers.findAndHookMethod(nkiCls, cl, "accept", Object.class, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!UpdatePrompt.isDisabledBadgeEnabledCached()) return;
-                        try {
-                            Object arg = (param.args != null && param.args.length > 0) ? param.args[0] : null;
-                            if (arg == null) return;
-                            Object val = null;
-                            try {
-                                val = XposedHelpers.getObjectField(arg, "value");
-                            } catch (Throwable ignored) {
-                                val = arg;
-                            }
-                            if (val != null) {
-                                Object nf = null;
-                                try {
-                                    nf = XposedHelpers.getObjectField(val, "a");
-                                } catch (Throwable ignored) {}
-                                if (nf != null && nf.getClass().getName().endsWith("NoteFeed")) {
-                                    recordNoteDownloadState(nf);
-                                    sThreadBindDisabled.set(Boolean.valueOf(isAuthorDownloadDisabled(nf)));
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        sThreadBindDisabled.remove();
-                    }
-                });
+                XposedHelpers.findAndHookMethod(nkiCls, cl, "accept", Object.class, nkiAcceptHook);
                 XposedBridge.log("[xhs-savefix] hooked " + nkiCls + ".accept (disabled badge)");
+                nkiHooked = true;
                 break;
             } catch (Throwable t) {
                 XposedBridge.log("[xhs-savefix] hook " + nkiCls + ".accept failed (non-fatal): " + t);
             }
+        }
+        if (!nkiHooked) {
+            try {
+                Class<?> outerCls = cl.loadClass("com.xingin.matrix.notedetail.v3.nki.NoteDetailNKIPresenter");
+                int cnt = 0;
+                for (Class<?> inner : outerCls.getDeclaredClasses()) {
+                    try {
+                        Method m = inner.getDeclaredMethod("accept", Object.class);
+                        XposedBridge.hookMethod(m, nkiAcceptHook);
+                        cnt++;
+                    } catch (NoSuchMethodException ignored) {}
+                }
+                if (cnt > 0) {
+                    XposedBridge.log("[xhs-savefix] hooked NoteDetailNKIPresenter inner accept methods=" + cnt);
+                }
+            } catch (Throwable ignored) {}
         }
 
         // 3) 视频详情页 VideoNoteContentView: 绑定时间前记录当前 NoteFeed 状态
@@ -4840,11 +4997,26 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook VideoNoteContentView failed (non-fatal): " + t);
         }
 
-        // 4) TimeSwitchTextView.c(long, long, String, Privacy): 发帖时间旁追加同字体同颜色「⊘作者已关闭下载」
+        // 4) TimeSwitchTextView.c(long, long, String, Privacy)（回退按 (long,long,String,...) 签名扫描）
         try {
-            XposedHelpers.findAndHookMethod("com.xingin.matrix.widget.TimeSwitchTextView", cl,
-                "c", long.class, long.class, String.class, "com.xingin.entities.Privacy",
-                new XC_MethodHook() {
+            Class<?> tsCls = cl.loadClass("com.xingin.matrix.widget.TimeSwitchTextView");
+            Method tsMethod = null;
+            try {
+                Class<?> privCls = cl.loadClass("com.xingin.entities.Privacy");
+                tsMethod = tsCls.getDeclaredMethod("c", long.class, long.class, String.class, privCls);
+            } catch (Throwable ignored) {}
+            if (tsMethod == null) {
+                for (Method m : tsCls.getDeclaredMethods()) {
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length >= 3 && pts[0] == long.class && pts[1] == long.class && pts[2] == String.class) {
+                        tsMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (tsMethod != null) {
+                XposedBridge.hookMethod(tsMethod, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -4866,9 +5038,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         }
                     }
                 });
-            XposedBridge.log("[xhs-savefix] hooked TimeSwitchTextView.c (disabled badge)");
+                XposedBridge.log("[xhs-savefix] hooked TimeSwitchTextView." + tsMethod.getName() + " (disabled badge)");
+            } else {
+                XposedBridge.log("[xhs-savefix] TimeSwitchTextView time method not found (non-fatal)");
+            }
         } catch (Throwable t) {
-            XposedBridge.log("[xhs-savefix] hook TimeSwitchTextView.c failed (non-fatal): " + t);
+            XposedBridge.log("[xhs-savefix] hook TimeSwitchTextView failed (non-fatal): " + t);
         }
 
         // 5) TextTokenCustomView.setText (9.60.1 xycanvas/kitt 图文详情页发帖时间+IP 行)
