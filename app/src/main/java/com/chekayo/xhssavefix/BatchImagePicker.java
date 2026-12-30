@@ -1202,8 +1202,14 @@ public final class BatchImagePicker {
             return 0;
         }
         try {
+            android.net.Uri[] outUri = new android.net.Uri[1];
+            String[] outMime = new String[1];
             int res = XhsSaveFix.downloadAndSaveRawCdnCheckDup(
-                    appCtx, item.cdnToken, listener, UpdatePrompt.isSkipDuplicateEnabled(appCtx));
+                    appCtx, item.cdnToken, listener, UpdatePrompt.isSkipDuplicateEnabled(appCtx),
+                    outUri, outMime);
+            if (prog != null && outUri[0] != null) {
+                prog.setSavedMedia(outUri[0], outMime[0]);
+            }
             return res == 2 ? 3 : 1;
         } catch (Throwable err) {
             XposedBridge.log(TAG + "batch-raw item " + item.index + " failed (" + err + "), fallback native");
@@ -1226,9 +1232,11 @@ public final class BatchImagePicker {
                 int ok = 0;
                 int liveOk = 0;
                 int skipped = 0;
+                boolean hadLiveItem = false;
                 boolean usedNativeFallback = false;
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
+                    if (item.isLivePhoto()) hadLiveItem = true;
                     final int done = i + 1;
                     int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act),
                             appCl, item, prog, singleMode);
@@ -1256,7 +1264,9 @@ public final class BatchImagePicker {
                     } else if (ok > 0) {
                         String msg = liveOk > 0
                                 ? "已保存实况照片"
-                                : (usedNativeFallback ? "已通过原生保存" : "已保存原图");
+                                : (hadLiveItem && !usedNativeFallback
+                                    ? "已保存封面原图（实况未合成）"
+                                    : (usedNativeFallback ? "已通过原生保存" : "已保存原图"));
                         prog.finishSingle(true, msg);
                     } else {
                         prog.finishSingle(false, "保存失败");

@@ -1158,6 +1158,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static volatile long sLastCacheCleanupMs = 0L;
     private static final java.util.Set<String> sActiveTempFiles =
         java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final java.util.Set<String> IN_FLIGHT_RAW_TOKENS =
+        java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
     static void registerActiveTemp(File f) {
         if (f != null) sActiveTempFiles.add(f.getName());
@@ -1266,6 +1268,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                             final java.lang.reflect.Member method, final Object thisObj,
                                             final Object[] origArgs, final boolean saveToGallery,
                                             final boolean requireJpeg) {
+        final boolean trackToken = saveToGallery && token != null && !token.isEmpty();
+        if (trackToken && !IN_FLIGHT_RAW_TOKENS.add(token)) {
+            XposedBridge.log("[xhs-savefix] raw-cdn duplicate tap skipped (in-flight): " + token);
+            return;
+        }
         final BatchSaveProgress.Session prog = saveToGallery
             ? BatchSaveProgress.startSingle(act, "CDN 原图")
             : null;
@@ -1369,7 +1376,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             });
                             return;
                         }
-                        saveBytesToGallery(act, finalBytes, displayName, mime);
+                        android.net.Uri savedUri = saveBytesToGallery(act, finalBytes, displayName, mime);
+                        if (prog != null) prog.setSavedMedia(savedUri, mime);
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
                         if (prog != null) {
@@ -1449,11 +1457,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             invokeNativeSave(method, thisObj, origArgs);
                         }
                     });
+                } finally {
+                    if (trackToken) IN_FLIGHT_RAW_TOKENS.remove(token);
                 }
             }
         }, "xhs-savefix-rawcdn");
         t.setDaemon(true);
-        t.start();
+        try {
+            t.start();
+        } catch (Throwable startErr) {
+            if (trackToken) IN_FLIGHT_RAW_TOKENS.remove(token);
+            if (prog != null) prog.finishSingle(false, "原图下载启动失败");
+            XposedBridge.log("[xhs-savefix] raw-cdn thread start err: " + startErr);
+        }
     }
 
     private static void showClarityChoiceDialog(final android.app.Activity act,
@@ -1768,7 +1784,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     String safeId = (noteId == null ? "" : P_SAFE_ID.matcher(noteId).replaceAll("_"));
                     if (safeId.length() > 32) safeId = safeId.substring(0, 32);
                     String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
-                    saveVideoFileToGallery(appCtx, tmpFile, displayName);
+                    android.net.Uri savedUri = saveVideoFileToGallery(appCtx, tmpFile, displayName);
+                    prog.setSavedMedia(savedUri, "video/mp4");
                     long size = tmpFile.length();
                     XposedBridge.log("[xhs-savefix] raw-cdn video saved: " + displayName + " (" + size + "B)");
                     String doneMsg = String.format(java.util.Locale.US,
@@ -2024,6 +2041,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 }
                 int w = im.optInt("width", 0);
                 int h = im.optInt("height", 0);
+                java.util.Set<String> liveSet = new java.util.LinkedHashSet<String>();
+                try {
+                    org.json.JSONObject lpObj = im.optJSONObject("live_photo");
+                    if (lpObj != null) {
+                        String mStr = lpObj.optString("media", "");
+                        if (mStr != null && !mStr.isEmpty()) {
+                            LivePhotoMuxer.parseMediaJsonUrls(mStr, liveSet);
+                        } else {
+                            LivePhotoMuxer.parseMediaJsonUrls(lpObj.toString(), liveSet);
+                        }
+                    }
+                    String lpu = firstNonEmptyJsonStr(im, "live_photo_url", "livePhotoUrl");
+                    if (lpu != null && (lpu.startsWith("http://") || lpu.startsWith("https://"))) {
+                        liveSet.add(lpu);
+                    }
+                    if (im.optJSONObject("stream") != null) {
+                        LivePhotoMuxer.parseMediaJsonUrls(im.toString(), liveSet);
+                    }
+                } catch (Throwable ignored) {}
                 out.add(new BatchImagePicker.ImgItem(
                     idx++,
                     fid == null ? "" : fid,
@@ -2032,7 +2068,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     token,
                     w,
                     h,
-                    new java.util.ArrayList<String>()));
+                    new java.util.ArrayList<String>(liveSet)));
             }
             XposedBridge.log("[xhs-savefix] fetchNoteImagesViaApi noteId=" + noteId
                 + " got " + out.size() + " images");
@@ -2135,12 +2171,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     BatchImagePicker.showItems(act, appCl, images);
                     return;
                 }
+                final BatchSaveProgress.Session fetchProg = BatchSaveProgress.startNative(act, "正在获取图集…");
                 Thread ft = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         List<BatchImagePicker.ImgItem> fetched = null;
-                        if (noteId != null && !noteId.isEmpty()) {
-                            fetched = fetchNoteImagesViaApi(noteId);
+                        try {
+                            if (noteId != null && !noteId.isEmpty()) {
+                                fetched = fetchNoteImagesViaApi(noteId);
+                            }
+                        } finally {
+                            fetchProg.cancelSilent();
                         }
                         final List<BatchImagePicker.ImgItem> finalItems =
                             (fetched != null && fetched.size() > images.size()) ? fetched : images;
@@ -3167,6 +3208,13 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
                                              BatchSaveProgress.ProgressListener listener,
                                              boolean skipDuplicate) throws Exception {
+        return downloadAndSaveRawCdnCheckDup(ctx, token, listener, skipDuplicate, null, null);
+    }
+
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate,
+                                             android.net.Uri[] outUri, String[] outMime) throws Exception {
         String safeId = makeSafeTokenId(token);
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
@@ -3190,7 +3238,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 + " (" + bytes.length + "B)");
             return 2;
         }
-        saveBytesToGallery(ctx, bytes, displayName, mime);
+        android.net.Uri savedUri = saveBytesToGallery(ctx, bytes, displayName, mime);
+        if (outUri != null && outUri.length > 0) outUri[0] = savedUri;
+        if (outMime != null && outMime.length > 0) outMime[0] = mime;
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
             + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
         return 1;
@@ -3847,6 +3897,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
     private static final int BADGE_VIEW_ID = 0x7ACC0041;
     private static final int TAG_ORIG_KITT_TOP_MARGIN = 0x7ACC0042;
+    private static final int TAG_KITT_TIME_TV = 0x7ACC0044;
+    private static final int TAG_TS_GEN = 0x7ACC0045;
+
+    private static boolean isViewAttached(android.view.View v) {
+        if (v == null) return false;
+        return android.os.Build.VERSION.SDK_INT >= 19
+            ? v.isAttachedToWindow() : (v.getWindowToken() != null);
+    }
     private static final int MAX_DISABLED_RECORDS = 60;
     private static final int MAX_ACTIVE_KITT_VIEWS = 8;
     private static final java.util.regex.Pattern P_PUBLISH_TIME = java.util.regex.Pattern.compile(
@@ -3999,11 +4057,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
                                              final long j, final long j2, final String ip) {
-        applyTimeSwitchBadge(tv, origText, j, j2, ip, false);
+        Object tag = tv == null ? null : tv.getTag(TAG_TS_GEN);
+        int gen = (tag instanceof Integer) ? ((Integer) tag).intValue() : 0;
+        applyTimeSwitchBadge(tv, origText, j, j2, ip, gen, false);
     }
 
     private static void applyTimeSwitchBadge(final android.widget.TextView tv, final CharSequence origText,
-                                             final long j, final long j2, final String ip, boolean retried) {
+                                             final long j, final long j2, final String ip,
+                                             final int expectedGen, boolean retried) {
         if (tv == null || origText == null || origText.length() == 0) return;
         boolean show = UpdatePrompt.isDisabledBadgeEnabled(tv.getContext())
             && lookupDownloadDisabled(j, j2, ip);
@@ -4037,9 +4098,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 @Override
                 public void run() {
                     try {
+                        if (!isViewAttached(tv)) return;
+                        if (!Integer.valueOf(expectedGen).equals(tv.getTag(TAG_TS_GEN))) return;
                         CharSequence cur = tv.getText();
                         if (cur != null && cur.toString().startsWith(origStr)) {
-                            applyTimeSwitchBadge(tv, origText, j, j2, ip, true);
+                            applyTimeSwitchBadge(tv, origText, j, j2, ip, expectedGen, true);
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -4483,6 +4546,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
         android.view.View kittView = findKittChild(containerParent);
         String ipText = ipTv == null ? "" : ipTv.getText().toString().trim();
+        if (ipText.isEmpty()) {
+            java.util.regex.Matcher pm = P_PUBLISH_TIME.matcher(timeText);
+            if (pm.matches() && pm.group(3) != null) {
+                ipText = pm.group(3).trim();
+            }
+        }
         boolean featureOn = UpdatePrompt.isDisabledBadgeEnabled(timeTv.getContext());
         boolean disabled = featureOn && lookupKittDownloadDisabled(timeText, ipText);
         android.view.View existing = containerParent.findViewById(BADGE_VIEW_ID);
@@ -4498,6 +4567,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     @Override
                     public void run() {
                         try {
+                            if (!isViewAttached(timeTv)) return;
                             updateKittDisabledBadge(timeTv, containerParent, retryCount + 1);
                         } catch (Throwable ignored) {}
                     }
@@ -5031,8 +5101,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             CharSequence cur = tv.getText();
                             if (cur == null || cur.length() == 0) return;
                             if (hasDisabledBadgeText(cur)) return;
+                            Object oldGenObj = tv.getTag(TAG_TS_GEN);
+                            int nextGen = (oldGenObj instanceof Integer ? ((Integer) oldGenObj).intValue() : 0) + 1;
+                            tv.setTag(TAG_TS_GEN, Integer.valueOf(nextGen));
                             registerActiveTimeSwitchView(tv, cur, j, j2, ip);
-                            applyTimeSwitchBadge(tv, cur, j, j2, ip);
+                            applyTimeSwitchBadge(tv, cur, j, j2, ip, nextGen, false);
                         } catch (Throwable t) {
                             XposedBridge.log("[xhs-savefix] TimeSwitchTextView badge err: " + t);
                         }
@@ -5059,13 +5132,36 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             if (!(param.thisObject instanceof android.widget.TextView)) return;
                             if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
                             CharSequence rawArg = param.args[0] instanceof CharSequence ? (CharSequence) param.args[0] : null;
-                            if (rawArg != null && rawArg.length() > 48) return;
-                            String txt = param.args[0].toString().trim();
-                            if (!isPublishTimeText(txt)) return;
-
                             final android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                            final boolean wasTimeTv = Boolean.TRUE.equals(tv.getTag(TAG_KITT_TIME_TV));
+                            if (!wasTimeTv && rawArg != null && rawArg.length() > 48) return;
+                            String txt = param.args[0].toString().trim();
+                            if (!isPublishTimeText(txt)) {
+                                if (wasTimeTv) {
+                                    tv.setTag(TAG_KITT_TIME_TV, null);
+                                    android.view.ViewParent p = tv.getParent();
+                                    int hops = 0;
+                                    while (p != null && hops < 12) {
+                                        if ("com.xingin.android.xycanvas.kitt.DslKittContainer".equals(p.getClass().getName())
+                                                && p instanceof android.view.View) {
+                                            android.view.View kittC = (android.view.View) p;
+                                            restoreKittTopMargin(kittC);
+                                            if (kittC.getParent() instanceof android.view.ViewGroup) {
+                                                android.view.View oldBadge = ((android.view.ViewGroup) kittC.getParent()).findViewById(BADGE_VIEW_ID);
+                                                if (oldBadge != null) oldBadge.setVisibility(android.view.View.GONE);
+                                            }
+                                            break;
+                                        }
+                                        p = p.getParent();
+                                        hops++;
+                                    }
+                                }
+                                return;
+                            }
+
                             android.app.Activity act = BatchImagePicker.findActivity(tv.getContext());
                             if (act != null && act.getClass().getName().endsWith("IndexActivityV2")) return;
+                            tv.setTag(TAG_KITT_TIME_TV, Boolean.TRUE);
 
                             // 异步查找并挂载（避免 setText 阶段 DslKittContainer 尚未 attach 到父 FrameLayout）
                             tv.post(new Runnable() {
@@ -5074,6 +5170,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 @Override
                                 public void run() {
                                     try {
+                                        if (!isViewAttached(tv) || !Boolean.TRUE.equals(tv.getTag(TAG_KITT_TIME_TV))) {
+                                            return;
+                                        }
                                         android.view.View kittContainer = null;
                                         android.view.ViewParent p = tv.getParent();
                                         int hops = 0;

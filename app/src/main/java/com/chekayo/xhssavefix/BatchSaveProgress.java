@@ -70,6 +70,7 @@ public final class BatchSaveProgress {
     private static boolean sShowingFinal = false;
     private static boolean sFinalSuccess = true;
     private static String sFinalText = "";
+    private static int sOverlapFailedCount = 0;
     private static Runnable sAutoHideTask = null;
 
     private BatchSaveProgress() {}
@@ -191,8 +192,17 @@ public final class BatchSaveProgress {
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         volatile boolean notifPosted = false;
         volatile boolean pillReady = true;
+        volatile android.net.Uri lastSavedUri = null;
+        volatile String lastSavedMime = null;
         long lastUiMs = 0L;
         long lastNotifyMs = 0L;
+
+        void setSavedMedia(android.net.Uri uri, String mime) {
+            if (uri != null) {
+                this.lastSavedUri = uri;
+                this.lastSavedMime = mime;
+            }
+        }
 
         Session(Context appCtx, String modeLabel, int total, int notifId, boolean byteMode) {
             this.appCtx = appCtx;
@@ -317,6 +327,8 @@ public final class BatchSaveProgress {
         }
 
         private void finishInternal(boolean success, String finalMsg, String notifMsg, long hideDelayMs) {
+            String effectiveFinal = finalMsg;
+            String effectiveNotif = notifMsg;
             synchronized (STATE_LOCK) {
                 if (!this.finished.compareAndSet(false, true)) return;
                 this.done = total;
@@ -324,14 +336,24 @@ public final class BatchSaveProgress {
                 this.itemFraction = success ? 1f : 0f;
                 this.customStatus = null;
                 ACTIVE_SESSIONS.remove(this);
-                if (ACTIVE_SESSIONS.isEmpty()) {
+                if (!ACTIVE_SESSIONS.isEmpty()) {
+                    if (!success) sOverlapFailedCount++;
+                } else {
+                    if (sOverlapFailedCount > 0) {
+                        String overlapSuffix = "（另有 " + sOverlapFailedCount + " 项失败）";
+                        if (success) {
+                            effectiveFinal = (effectiveFinal == null ? "" : effectiveFinal) + overlapSuffix;
+                            effectiveNotif = (effectiveNotif == null ? "" : effectiveNotif) + overlapSuffix;
+                        }
+                        sOverlapFailedCount = 0;
+                    }
                     if (sAutoHideTask != null) {
                         MAIN.removeCallbacks(sAutoHideTask);
                         sAutoHideTask = null;
                     }
                     sShowingFinal = true;
                     sFinalSuccess = success;
-                    sFinalText = finalMsg;
+                    sFinalText = effectiveFinal;
                     sPillHiddenByUser = false;
                     final Runnable hideTask = new Runnable() {
                         @Override
@@ -351,7 +373,8 @@ public final class BatchSaveProgress {
             }
             if (notifPosted && notifId != 0) {
                 boolean isVideo = modeLabel != null && modeLabel.contains("视频");
-                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成", notifMsg, isVideo);
+                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成",
+                        effectiveNotif, isVideo, lastSavedUri, lastSavedMime);
             }
             refreshPillOnMain();
         }
@@ -367,6 +390,7 @@ public final class BatchSaveProgress {
         s.customStatus = (initialTitle == null || initialTitle.isEmpty()) ? "正在保存…" : initialTitle;
         s.itemFraction = -1f;
         synchronized (STATE_LOCK) {
+            if (ACTIVE_SESSIONS.isEmpty()) sOverlapFailedCount = 0;
             if (sAutoHideTask != null) {
                 MAIN.removeCallbacks(sAutoHideTask);
                 sAutoHideTask = null;
@@ -439,6 +463,7 @@ public final class BatchSaveProgress {
         int notifId = NOTIF_BASE_ID + (NOTIF_SEQ.incrementAndGet() & 0x7FFF);
         Session s = new Session(appCtx, modeLabel, Math.max(1, total), notifId, false);
         synchronized (STATE_LOCK) {
+            if (ACTIVE_SESSIONS.isEmpty()) sOverlapFailedCount = 0;
             if (sAutoHideTask != null) {
                 MAIN.removeCallbacks(sAutoHideTask);
                 sAutoHideTask = null;
@@ -462,6 +487,7 @@ public final class BatchSaveProgress {
         int notifId = NOTIF_BASE_ID + (NOTIF_SEQ.incrementAndGet() & 0x7FFF);
         final Session s = new Session(appCtx, modeLabel, 1, notifId, true);
         synchronized (STATE_LOCK) {
+            if (ACTIVE_SESSIONS.isEmpty()) sOverlapFailedCount = 0;
             if (sAutoHideTask != null) {
                 MAIN.removeCallbacks(sAutoHideTask);
                 sAutoHideTask = null;
@@ -547,6 +573,21 @@ public final class BatchSaveProgress {
                     }
 
                     if (!anyReady) {
+                        Activity cur = getCurrentActivityOr(null);
+                        if (cur != null) {
+                            try {
+                                ViewGroup content = (ViewGroup) cur.findViewById(android.R.id.content);
+                                View existing = content == null ? null : content.findViewById(PILL_ID);
+                                if (existing != null && !Boolean.TRUE.equals(existing.getTag(TAG_DISMISSING))) {
+                                    boolean showingFinal = (existing instanceof LinearLayout)
+                                            && ((LinearLayout) existing).getChildCount() >= 1
+                                            && ((LinearLayout) existing).getChildAt(0).getVisibility() != View.VISIBLE;
+                                    if (hidden || showingFinal) {
+                                        detachPillFrom(cur);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
                         return;
                     }
 
@@ -1121,7 +1162,7 @@ public final class BatchSaveProgress {
     }
 
     private static void notifyFinished(Context appCtx, int notifId, String title, String finalMsg,
-                                       boolean isVideo) {
+                                       boolean isVideo, android.net.Uri lastUri, String lastMime) {
         if (appCtx == null) return;
         try {
             NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1139,7 +1180,17 @@ public final class BatchSaveProgress {
                     .setAutoCancel(true);
             try {
                 Intent view = new Intent(Intent.ACTION_VIEW);
-                view.setType(isVideo ? "video/*" : "image/*");
+                if (lastUri != null && !"file".equals(lastUri.getScheme())) {
+                    String mime = (lastMime != null && !lastMime.isEmpty())
+                            ? lastMime : (isVideo ? "video/*" : "image/*");
+                    view.setDataAndType(lastUri, mime);
+                    view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } else {
+                    android.net.Uri col = isVideo
+                            ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                            : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                    view.setDataAndType(col, isVideo ? "video/*" : "image/*");
+                }
                 view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
