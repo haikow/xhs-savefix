@@ -452,31 +452,35 @@ public final class BatchImagePicker {
             if (pos % COLS != COLS - 1) clp.rightMargin = gap;
             curRow.addView(cell, clp);
 
-            // Async thumbnail fetch
-            pool.execute(new Runnable() {
-                @Override
-                public void run() {
-                    if (closed[0]) return;
-                    final Bitmap bmp = fetchThumbnail(item);
-                    if (bmp == null) return;
-                    if (closed[0]) {
-                        try { bmp.recycle(); } catch (Throwable ignored) {}
-                        return;
-                    }
-                    act.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (closed[0]) {
-                                try { bmp.recycle(); } catch (Throwable ignored) {}
-                                return;
-                            }
-                            if (Integer.valueOf(item.index).equals(iv.getTag())) {
-                                iv.setImageBitmap(bmp);
-                            }
+            // Async thumbnail fetch (with 6MB LRU cache)
+            final String cacheKey = (item.cdnToken != null && !item.cdnToken.isEmpty())
+                    ? item.cdnToken : item.thumbUrl;
+            final Bitmap cachedBmp = (cacheKey != null && !cacheKey.isEmpty()) ? THUMB_CACHE.get(cacheKey) : null;
+            if (cachedBmp != null && !cachedBmp.isRecycled()) {
+                iv.setImageBitmap(cachedBmp);
+            } else {
+                pool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (closed[0]) return;
+                        final Bitmap bmp = fetchThumbnail(item, closed);
+                        if (bmp == null) return;
+                        if (cacheKey != null && !cacheKey.isEmpty()) {
+                            THUMB_CACHE.put(cacheKey, bmp);
                         }
-                    });
-                }
-            });
+                        if (closed[0]) return;
+                        act.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (closed[0] || bmp.isRecycled()) return;
+                                if (Integer.valueOf(item.index).equals(iv.getTag())) {
+                                    iv.setImageBitmap(bmp);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
         }
         // Pad incomplete last row with empty spacers
         int rem = n % COLS;
@@ -1054,16 +1058,27 @@ public final class BatchImagePicker {
         return tv;
     }
 
-    private static Bitmap fetchThumbnail(ImgItem item) {
+    private static final android.util.LruCache<String, Bitmap> THUMB_CACHE =
+            new android.util.LruCache<String, Bitmap>(6 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value == null ? 0 : value.getByteCount();
+                }
+            };
+
+    private static Bitmap fetchThumbnail(ImgItem item, boolean[] closed) {
         List<String> urls = new ArrayList<>();
-        if (item.thumbUrl != null && !item.thumbUrl.isEmpty()) urls.add(item.thumbUrl);
+        if (item.thumbUrl != null && item.thumbUrl.startsWith("http")) urls.add(item.thumbUrl);
+        if (item.url != null && item.url.startsWith("http") && !urls.contains(item.url)) urls.add(item.url);
         if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
             String raw = "https://sns-img-bd.xhscdn.com/" + item.cdnToken;
             if (!urls.contains(raw)) urls.add(raw);
         }
         for (String u : urls) {
+            if (closed[0] || Thread.currentThread().isInterrupted()) return null;
             HttpURLConnection conn = null;
             InputStream is = null;
+            boolean abortConn = true;
             try {
                 conn = (HttpURLConnection) new URL(u).openConnection();
                 conn.setRequestMethod("GET");
@@ -1072,18 +1087,22 @@ public final class BatchImagePicker {
                 conn.setReadTimeout(10000);
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                 if (conn.getResponseCode() != 200) continue;
+                int cl = conn.getContentLength();
+                int initCap = (cl > 0 && cl <= 8 * 1024 * 1024) ? cl : 16384;
                 is = conn.getInputStream();
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
+                ByteArrayOutputStream bo = new ByteArrayOutputStream(initCap);
+                byte[] buf = new byte[16384];
                 int n;
                 int total = 0;
                 while ((n = is.read(buf)) > 0) {
+                    if (closed[0] || Thread.currentThread().isInterrupted()) return null;
                     total += n;
-                    if (total > 8 * 1024 * 1024) break;
+                    if (total > 8 * 1024 * 1024) return null;
                     bo.write(buf, 0, n);
                 }
                 is.close();
                 is = null;
+                abortConn = false;
                 byte[] data = bo.toByteArray();
                 if (data.length < 64) continue;
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -1102,7 +1121,7 @@ public final class BatchImagePicker {
                 if (is != null) {
                     try { is.close(); } catch (Throwable ignored) {}
                 }
-                if (conn != null) {
+                if (abortConn && conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
             }
@@ -1482,24 +1501,68 @@ public final class BatchImagePicker {
         });
     }
 
+    private static volatile Class<?> sCachedHelperCls = null;
+    private static volatile Object sCachedHelperObj = null;
+    private static volatile Class<?> sCachedFn1Cls = null;
+    private static volatile Object sCachedUnitInst = null;
+    private static volatile Method sCachedSaveMethod = null;
+
     private static boolean callNativeSaveOne(final Activity act, final ClassLoader appCl,
                                              final ImgItem item, final boolean saveToGallery,
                                              final FileCallback onOk, final Runnable onErr) {
         try {
             final String hCls = XhsSaveFix.sImageSaveHelperClass;
             final String hMethod = XhsSaveFix.sImageSaveHelperMethod;
-            Class<?> helperCls = appCl.loadClass(hCls);
-            Field af = helperCls.getDeclaredField("a");
-            af.setAccessible(true);
-            final Object helper = af.get(null);
-
-            final Class<?> fn1Cls = appCl.loadClass("kotlin.jvm.functions.Function1");
-            Object unitInst = null;
-            try {
-                Class<?> unitCls = appCl.loadClass("kotlin.Unit");
-                unitInst = unitCls.getField("INSTANCE").get(null);
-            } catch (Throwable ignored) {}
+            Class<?> helperCls = sCachedHelperCls;
+            Object helper = sCachedHelperObj;
+            Class<?> fn1Cls = sCachedFn1Cls;
+            Object unitInst = sCachedUnitInst;
+            Method saveM = sCachedSaveMethod;
+            if (helperCls == null || helper == null || fn1Cls == null || saveM == null) {
+                helperCls = appCl.loadClass(hCls);
+                Field af = null;
+                try {
+                    af = helperCls.getDeclaredField("a");
+                } catch (Throwable ignored) {
+                    for (Field f : helperCls.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == helperCls) {
+                            af = f;
+                            break;
+                        }
+                    }
+                }
+                if (af == null) return false;
+                af.setAccessible(true);
+                helper = af.get(null);
+                fn1Cls = appCl.loadClass("kotlin.jvm.functions.Function1");
+                try {
+                    unitInst = appCl.loadClass("kotlin.Unit").getField("INSTANCE").get(null);
+                } catch (Throwable ignored) {}
+                try {
+                    saveM = helperCls.getMethod(hMethod,
+                            Activity.class, String.class, String.class, String.class, String.class,
+                            boolean.class, fn1Cls, fn1Cls, boolean.class, boolean.class, boolean.class);
+                } catch (Throwable ignored) {
+                    for (Method dm : helperCls.getDeclaredMethods()) {
+                        Class<?>[] pt = dm.getParameterTypes();
+                        if (pt.length == 11 && pt[0] == Activity.class && pt[1] == String.class
+                                && pt[5] == boolean.class && pt[6] == fn1Cls && pt[7] == fn1Cls) {
+                            dm.setAccessible(true);
+                            saveM = dm;
+                            break;
+                        }
+                    }
+                }
+                if (saveM == null) return false;
+                sCachedHelperCls = helperCls;
+                sCachedHelperObj = helper;
+                sCachedFn1Cls = fn1Cls;
+                sCachedUnitInst = unitInst;
+                sCachedSaveMethod = saveM;
+            }
             final Object UNIT = unitInst;
+            final Object finalHelper = helper;
+            final Method m = saveM;
 
             final Object okProxy = Proxy.newProxyInstance(appCl, new Class<?>[]{fn1Cls},
                     new InvocationHandler() {
@@ -1533,14 +1596,11 @@ public final class BatchImagePicker {
                     });
 
             final boolean removeWm = UpdatePrompt.isRemoveWatermarkEnabled(act);
-            final Method m = helperCls.getMethod(hMethod,
-                    Activity.class, String.class, String.class, String.class, String.class,
-                    boolean.class, fn1Cls, fn1Cls, boolean.class, boolean.class, boolean.class);
             XhsSaveFix.runWithBypassRawCdn(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        m.invoke(helper, act,
+                        m.invoke(finalHelper, act,
                                 item.fileId == null ? "" : item.fileId,
                                 "",
                                 item.url == null ? "" : item.url,

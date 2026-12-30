@@ -87,7 +87,8 @@ public final class LivePhotoMuxer {
             throw new IOException("failed to decode non-JPEG cover image");
         }
         try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            int initCap = Math.max(65536, Math.min(rawBytes.length, 4 * 1024 * 1024));
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(initCap);
             if (!bmp.compress(Bitmap.CompressFormat.JPEG, 98, baos)) {
                 throw new IOException("failed to compress cover bitmap to JPEG");
             }
@@ -114,6 +115,7 @@ public final class LivePhotoMuxer {
             HttpURLConnection conn = null;
             FileOutputStream fos = null;
             InputStream is = null;
+            boolean abortConn = true;
             try {
                 conn = (HttpURLConnection) new URL(u).openConnection();
                 conn.setRequestMethod("GET");
@@ -152,6 +154,7 @@ public final class LivePhotoMuxer {
                 fos = null;
                 is.close();
                 is = null;
+                abortConn = false;
                 if (total < 1024) {
                     lastErr = new IOException("video too small (" + total + "B)");
                     safeDelete(dst);
@@ -168,7 +171,7 @@ public final class LivePhotoMuxer {
                 if (fos != null) {
                     try { fos.close(); } catch (Throwable ignored) {}
                 }
-                if (conn != null) {
+                if (abortConn && conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
             }
@@ -707,12 +710,11 @@ public final class LivePhotoMuxer {
                 legacyDst = new File(dir, displayName);
                 os = new FileOutputStream(legacyDst);
             }
-            os.write(0xFF);
-            os.write(0xD8);
-            os.write(0xFF);
-            os.write(0xE1);
-            os.write((app1Len >> 8) & 0xFF);
-            os.write(app1Len & 0xFF);
+            byte[] jpegApp1Hdr = new byte[]{
+                    (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE1,
+                    (byte) ((app1Len >> 8) & 0xFF), (byte) (app1Len & 0xFF)
+            };
+            os.write(jpegApp1Hdr);
             os.write(header);
             os.write(xmpBytes);
             os.write(jpegBytes, 2, jpegBytes.length - 2);
@@ -801,7 +803,38 @@ public final class LivePhotoMuxer {
         }
         FileInputStream fis = new FileInputStream(f);
         try {
-            ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(Math.max(len, 0L), 1024 * 1024));
+            if (len > 0L) {
+                int exactLen = (int) len;
+                byte[] out = new byte[exactLen];
+                int off = 0;
+                while (off < exactLen) {
+                    int r = fis.read(out, off, exactLen - off);
+                    if (r <= 0) break;
+                    off += r;
+                }
+                if (off == exactLen) {
+                    int extra = fis.read();
+                    if (extra < 0) return out;
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream(exactLen + 65536);
+                    bo.write(out, 0, off);
+                    bo.write(extra);
+                    byte[] buf = new byte[65536];
+                    long total = off + 1L;
+                    int n;
+                    while ((n = fis.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_MEM_READ_BYTES) {
+                            throw new IOException("file too large for memory read (>" + MAX_MEM_READ_BYTES + "B)");
+                        }
+                        bo.write(buf, 0, n);
+                    }
+                    return bo.toByteArray();
+                }
+                byte[] trimmed = new byte[off];
+                System.arraycopy(out, 0, trimmed, 0, off);
+                return trimmed;
+            }
+            ByteArrayOutputStream bo = new ByteArrayOutputStream(65536);
             byte[] buf = new byte[65536];
             long total = 0L;
             int n;

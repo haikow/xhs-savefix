@@ -1588,7 +1588,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 fis = new java.io.FileInputStream(srcFile);
                 os = resolver.openOutputStream(uri);
                 if (os == null) throw new java.io.IOException("openOutputStream returned null");
-                byte[] buf = new byte[32768];
+                byte[] buf = new byte[65536];
                 int n;
                 while ((n = fis.read(buf)) > 0) {
                     os.write(buf, 0, n);
@@ -1624,7 +1624,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             try {
                 fis = new java.io.FileInputStream(srcFile);
                 fos = new FileOutputStream(dst);
-                byte[] buf = new byte[32768];
+                byte[] buf = new byte[65536];
                 int n;
                 while ((n = fis.read(buf)) > 0) {
                     fos.write(buf, 0, n);
@@ -1670,7 +1670,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + ".mp4");
                 try {
                     LivePhotoMuxer.downloadVideoToFile(videoUrls, tmpFile, listener);
-                    String safeId = (noteId == null ? "" : noteId.replaceAll("[^A-Za-z0-9._-]", "_"));
+                    String safeId = (noteId == null ? "" : P_SAFE_ID.matcher(noteId).replaceAll("_"));
                     if (safeId.length() > 32) safeId = safeId.substring(0, 32);
                     String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
                     saveVideoFileToGallery(appCtx, tmpFile, displayName);
@@ -2327,6 +2327,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         return BatchSaveProgress.getCurrentActivityOr(null);
     }
 
+    private static String readCachedStrField(Object obj, java.lang.reflect.Field cached, String fallbackName) {
+        if (obj == null) return null;
+        if (cached != null) {
+            try {
+                Object v = cached.get(obj);
+                return v instanceof String ? (String) v : null;
+            } catch (Throwable ignored) {}
+        }
+        return safeStrField(obj, fallbackName);
+    }
+
     /**
      * 1.65 统一所有保存状态 UI 到底部圆环胶囊：
      * - 将原生底部 SaveProgressWithShareSnackbar（q6c.j / k9c.j）镜像重定向到 BatchSaveProgress 胶囊
@@ -2354,6 +2365,18 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 } catch (Throwable notMatch) {
                     continue;
                 }
+                java.lang.reflect.Field tvf = null;
+                java.lang.reflect.Field twf = null;
+                try {
+                    tvf = clsObj.getDeclaredField("v");
+                    tvf.setAccessible(true);
+                } catch (Throwable ignored) {}
+                try {
+                    twf = clsObj.getDeclaredField("w");
+                    twf.setAccessible(true);
+                } catch (Throwable ignored) {}
+                final java.lang.reflect.Field titleVField = tvf;
+                final java.lang.reflect.Field titleWField = twf;
                 XposedHelpers.findAndHookMethod(clsName, lpparam.classLoader, "setShowShare", boolean.class,
                     new XC_MethodHook() {
                         @Override
@@ -2411,7 +2434,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             synchronized (m) {
                                 m.lastProgress = pct;
                                 if (isSuppressingNativeSaveUi() || m.finished) return;
-                                String title = safeStrField(param.thisObject, "v");
+                                String title = readCachedStrField(param.thisObject, titleVField, "v");
                                 if (title == null || title.isEmpty()) title = "正在保存";
                                 if (m.session != null && m.session.finished.get()) {
                                     m.finished = true;
@@ -2442,7 +2465,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             synchronized (m) {
                                 m.lastProgress = pct;
                                 if (isSuppressingNativeSaveUi() || m.finished) return;
-                                String title = safeStrField(param.thisObject, "v");
+                                String title = readCachedStrField(param.thisObject, titleVField, "v");
                                 if (title == null || title.isEmpty()) title = "正在保存";
                                 if (m.session != null && m.session.finished.get()) {
                                     m.finished = true;
@@ -2477,7 +2500,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     m.session = null;
                                     return;
                                 }
-                                String title = safeStrField(param.thisObject, "w");
+                                String title = readCachedStrField(param.thisObject, titleWField, "w");
                                 if (title == null || title.isEmpty()) title = "保存成功";
                                 if (m.session != null && !m.session.finished.get()) {
                                     m.session.finishSingle(true, title);
@@ -2503,7 +2526,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 m.finished = false;
                                 m.lastProgress = 0;
                                 if (isSuppressingNativeSaveUi()) return;
-                                String title = safeStrField(param.thisObject, "v");
+                                String title = readCachedStrField(param.thisObject, titleVField, "v");
                                 m.session = BatchSaveProgress.startNative(
                                     extractActivityFromSnackbar(param.thisObject), title);
                             }
@@ -2590,7 +2613,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
                                 String rawMsg = param.args[0].toString().trim();
-                                String msg = rawMsg.replaceAll("[！。!.]+$", "");
+                                String msg = P_TRAIL_PUNCT.matcher(rawMsg).replaceFirst("");
                                 boolean isOk = "保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg);
                                 boolean isErr = "保存失败".equals(msg) || "图片保存失败".equals(msg)
                                         || "视频保存失败".equals(msg) || "下载失败".equals(msg);
@@ -2794,6 +2817,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static final int MAX_DUP_SCAN = 20;
     private static final int DUP_PREFIX_LEN = 4096;
     private static final int DUP_IO_BUF_SIZE = 65536;
+    private static final java.util.regex.Pattern P_SAFE_ID =
+        java.util.regex.Pattern.compile("[^A-Za-z0-9._-]");
+    private static final java.util.regex.Pattern P_TRAIL_PUNCT =
+        java.util.regex.Pattern.compile("[！。!.]+$");
 
     private static byte[] sha256Bytes(byte[] data) throws Exception {
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
@@ -2817,7 +2844,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private static String makeSafeTokenId(String token) {
         if (token == null || token.isEmpty()) return "";
-        String safe = token.replaceAll("[^A-Za-z0-9._-]", "_");
+        String safe = P_SAFE_ID.matcher(token).replaceAll("_");
         if (safe.length() > 70) {
             java.util.zip.CRC32 crc = new java.util.zip.CRC32();
             try {
@@ -2894,8 +2921,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static boolean streamMatchesTarget(java.io.InputStream is, byte[] targetBytes,
-                                               byte[][] targetHashHolder) throws Exception {
-        byte[] buf = new byte[DUP_IO_BUF_SIZE];
+                                               byte[][] targetHashHolder, byte[] buf,
+                                               java.security.MessageDigest md) throws Exception {
         int firstLen = is.read(buf);
         if (firstLen <= 0) return false;
         int cmpLen = Math.min(Math.min(DUP_PREFIX_LEN, targetBytes.length), firstLen);
@@ -2907,7 +2934,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         if (targetHashHolder[0] == null) {
             targetHashHolder[0] = sha256Bytes(targetBytes);
         }
-        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        md.reset();
         md.update(buf, 0, firstLen);
         int n;
         while ((n = is.read(buf)) > 0) {
@@ -2948,6 +2975,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
                 int scanned = 0;
                 int rowCount = 0;
+                byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
                 while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
                     rowCount++;
                     long id = cursor.getLong(idCol);
@@ -2957,7 +2986,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         is = resolver.openInputStream(itemUri);
                         if (is == null) continue;
                         scanned++;
-                        if (streamMatchesTarget(is, targetBytes, targetHashHolder)) {
+                        if (streamMatchesTarget(is, targetBytes, targetHashHolder, reusableBuf, reusableMd)) {
                             return true;
                         }
                     } catch (Throwable ignored) {
@@ -2986,6 +3015,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     File[] files = dir.listFiles();
                     if (files != null) {
                         int scanned = 0;
+                        byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                        java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
                         for (int i = 0; i < files.length && scanned < MAX_DUP_SCAN; i++) {
                             File f = files[i];
                             if (f == null || !f.isFile() || f.length() != targetSize) continue;
@@ -2993,7 +3024,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             java.io.FileInputStream fis = null;
                             try {
                                 fis = new java.io.FileInputStream(f);
-                                if (streamMatchesTarget(fis, targetBytes, targetHashHolder)) {
+                                if (streamMatchesTarget(fis, targetBytes, targetHashHolder, reusableBuf, reusableMd)) {
                                     return true;
                                 }
                             } catch (Throwable ignored) {
@@ -3122,6 +3153,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         for (String urlStr : candidates) {
             java.net.HttpURLConnection conn = null;
             java.io.InputStream is = null;
+            boolean abortConn = true;
             try {
                 conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
                 conn.setRequestMethod("GET");
@@ -3141,7 +3173,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 }
                 String ct = conn.getContentType();
                 is = conn.getInputStream();
-                byte[] buf = new byte[16384];
+                byte[] buf = new byte[65536];
                 int total = 0;
                 if (listener != null) listener.onProgress(0L, contentLen);
 
@@ -3166,32 +3198,78 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                 }
 
-                int initCap = (contentLen > 0L && contentLen <= MAX_RAW_IMAGE_BYTES)
-                    ? (int) contentLen : 32768;
-                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(initCap);
                 java.security.MessageDigest md = null;
                 if (outSha256 != null) {
                     try {
                         md = java.security.MessageDigest.getInstance("SHA-256");
                     } catch (Throwable ignored) {}
                 }
-                if (initLen > 0) {
-                    bo.write(initBuf, 0, initLen);
-                    if (md != null) md.update(initBuf, 0, initLen);
-                    if (listener != null) listener.onProgress(total, contentLen);
-                }
-
-                int n;
-                while ((n = is.read(buf)) > 0) {
-                    total += n;
-                    if (total > MAX_RAW_IMAGE_BYTES) {
-                        throw new java.io.IOException("image too large (>50MB)");
+                byte[] data;
+                if (contentLen > 0L && contentLen <= MAX_RAW_IMAGE_BYTES) {
+                    int exactLen = (int) contentLen;
+                    byte[] exact = new byte[exactLen];
+                    if (initLen > 0) {
+                        System.arraycopy(initBuf, 0, exact, 0, Math.min(initLen, exactLen));
+                        if (md != null) md.update(exact, 0, Math.min(initLen, exactLen));
+                        if (listener != null) listener.onProgress(total, contentLen);
                     }
-                    bo.write(buf, 0, n);
-                    if (md != null) md.update(buf, 0, n);
-                    if (listener != null) listener.onProgress(total, contentLen);
+                    int off = Math.min(initLen, exactLen);
+                    while (off < exactLen) {
+                        int r = is.read(exact, off, exactLen - off);
+                        if (r <= 0) break;
+                        if (md != null) md.update(exact, off, r);
+                        off += r;
+                        total = off;
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    int extra = (off == exactLen) ? is.read() : -1;
+                    if (extra < 0) {
+                        if (off == exactLen) {
+                            data = exact;
+                        } else {
+                            data = new byte[off];
+                            System.arraycopy(exact, 0, data, 0, off);
+                        }
+                    } else {
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(exactLen + 65536);
+                        bo.write(exact, 0, off);
+                        bo.write(extra);
+                        if (md != null) md.update((byte) extra);
+                        total = off + 1;
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            total += n;
+                            if (total > MAX_RAW_IMAGE_BYTES) {
+                                throw new java.io.IOException("image too large (>50MB)");
+                            }
+                            bo.write(buf, 0, n);
+                            if (md != null) md.update(buf, 0, n);
+                            if (listener != null) listener.onProgress(total, contentLen);
+                        }
+                        data = bo.toByteArray();
+                    }
+                } else {
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(65536);
+                    if (initLen > 0) {
+                        bo.write(initBuf, 0, initLen);
+                        if (md != null) md.update(initBuf, 0, initLen);
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_RAW_IMAGE_BYTES) {
+                            throw new java.io.IOException("image too large (>50MB)");
+                        }
+                        bo.write(buf, 0, n);
+                        if (md != null) md.update(buf, 0, n);
+                        if (listener != null) listener.onProgress(total, contentLen);
+                    }
+                    data = bo.toByteArray();
                 }
-                byte[] data = bo.toByteArray();
+                is.close();
+                is = null;
+                abortConn = false;
                 if (data.length < 64) {
                     lastErr = new java.io.IOException("image too small (" + data.length + "B)");
                     continue;
@@ -3212,7 +3290,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 if (is != null) {
                     try { is.close(); } catch (Throwable ignored) {}
                 }
-                if (conn != null) {
+                if (abortConn && conn != null) {
                     try { conn.disconnect(); } catch (Throwable ignored) {}
                 }
             }
@@ -3948,45 +4026,35 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private static final java.util.regex.Pattern P_REL_NUM = java.util.regex.Pattern.compile("(\\d+)");
-    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_YMD = new ThreadLocal<java.text.SimpleDateFormat>() {
-        @Override protected java.text.SimpleDateFormat initialValue() {
-            return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA);
+    private static final ThreadLocal<java.util.Calendar> TL_CAL = new ThreadLocal<java.util.Calendar>() {
+        @Override protected java.util.Calendar initialValue() {
+            return java.util.Calendar.getInstance(java.util.Locale.CHINA);
         }
     };
-    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_MD = new ThreadLocal<java.text.SimpleDateFormat>() {
-        @Override protected java.text.SimpleDateFormat initialValue() {
-            return new java.text.SimpleDateFormat("MM-dd", java.util.Locale.CHINA);
-        }
-    };
-    private static final ThreadLocal<java.text.SimpleDateFormat> TL_FMT_HM = new ThreadLocal<java.text.SimpleDateFormat>() {
-        @Override protected java.text.SimpleDateFormat initialValue() {
-            return new java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA);
-        }
-    };
-
-    private static String formatEpoch(long sec, String pattern) {
-        if (sec <= 0L) return "";
-        try {
-            java.text.SimpleDateFormat fmt = "yyyy-MM-dd".equals(pattern) ? TL_FMT_YMD.get()
-                : ("MM-dd".equals(pattern) ? TL_FMT_MD.get()
-                    : ("HH:mm".equals(pattern) ? TL_FMT_HM.get()
-                        : new java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)));
-            return fmt.format(new java.util.Date(sec * 1000L));
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
 
     private static boolean epochMatchesYmd(long sec, int y, int m, int d) {
         if (sec <= 0L) return false;
-        String target = String.format(java.util.Locale.US, "%04d-%02d-%02d", y, m, d);
-        return target.equals(formatEpoch(sec, "yyyy-MM-dd"));
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return cal.get(java.util.Calendar.YEAR) == y
+            && (cal.get(java.util.Calendar.MONTH) + 1) == m
+            && cal.get(java.util.Calendar.DAY_OF_MONTH) == d;
     }
 
     private static boolean epochMatchesMd(long sec, int m, int d) {
         if (sec <= 0L) return false;
-        String target = String.format(java.util.Locale.US, "%02d-%02d", m, d);
-        return target.equals(formatEpoch(sec, "MM-dd"));
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return (cal.get(java.util.Calendar.MONTH) + 1) == m
+            && cal.get(java.util.Calendar.DAY_OF_MONTH) == d;
+    }
+
+    private static boolean epochMatchesHm(long sec, int hh, int mm) {
+        if (sec <= 0L) return false;
+        java.util.Calendar cal = TL_CAL.get();
+        cal.setTimeInMillis(sec * 1000L);
+        return cal.get(java.util.Calendar.HOUR_OF_DAY) == hh
+            && cal.get(java.util.Calendar.MINUTE) == mm;
     }
 
     private static boolean matchesTimeAndIp(DisabledNoteRecord rec, String timeText, String ipText) {
@@ -4022,11 +4090,17 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         // 3) 时:分（今天/昨天/前天 HH:mm）
         java.util.regex.Matcher hm = P_HHMM.matcher(timeText);
         if (hm.find()) {
-            String target = hm.group(1);
-            if (target.length() == 4) target = "0" + target;
-            String t1 = formatEpoch(rec.tSec, "HH:mm");
-            String t2 = formatEpoch(rec.uSec, "HH:mm");
-            return target.equals(t1) || target.equals(t2);
+            try {
+                String target = hm.group(1);
+                int colon = target.indexOf(':');
+                if (colon > 0) {
+                    int hh = Integer.parseInt(target.substring(0, colon));
+                    int mm = Integer.parseInt(target.substring(colon + 1));
+                    return epochMatchesHm(rec.tSec, hh, mm) || epochMatchesHm(rec.uSec, hh, mm);
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
         // 4) 相对时间（按具体单位限制容差，避免 "2分钟前" 误匹配两天前记录）
         if (timeText.contains("刚刚") || timeText.contains("秒前") || timeText.contains("分钟前")

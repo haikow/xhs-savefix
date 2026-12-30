@@ -772,6 +772,7 @@ public final class UpdatePrompt {
                 return ENTRY_TITLE.equals(sLeftTextField.get(item));
             } catch (Throwable ignored) {}
         }
+        if (sBeanClass != null && item.getClass() != sBeanClass) return false;
         String ts = item.toString();
         return ts != null && ts.startsWith("SettingNewBean(") && ts.contains("leftText=" + ENTRY_TITLE + ",");
     }
