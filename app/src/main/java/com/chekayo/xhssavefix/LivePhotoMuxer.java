@@ -233,8 +233,15 @@ public final class LivePhotoMuxer {
                     try {
                         Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
                         if (vi != null) {
-                            Object u = XposedHelpers.callMethod(vi, "c0");
-                            if (u instanceof String) addHttpUrl(ordered, (String) u);
+                            for (String gm : new String[]{"g0", "e0", "c0"}) {
+                                try {
+                                    Object u = XposedHelpers.callMethod(vi, gm);
+                                    if (u instanceof String) {
+                                        addHttpUrl(ordered, (String) u);
+                                        break;
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -255,10 +262,15 @@ public final class LivePhotoMuxer {
                     Object u = XposedHelpers.getObjectField(vi, "url");
                     if (u instanceof String) addHttpUrl(ordered, (String) u);
                 } catch (Throwable ignored) {}
-                try {
-                    Object u = XposedHelpers.callMethod(vi, "c0");
-                    if (u instanceof String) addHttpUrl(ordered, (String) u);
-                } catch (Throwable ignored) {}
+                for (String gm : new String[]{"g0", "e0", "c0"}) {
+                    try {
+                        Object u = XposedHelpers.callMethod(vi, gm);
+                        if (u instanceof String) {
+                            addHttpUrl(ordered, (String) u);
+                            break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
         } catch (Throwable ignored) {}
 

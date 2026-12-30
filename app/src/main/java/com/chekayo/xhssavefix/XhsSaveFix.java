@@ -857,7 +857,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     /** Retrofit 服务注册表单例。9.33.x=kr9.c,9.54.x=i0b.c,9.56.0=q8b.c;
      *  静态字段名随混淆轮换(f236068a/a),一律用"静态自类型字段"扫描兜底。 */
     private static Object serviceRegistry(ClassLoader cl) throws Throwable {
-        for (String name : new String[]{"q8b.c", "i0b.c", "kr9.c"}) {
+        for (String name : new String[]{"r6b.c", "q8b.c", "i0b.c", "kr9.c"}) {
             try {
                 Class<?> kls = cl.loadClass(name);
                 for (Class<?> c = kls; c != null; c = c.getSuperclass()) {
@@ -1076,6 +1076,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         // 9.56.0=ts9.r1(z2()/c0(), 参数 k9c.a/an7.f/kdb.c1/zq6.o)。
         // 分支结构不变:if(z) 用 NoteFeed 视频自身 url else 用响应模型 download_url(fVar.b())。
         String[][] targets = {
+            {"bp9.t1", "u8c.a", "lh7.h", "zbb.f1", "ew6.o", "I2", "g0"},
             {"hn9.s1", "q6c.a", "yf7.h", "x9b.f1", "yu6.o", "F2", "e0"},
             {"ts9.r1", "k9c.a", "an7.f", "kdb.c1", "zq6.o", "z2", "c0"},
             {"gl9.q1", "m1c.a", "tj7.f", "c5b.z0", "jp6.o", "y2", "f0"},
@@ -1123,7 +1124,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     // ---------- 1.6 CDN 原图直下(跳过客户端解码+Canvas+JPEG重编码,可在 SaveFix 面板切换回原生压缩 JPG) ----------
 
-    static volatile String sImageSaveHelperClass = "bp8.i";
+    static volatile String sImageSaveHelperClass = "pq8.i";
     static volatile String sImageSaveHelperMethod = "i";
 
     private static final ThreadLocal<Boolean> BYPASS_RAW_CDN = new ThreadLocal<>();
@@ -1793,6 +1794,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         addHttpVideoUrl(ordered, safeStrField(vi, "url"));
                     } catch (Throwable ignored) {}
                     try {
+                        Object u = XposedHelpers.callMethod(vi, "g0");
+                        if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
+                    } catch (Throwable ignored) {}
+                    try {
                         Object u = XposedHelpers.callMethod(vi, "e0");
                         if (u instanceof String) addHttpVideoUrl(ordered, (String) u);
                     } catch (Throwable ignored) {}
@@ -1973,8 +1978,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
     private void hookVideoAlbumChoice(final XC_LoadPackage.LoadPackageParam lpparam) {
         // 图集视频/影集帖与普通视频帖：
-        // 拦截 9.60.1 hn9.s1.b / 9.56.0 ts9.r1.b
+        // 拦截 9.61.0 bp9.t1.b / 9.60.1 hn9.s1.b / 9.56.0 ts9.r1.b
         String[][] targets = {
+            {"bp9.t1", "zbb.f1"},
             {"hn9.s1", "x9b.f1"},
             {"ts9.r1", "kdb.c1"},
         };
@@ -2382,7 +2388,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     }
 
     private void hookRawCdnImageSave(XC_LoadPackage.LoadPackageParam lpparam) {
-        String[] helperCandidates = {"bp8.i", "wu8.i"};
+        String[] helperCandidates = {"pq8.i", "bp8.i", "wu8.i"};
         for (final String helperCls : helperCandidates) {
             try {
                 XposedHelpers.findAndHookMethod(helperCls, lpparam.classLoader, "i",
@@ -2636,6 +2642,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookNativeSaveSnackbar(XC_LoadPackage.LoadPackageParam lpparam) {
         String[][] snackbarCandidates = {
             // {clsName, showMethod, successMethod, dismissMethod, progressIntMethod, progressSuffixMethod, shareTrackMethod}
+            {"u8c.j", "b", "d",  "a", "W", "c", "z"}, // 9.61.0
             {"q6c.j", "Y", "a0", "X", "W", "Z", "u"}, // 9.60.1
             {"k9c.j", "b", "d",  "a", "W", "c", "z"}  // 9.56.0
         };
@@ -2882,7 +2889,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook RedViewSaveProgressWithShareSnackbarBinding failed (non-fatal): " + t);
         }
 
-        String[] toastCandidates = {"ggd.o", "hid.o"};
+        String[] toastCandidates = {"oid.o", "ggd.o", "hid.o"};
         for (int i = 0; i < toastCandidates.length; i++) {
             final String toastCls = toastCandidates[i];
             try {
@@ -2950,8 +2957,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private void hookLivePhotoSave(final XC_LoadPackage.LoadPackageParam lpparam) {
         final ClassLoader cl = lpparam.classLoader;
 
-        // 1) 9.60.1 pw9.j.f / 9.56.0 b2a.j.f(fileId, isBatch): 绕过带水印实况视频接口,直接返回原始无水印视频流 URL
-        String[] liveFCandidates = {"pw9.j", "b2a.j"};
+        // 1) 9.61.0 jy9.j.f / 9.60.1 pw9.j.f / 9.56.0 b2a.j.f(fileId, isBatch): 绕过带水印实况视频接口,直接返回原始无水印视频流 URL
+        String[] liveFCandidates = {"jy9.j", "pw9.j", "b2a.j"};
         for (final String liveCls : liveFCandidates) {
             try {
                 XposedHelpers.findAndHookMethod(liveCls, cl, "f",
@@ -2986,8 +2993,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         }
 
-        // 2) 9.60.1 pw9.j.c(y2a.m, vo9.i, Z) / 9.56.0 b2a.j.b(v7a.m, hu9.i, Z): 拦截单张实况照片保存
+        // 2) 9.61.0 jy9.j.c / 9.60.1 pw9.j.c / 9.56.0 b2a.j.b: 拦截单张实况照片保存
         String[][] liveBCandidates = {
+            {"jy9.j", "c", "v4a.m", "pq9.i"},
             {"pw9.j", "c", "y2a.m", "vo9.i"},
             {"b2a.j", "b", "v7a.m", "hu9.i"},
         };
@@ -3943,8 +3951,9 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook Dialog.show failed (non-fatal): " + t);
         }
 
-        // 3) 长按面板「保存图片」按钮: 9.60.1 tu9.g / 9.56.0 f0a.g (DownloadLinkerProvider)
+        // 3) 长按面板「保存图片」按钮: 9.61.0 nw9.g / 9.60.1 tu9.g / 9.56.0 f0a.g (DownloadLinkerProvider)
         String[][] lpCandidates = {
+            {"nw9.g", "rp9.g", "dqe.e", "hb9.l", "qm7.u", "qm7.d"},
             {"tu9.g", "xn9.g", "rne.e", "n99.l", "dl7.u", "dl7.d"},
             {"f0a.g", "jt9.g", "gpe.e", "df9.l", "es7.u", "es7.d"},
         };
@@ -3988,8 +3997,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             }
         }
 
-        // 4) 分享面板「保存图片」按钮: 9.60.1 fjc.j.j3 / fjc.r.j3, 9.56.0 wlc.j.b3 / wlc.r.b3
+        // 4) 分享面板「保存图片」按钮: 9.61.0 jlc.j.o3 / jlc.r.o3, 9.60.1 fjc.j.j3 / fjc.r.j3, 9.56.0 wlc.j.b3 / wlc.r.b3
         String[][] shareCandidates = {
+            {"jlc.j", "o3"},
+            {"jlc.r", "o3"},
             {"fjc.j", "j3"},
             {"fjc.r", "j3"},
             {"wlc.j", "b3"},
