@@ -286,6 +286,129 @@ public final class UpdatePrompt {
         XhsSaveFix.refreshActiveDisabledBadges();
     }
 
+    static final String LIVE_MODE_MUX = "mux";
+    static final String LIVE_MODE_IMAGE = "image";
+    static final String LIVE_MODE_VIDEO = "video";
+    static final String LIVE_MODE_BOTH = "both";
+
+    private static volatile String sLivePhotoMode = null;
+
+    static String getLivePhotoMode(Context ctx) {
+        String cached = sLivePhotoMode;
+        if (cached != null) return cached;
+        if (ctx == null) return LIVE_MODE_MUX;
+        String mode = LIVE_MODE_MUX;
+        java.io.FileInputStream fis = null;
+        try {
+            File f = new File(ctx.getFilesDir(), "xhs_savefix_live_mode.txt");
+            if (f.exists()) {
+                byte[] b = new byte[32];
+                fis = new java.io.FileInputStream(f);
+                int n = fis.read(b);
+                if (n > 0) {
+                    String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
+                    if (LIVE_MODE_IMAGE.equals(val)) mode = LIVE_MODE_IMAGE;
+                    else if (LIVE_MODE_VIDEO.equals(val)) mode = LIVE_MODE_VIDEO;
+                    else if (LIVE_MODE_BOTH.equals(val)) mode = LIVE_MODE_BOTH;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
+        }
+        sLivePhotoMode = mode;
+        return mode;
+    }
+
+    static String getLivePhotoModeCached() {
+        String cached = sLivePhotoMode;
+        return cached == null ? LIVE_MODE_MUX : cached;
+    }
+
+    static void setLivePhotoMode(Context ctx, String mode) {
+        String norm = LIVE_MODE_MUX;
+        if (LIVE_MODE_IMAGE.equalsIgnoreCase(mode)) norm = LIVE_MODE_IMAGE;
+        else if (LIVE_MODE_VIDEO.equalsIgnoreCase(mode)) norm = LIVE_MODE_VIDEO;
+        else if (LIVE_MODE_BOTH.equalsIgnoreCase(mode)) norm = LIVE_MODE_BOTH;
+        sLivePhotoMode = norm;
+        if (ctx == null) return;
+        java.io.FileOutputStream fos = null;
+        try {
+            File f = new File(ctx.getFilesDir(), "xhs_savefix_live_mode.txt");
+            fos = new java.io.FileOutputStream(f);
+            fos.write(norm.getBytes("UTF-8"));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "persist live photo mode failed: " + t);
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    static String liveModeShortLabel(Context ctx) {
+        String m = getLivePhotoMode(ctx);
+        if (LIVE_MODE_IMAGE.equals(m)) return "仅存原图";
+        if (LIVE_MODE_VIDEO.equals(m)) return "仅存 MP4";
+        if (LIVE_MODE_BOTH.equals(m)) return "图 + 视频";
+        return "合成实况";
+    }
+
+    private static volatile Boolean sPreferH265Video = null;
+
+    static boolean isPreferH265VideoEnabled(Context ctx) {
+        Boolean cached = sPreferH265Video;
+        if (cached != null) return cached.booleanValue();
+        boolean val = true;
+        if (ctx != null) {
+            java.io.FileInputStream fis = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_prefer_h265.txt");
+                if (f.exists()) {
+                    byte[] b = new byte[16];
+                    fis = new java.io.FileInputStream(f);
+                    int n = fis.read(b);
+                    if (n > 0) {
+                        String s = new String(b, 0, n, "UTF-8").trim();
+                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try { fis.close(); } catch (Throwable ignored) {}
+                }
+            }
+            sPreferH265Video = Boolean.valueOf(val);
+        }
+        return val;
+    }
+
+    static boolean isPreferH265VideoEnabledCached() {
+        Boolean cached = sPreferH265Video;
+        return cached == null ? true : cached.booleanValue();
+    }
+
+    static void setPreferH265VideoEnabled(Context ctx, boolean enabled) {
+        sPreferH265Video = Boolean.valueOf(enabled);
+        if (ctx != null) {
+            java.io.FileOutputStream fos = null;
+            try {
+                File f = new File(ctx.getFilesDir(), "xhs_savefix_prefer_h265.txt");
+                fos = new java.io.FileOutputStream(f);
+                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "persist prefer h265 failed: " + t);
+            } finally {
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
     /** 开源地址与官方电报群(面板里露出) */
     private static final String REPO_URL = "https://github.com/haikow/xhs-savefix";
     private static final String REPO_URL_LSPREPO = "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix";
@@ -340,6 +463,8 @@ public final class UpdatePrompt {
                                 isRemoveWatermarkEnabled(act);
                                 isDisabledBadgeEnabled(act);
                                 isSkipDuplicateEnabled(act);
+                                getLivePhotoMode(act);
+                                isPreferH265VideoEnabled(act);
                             } catch (Throwable ignored) {}
                         }
                     });
@@ -355,6 +480,8 @@ public final class UpdatePrompt {
                         isRemoveWatermarkEnabled(act);
                         isDisabledBadgeEnabled(act);
                         isSkipDuplicateEnabled(act);
+                        getLivePhotoMode(act);
+                        isPreferH265VideoEnabled(act);
                         runCheck(act, false, true, null);
                     } catch (Throwable ignored) {}
                 }
@@ -960,6 +1087,142 @@ public final class UpdatePrompt {
         } catch (Throwable ignored) {}
     }
 
+    static android.graphics.drawable.Drawable createSaveFixIcon(int color) {
+        return new SaveFixIconDrawable(color);
+    }
+
+    private static void showLiveModePickerDialog(final Activity act, final TextView rightLabel) {
+        showLiveModePickerDialog(act, rightLabel, null);
+    }
+
+    static void showLiveModePickerDialog(final Activity act, final TextView rightLabel, final Runnable onChanged) {
+        if (act == null || act.isFinishing()
+                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
+        int padH = dp(act, 16);
+        LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
+        root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + dp(act, 14));
+
+        TextView titleTv = new TextView(act);
+        titleTv.setText("实况照片导出格式");
+        titleTv.setTextSize(16.5f);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        titleTv.setPadding(0, dp(act, 8), 0, dp(act, 4));
+        root.addView(titleTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView descTv = new TextView(act);
+        descTv.setText("适用于单张与批量实况照片保存（立即生效）");
+        descTv.setTextSize(12.5f);
+        descTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+        descTv.setPadding(0, 0, 0, dp(act, 12));
+        root.addView(descTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card = makeGroupCard(act);
+        final String[] keys = {LIVE_MODE_MUX, LIVE_MODE_IMAGE, LIVE_MODE_VIDEO, LIVE_MODE_BOTH};
+        final String[] titles = {
+                "合成实况照片（默认）",
+                "仅存静态原图",
+                "仅存无水印动态视频 MP4",
+                "分别保存原图 + 视频 MP4"
+        };
+        final String[] subs = {
+                "保留动态实况格式，优先使用厂商实况 SDK 合成",
+                "只保存封面静态图片，节省存储空间",
+                "均直下无水印原始动态视频流",
+                "同时将无水印静态原图与 MP4 分别写入相册"
+        };
+        final String[] toasts = {
+                "实况导出：合成实况照片",
+                "实况导出：仅存静态原图",
+                "实况导出：仅存无水印 MP4",
+                "实况导出：分别保存原图 + MP4"
+        };
+        final String cur = getLivePhotoMode(act);
+        final AlertDialog dialog = new AlertDialog.Builder(act).create();
+        for (int i = 0; i < keys.length; i++) {
+            final int idx = i;
+            if (i > 0) card.addView(makeDivider(act));
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(act, 16), dp(act, 13), dp(act, 16), dp(act, 13));
+            row.setBackground(BatchImagePicker.wrapRipple(act, null, false));
+            row.setClickable(true);
+
+            LinearLayout textCol = new LinearLayout(act);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+
+            TextView t = new TextView(act);
+            t.setText(titles[i]);
+            t.setTextSize(15f);
+            t.setTextColor(BatchImagePicker.colorTextPrimary(act));
+            textCol.addView(t);
+
+            TextView sub = new TextView(act);
+            sub.setText(subs[i]);
+            sub.setTextSize(12.5f);
+            sub.setTextColor(BatchImagePicker.colorTextMuted(act));
+            sub.setPadding(0, dp(act, 2), 0, 0);
+            textCol.addView(sub);
+
+            row.addView(textCol, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tick = new TextView(act);
+            tick.setText("✓");
+            tick.setTextSize(16f);
+            tick.setTypeface(null, Typeface.BOLD);
+            tick.setTextColor(BatchImagePicker.COLOR_XHS_RED);
+            tick.setPadding(dp(act, 10), 0, 0, 0);
+            tick.setVisibility(keys[i].equals(cur) ? View.VISIBLE : View.INVISIBLE);
+            row.addView(tick, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    setLivePhotoMode(act, keys[idx]);
+                    if (rightLabel != null) rightLabel.setText(liveModeShortLabel(act));
+                    if (onChanged != null) onChanged.run();
+                    dialog.dismiss();
+                    Toast.makeText(act, toasts[idx], Toast.LENGTH_SHORT).show();
+                }
+            });
+            card.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        root.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout cancelCard = BatchImagePicker.makeCancelCard(act, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(act, 10);
+        root.addView(cancelCard, cLp);
+
+        dialog.setView(root, 0, 0, 0, 0);
+        dialog.show();
+        BatchImagePicker.applyBottomSheetWindow(dialog, act);
+        try {
+            android.view.Window w = dialog.getWindow();
+            if (w != null) {
+                w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                lp.dimAmount = 0.45f;
+                w.setAttributes(lp);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static final class SaveFixIconDrawable extends android.graphics.drawable.Drawable {
         private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Path arrowPath = new android.graphics.Path();
@@ -1365,11 +1628,11 @@ public final class UpdatePrompt {
 
         TextView header = new TextView(act);
         header.setText("选择下载源 · v" + r.versionName);
-        header.setTextSize(16f);
+        header.setTextSize(16.5f);
         header.setTypeface(null, Typeface.BOLD);
         header.setTextColor(BatchImagePicker.colorTextPrimary(act));
-        header.setGravity(Gravity.CENTER);
-        header.setPadding(padH, dp(act, 8), padH, dp(act, 14));
+        header.setGravity(Gravity.START);
+        header.setPadding(padH, dp(act, 8), padH, dp(act, 12));
         root.addView(header);
 
         LinearLayout card = makeGroupCard(act);
@@ -1379,13 +1642,13 @@ public final class UpdatePrompt {
             final String u = urls.get(i);
             String label;
             if (u.contains("ghproxy") || u.contains("gh-proxy")) {
-                label = "国内加速直链 (ghproxy · 推荐)";
+                label = "国内加速直链（ghproxy · 推荐）";
             } else if (u.contains("fastly.jsdelivr.net")) {
-                label = "国内 CDN 镜像 (Fastly jsDelivr)";
+                label = "国内 CDN 镜像（Fastly jsDelivr）";
             } else if (u.contains("cdn.jsdelivr.net")) {
                 label = "jsDelivr 主镜像";
             } else if (u.contains("t.me/")) {
-                label = "Telegram 官方群 (置顶直下)";
+                label = "Telegram 官方群（置顶直下）";
             } else if (u.contains("Xposed-Modules-Repo")) {
                 label = "LSPosed 模块仓库 Release 页";
             } else {
@@ -1413,8 +1676,30 @@ public final class UpdatePrompt {
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout cancelCard = BatchImagePicker.makeCancelCard(act, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(act, 10);
+        cLp.leftMargin = padH;
+        cLp.rightMargin = padH;
+        root.addView(cancelCard, cLp);
+
         dialog.show();
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
+        try {
+            android.view.Window w = dialog.getWindow();
+            if (w != null) {
+                w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                lp.dimAmount = 0.45f;
+                w.setAttributes(lp);
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ---------- 兜底悬浮入口（仅原生注入未命中时启用） ----------
@@ -1630,7 +1915,7 @@ public final class UpdatePrompt {
         switchCard.addView(makeSwitchRow(
                 act,
                 "显示「⊘禁下载」标签",
-                "在作者关闭下载的帖子时间旁标注（默认关闭）",
+                "在禁下载帖子时间旁标注提示（默认关闭）",
                 isDisabledBadgeEnabled(act),
                 new SwitchCallback() {
                     @Override
@@ -1644,18 +1929,44 @@ public final class UpdatePrompt {
         switchCard.addView(makeDivider(act));
         switchCard.addView(makeSwitchRow(
                 act,
-                "跳过已保存的相同图片",
-                "保存原图前校验本地相册，已有相同图片则跳过（默认关闭）",
+                "跳过已保存的相同图片/视频",
+                "保存原图或直下视频前校验本地相册，已有相同文件则跳过（默认关闭）",
                 isSkipDuplicateEnabled(act),
                 new SwitchCallback() {
                     @Override
                     public void onToggle(boolean enabled) {
                         setSkipDuplicateEnabled(act, enabled);
                         Toast.makeText(act,
-                                enabled ? "已开启：保存时跳过相同图片" : "已关闭：保存时跳过相同图片",
+                                enabled ? "已开启：保存时跳过相同图片/视频" : "已关闭：保存时跳过相同图片/视频",
                                 Toast.LENGTH_SHORT).show();
                     }
                 }));
+        switchCard.addView(makeDivider(act));
+        switchCard.addView(makeSwitchRow(
+                act,
+                "视频直下优先 H.265 原画",
+                "同分辨率优先 H.265 / HDR 流，关闭则优先 H.264 兼容（默认开启）",
+                isPreferH265VideoEnabled(act),
+                new SwitchCallback() {
+                    @Override
+                    public void onToggle(boolean enabled) {
+                        setPreferH265VideoEnabled(act, enabled);
+                        Toast.makeText(act,
+                                enabled ? "已开启：视频直下优先 H.265 原画" : "已关闭：视频直下优先 H.264 兼容",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        switchCard.addView(makeDivider(act));
+        final TextView liveModeRightTv = new TextView(act);
+        liveModeRightTv.setText(liveModeShortLabel(act));
+        liveModeRightTv.setTextSize(13.5f);
+        liveModeRightTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+        switchCard.addView(makeCustomArrowRow(act, "实况照片导出格式", liveModeRightTv, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLiveModePickerDialog(act, liveModeRightTv);
+            }
+        }));
         body.addView(switchCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1835,7 +2146,7 @@ public final class UpdatePrompt {
         final boolean nightMode = BatchImagePicker.isNightMode(act);
         final FrameLayout switchTrack = new FrameLayout(act);
         final GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setCornerRadius(dp(act, 13));
+        trackBg.setCornerRadius(dp(act, 12));
         switchTrack.setBackground(trackBg);
 
         final View switchThumb = new View(act);
@@ -1843,12 +2154,15 @@ public final class UpdatePrompt {
         thumbBg.setShape(GradientDrawable.OVAL);
         thumbBg.setColor(Color.WHITE);
         switchThumb.setBackground(thumbBg);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            switchThumb.setElevation(dp(act, 1));
+        }
         final int thumbInset = dp(act, 2);
-        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 22), dp(act, 22));
+        final FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(act, 20), dp(act, 20));
         thumbLp.setMargins(thumbInset, 0, thumbInset, 0);
         switchTrack.addView(switchThumb, thumbLp);
 
-        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 44), dp(act, 26));
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(dp(act, 42), dp(act, 24));
         trackLp.leftMargin = dp(act, 12);
         row.addView(switchTrack, trackLp);
 
@@ -1857,7 +2171,7 @@ public final class UpdatePrompt {
             @Override
             public void run() {
                 boolean on = state[0];
-                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF3A3A3C : 0xFFD8D8DC));
+                trackBg.setColor(on ? BatchImagePicker.COLOR_XHS_RED : (nightMode ? 0xFF34333A : 0xFFE0E0E4));
                 thumbLp.gravity = (on ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL;
                 switchThumb.setLayoutParams(thumbLp);
                 row.setContentDescription(title + "，" + (on ? "已开启" : "已关闭"));
@@ -1901,7 +2215,7 @@ public final class UpdatePrompt {
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(BatchImagePicker.colorSurface(ctx));
-        bg.setCornerRadius(dp(ctx, 12));
+        bg.setCornerRadius(dp(ctx, 16));
         card.setBackground(bg);
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             card.setClipToOutline(true);

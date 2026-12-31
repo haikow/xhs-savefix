@@ -98,6 +98,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         hookBatchSaveLongPress(lpparam);
         hookVideoAlbumChoice(lpparam);
         hookDownloadDisabledBadge(lpparam);
+        hookCommentMediaSave(lpparam);
         UpdatePrompt.install(lpparam);
         hookHarvest(lpparam);
         maybeRunAutoDexAdapt(lpparam);
@@ -1531,10 +1532,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         XposedBridge.log("[xhs-savefix] raw-cdn saved: " + displayName
                             + " (" + mime + ", " + finalBytes.length + "B) from " + usedUrl);
                         if (prog != null) {
-                            String doneMsg = String.format(java.util.Locale.US,
-                                "已保存原图 (%s · %.2f MB)",
-                                ext.substring(1).toUpperCase(java.util.Locale.US),
-                                finalBytes.length / 1048576.0);
+                            String doneMsg = BatchSaveProgress.formatDoneWithFile(ext, finalBytes.length);
                             prog.finishSingle(true, doneMsg);
                         }
                         sSuppressNativeSaveUntilMs = System.currentTimeMillis() + 1200L;
@@ -1585,7 +1583,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn failed (" + err + "), fallback to native save");
                     if (prog != null) {
-                        prog.finishFallback("原图下载失败，改用原生保存");
+                        prog.finishFallback("下载失败 改用原生保存");
                     }
                     act.runOnUiThread(new Runnable() {
                         @Override
@@ -1670,7 +1668,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             } else {
                 waiters = null;
             }
-            if (prog != null) prog.finishSingle(false, "原图下载启动失败");
+            if (prog != null) prog.finishSingle(false, "下载失败\n请稍后重试");
             BatchSaveProgress.runOnMain(new Runnable() {
                 @Override
                 public void run() {
@@ -1699,7 +1697,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String descText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
-        showClarityChoiceDialog(act, titleText, descText, "CDN下载原图", "原生压缩JPG", onChoose, onCancel, -1L);
+        showClarityChoiceDialog(act, titleText, descText, "CDN下载原图", "原生压缩JPG", onChoose, onCancel, -1L, null, null);
     }
 
     private static void showClarityChoiceDialog(final android.app.Activity act,
@@ -1709,7 +1707,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final String nativeBtnText,
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel) {
-        showClarityChoiceDialog(act, titleText, descText, rawBtnText, nativeBtnText, onChoose, onCancel, -1L);
+        showClarityChoiceDialog(act, titleText, descText, rawBtnText, nativeBtnText, onChoose, onCancel, -1L, null, null);
     }
 
     private static void showClarityChoiceDialog(final android.app.Activity act,
@@ -1720,6 +1718,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                 final AskConsumer onChoose,
                                                 final Runnable onCancel,
                                                 final long trackedAskGen) {
+        showClarityChoiceDialog(act, titleText, descText, rawBtnText, nativeBtnText, onChoose, onCancel, trackedAskGen, null, null);
+    }
+
+    private static void showClarityChoiceDialog(final android.app.Activity act,
+                                                final String titleText,
+                                                final String descText,
+                                                final String rawBtnText,
+                                                final String nativeBtnText,
+                                                final AskConsumer onChoose,
+                                                final Runnable onCancel,
+                                                final long trackedAskGen,
+                                                final String extraBtnText,
+                                                final Runnable onExtra) {
         if (act.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             if (trackedAskGen >= 0L) {
                 cancelAskWaiters(trackedAskGen);
@@ -1729,16 +1740,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             return;
         }
         int padH = BatchImagePicker.dp(act, 16);
-        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
         root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
+
+        android.widget.LinearLayout card = new android.widget.LinearLayout(act);
+        card.setOrientation(android.widget.LinearLayout.VERTICAL);
+        card.setPadding(BatchImagePicker.dp(act, 16), BatchImagePicker.dp(act, 16),
+            BatchImagePicker.dp(act, 16), BatchImagePicker.dp(act, 16));
+        android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
+        cardBg.setColor(BatchImagePicker.colorSurface(act));
+        cardBg.setCornerRadius(BatchImagePicker.dp(act, 16));
+        card.setBackground(cardBg);
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
         titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
         titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
-        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
-        root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
+        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 6));
+        card.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1747,23 +1767,75 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         desc.setTextSize(13f);
         desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
-        root.addView(desc, new android.widget.LinearLayout.LayoutParams(
+        card.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final android.widget.CheckBox cbRemember = new android.widget.CheckBox(act);
-        cbRemember.setText("记住为默认（可在 设置 → XHS SaveFix 随时修改）");
-        cbRemember.setTextSize(13f);
-        cbRemember.setTextColor(BatchImagePicker.colorTextSecondary(act));
-        if (android.os.Build.VERSION.SDK_INT >= 21) {
-            cbRemember.setButtonTintList(
-                android.content.res.ColorStateList.valueOf(BatchImagePicker.COLOR_XHS_RED));
-        }
+        final boolean[] rememberChecked = {false};
+        final android.widget.LinearLayout rememberRow = new android.widget.LinearLayout(act);
+        rememberRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        rememberRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        rememberRow.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 4));
+        rememberRow.setBackground(BatchImagePicker.wrapRipple(act, null, false));
+        rememberRow.setClickable(true);
+
+        final android.widget.TextView checkCircle = new android.widget.TextView(act);
+        checkCircle.setGravity(android.view.Gravity.CENTER);
+        checkCircle.setTextSize(11f);
+        checkCircle.setTypeface(null, android.graphics.Typeface.BOLD);
+        checkCircle.setTextColor(android.graphics.Color.WHITE);
+        final android.graphics.drawable.GradientDrawable circleBg = new android.graphics.drawable.GradientDrawable();
+        circleBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        checkCircle.setBackground(circleBg);
+        rememberRow.addView(checkCircle, new android.widget.LinearLayout.LayoutParams(
+            BatchImagePicker.dp(act, 18), BatchImagePicker.dp(act, 18)));
+
+        android.widget.TextView rememberTv = new android.widget.TextView(act);
+        rememberTv.setText("记住为默认（可在 设置 → XHS SaveFix 修改）");
+        rememberTv.setTextSize(13f);
+        rememberTv.setTextColor(BatchImagePicker.colorTextSecondary(act));
+        android.widget.LinearLayout.LayoutParams rTvLp = new android.widget.LinearLayout.LayoutParams(
+            0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rTvLp.leftMargin = BatchImagePicker.dp(act, 8);
+        rememberRow.addView(rememberTv, rTvLp);
+
+        final Runnable refreshRemember = new Runnable() {
+            @Override
+            public void run() {
+                if (rememberChecked[0]) {
+                    circleBg.setColor(BatchImagePicker.COLOR_XHS_RED);
+                    circleBg.setStroke(0, android.graphics.Color.TRANSPARENT);
+                    checkCircle.setText("✓");
+                } else {
+                    circleBg.setColor(android.graphics.Color.TRANSPARENT);
+                    circleBg.setStroke(Math.max(2, BatchImagePicker.dp(act, 1.5f)),
+                        BatchImagePicker.colorTextMuted(act));
+                    checkCircle.setText("");
+                }
+            }
+        };
+        refreshRemember.run();
+        rememberRow.setAccessibilityDelegate(new android.view.View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(android.view.View host,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setCheckable(true);
+                info.setChecked(rememberChecked[0]);
+            }
+        });
+        rememberRow.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                rememberChecked[0] = !rememberChecked[0];
+                refreshRemember.run();
+            }
+        });
         android.widget.LinearLayout.LayoutParams cbLp = new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        cbLp.topMargin = BatchImagePicker.dp(act, 10);
-        root.addView(cbRemember, cbLp);
+        cbLp.topMargin = BatchImagePicker.dp(act, 6);
+        card.addView(rememberRow, cbLp);
 
         android.widget.LinearLayout btnBox = new android.widget.LinearLayout(act);
         btnBox.setOrientation(android.widget.LinearLayout.VERTICAL);
@@ -1790,24 +1862,54 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        android.widget.TextView btnCancel = BatchImagePicker.makeCancelBtn(act);
-        btnBox.addView(btnCancel, new android.widget.LinearLayout.LayoutParams(
+        android.widget.TextView btnExtra = null;
+        if (extraBtnText != null && !extraBtnText.isEmpty() && onExtra != null) {
+            btnExtra = BatchImagePicker.makeActionBtn(
+                act, BatchImagePicker.colorSecondaryFill(act), BatchImagePicker.colorTextPrimary(act), true);
+            btnExtra.setText(extraBtnText);
+            android.widget.LinearLayout.LayoutParams exLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, BatchImagePicker.dp(act, 44));
+            exLp.topMargin = BatchImagePicker.dp(act, 8);
+            btnBox.addView(btnExtra, exLp);
+        }
+
+        card.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
+        root.addView(card, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.LinearLayout cancelCard = BatchImagePicker.makeCancelCard(act, null);
+        android.view.View btnCancel = cancelCard.getChildAt(0);
+        android.widget.LinearLayout.LayoutParams cLp = new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = BatchImagePicker.dp(act, 10);
+        root.addView(cancelCard, cLp);
 
         final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
         dialog.setView(root, 0, 0, 0, 0);
         final boolean[] handled = {false};
+
+        if (btnExtra != null) {
+            btnExtra.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override
+                public void onClick(android.view.View v) {
+                    if (handled[0]) return;
+                    handled[0] = true;
+                    dialog.dismiss();
+                    onExtra.run();
+                }
+            });
+        }
 
         btnRaw.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
             public void onClick(android.view.View v) {
                 if (handled[0]) return;
                 handled[0] = true;
-                if (cbRemember.isChecked()) {
+                if (rememberChecked[0]) {
                     UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_RAW);
                 }
                 dialog.dismiss();
@@ -1819,7 +1921,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             public void onClick(android.view.View v) {
                 if (handled[0]) return;
                 handled[0] = true;
-                if (cbRemember.isChecked()) {
+                if (rememberChecked[0]) {
                     UpdatePrompt.setSaveMode(act, UpdatePrompt.SAVE_MODE_COMPRESSED);
                 }
                 dialog.dismiss();
@@ -1882,7 +1984,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 if (v2 != null) {
                     Object mediaObj = XposedHelpers.getObjectField(v2, "media");
                     if (mediaObj != null) {
-                        LivePhotoMuxer.parseMediaJsonUrls(String.valueOf(mediaObj), ordered, true);
+                        LivePhotoMuxer.parseMediaJsonUrls(String.valueOf(mediaObj), ordered, true,
+                            UpdatePrompt.isPreferH265VideoEnabledCached());
                     }
                 }
             } catch (Throwable ignored) {}
@@ -1895,13 +1998,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     try {
                         String m2 = safeStrField(vi, "mediaV2");
                         if (m2 != null && !m2.isEmpty()) {
-                            LivePhotoMuxer.parseMediaJsonUrls(m2, ordered, true);
+                            LivePhotoMuxer.parseMediaJsonUrls(m2, ordered, true,
+                                UpdatePrompt.isPreferH265VideoEnabledCached());
                         }
                     } catch (Throwable ignored) {}
                     try {
                         String vij = safeStrField(vi, "videoInfoJson");
                         if (vij != null && !vij.isEmpty()) {
-                            LivePhotoMuxer.parseMediaJsonUrls(vij, ordered, true);
+                            LivePhotoMuxer.parseMediaJsonUrls(vij, ordered, true,
+                                UpdatePrompt.isPreferH265VideoEnabledCached());
                         }
                     } catch (Throwable ignored) {}
                     try {
@@ -2015,13 +2120,324 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static void startRawCdnVideoDownload(final android.app.Activity act,
-                                                 final String noteId,
-                                                 final List<String> videoUrls,
-                                                 final Runnable fallbackNative) {
+    private static final java.util.concurrent.atomic.AtomicInteger sVideoTempSeq =
+        new java.util.concurrent.atomic.AtomicInteger(1);
+
+    private static boolean hasSaveFixDuplicateVideoByPrefix(android.content.Context ctx,
+                                                            String safeId, long contentLen,
+                                                            byte[] prefix, int prefixLen) {
+        if (ctx == null || safeId == null || safeId.isEmpty()
+                || contentLen <= 0 || prefix == null || prefixLen <= 0) {
+            return false;
+        }
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\' AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\'");
+            String[] selectionArgs = new String[]{
+                String.valueOf(contentLen),
+                "XHS\\_VIDEO\\_%\\_" + escapeLike(safeId) + ".%"
+            };
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
+            if (cursor == null) return false;
+            int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+            int scanned = 0;
+            int rowCount = 0;
+            while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                rowCount++;
+                long id = cursor.getLong(idCol);
+                android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                java.io.InputStream is = null;
+                try {
+                    is = resolver.openInputStream(itemUri);
+                    if (is == null) continue;
+                    scanned++;
+                    if (hasPrefixMatch(is, prefix, prefixLen)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (is != null) {
+                        try { is.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static byte[] sha256File(File f, byte[] buf) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        java.io.FileInputStream fis = null;
+        try {
+            fis = new java.io.FileInputStream(f);
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+            return md.digest();
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static boolean videoStreamMatchesFile(java.io.InputStream is, File targetFile,
+                                                  byte[] targetPrefix, int prefixLen,
+                                                  byte[][] targetHashHolder, byte[] buf,
+                                                  java.security.MessageDigest md) throws Exception {
+        int firstLen = is.read(buf);
+        if (firstLen <= 0) return false;
+        int cmpLen = Math.min(prefixLen, firstLen);
+        for (int i = 0; i < cmpLen; i++) {
+            if (buf[i] != targetPrefix[i]) return false;
+        }
+        md.reset();
+        md.update(buf, 0, firstLen);
+        if (targetHashHolder[0] == null) {
+            targetHashHolder[0] = sha256File(targetFile, new byte[DUP_IO_BUF_SIZE]);
+        }
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            md.update(buf, 0, n);
+        }
+        return java.security.MessageDigest.isEqual(targetHashHolder[0], md.digest());
+    }
+
+    static boolean hasDuplicateVideoInGallery(android.content.Context ctx, File targetFile,
+                                              byte[] precomputedHash) {
+        if (ctx == null || targetFile == null || !targetFile.isFile() || targetFile.length() == 0) {
+            return false;
+        }
+        final long targetSize = targetFile.length();
+        final int wantPrefix = (int) Math.min(DUP_PREFIX_LEN, targetSize);
+        byte[] targetPrefix = new byte[wantPrefix];
+        int prefixLen = 0;
+        java.io.FileInputStream pfis = null;
+        try {
+            pfis = new java.io.FileInputStream(targetFile);
+            while (prefixLen < wantPrefix) {
+                int r = pfis.read(targetPrefix, prefixLen, wantPrefix - prefixLen);
+                if (r <= 0) break;
+                prefixLen += r;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (pfis != null) {
+                try { pfis.close(); } catch (Throwable ignored) {}
+            }
+        }
+        if (prefixLen <= 0) return false;
+        final byte[][] targetHashHolder = new byte[][]{precomputedHash};
+
+        android.database.Cursor cursor = null;
+        try {
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            android.net.Uri collection = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            String[] projection = new String[]{android.provider.MediaStore.MediaColumns._ID};
+            String selection = android.os.Build.VERSION.SDK_INT >= 29
+                ? (android.provider.MediaStore.MediaColumns.SIZE + "=? AND "
+                    + android.provider.MediaStore.MediaColumns.IS_PENDING + "=0")
+                : (android.provider.MediaStore.MediaColumns.SIZE + "=?");
+            String[] selectionArgs = new String[]{String.valueOf(targetSize)};
+            String sortOrder = android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC";
+            cursor = resolver.query(collection, projection, selection, selectionArgs, sortOrder);
+            if (cursor != null) {
+                int idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID);
+                int scanned = 0;
+                int rowCount = 0;
+                byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
+                while (idCol >= 0 && scanned < MAX_DUP_SCAN && rowCount < 100 && cursor.moveToNext()) {
+                    rowCount++;
+                    long id = cursor.getLong(idCol);
+                    android.net.Uri itemUri = android.content.ContentUris.withAppendedId(collection, id);
+                    java.io.InputStream is = null;
+                    try {
+                        is = resolver.openInputStream(itemUri);
+                        if (is == null) continue;
+                        scanned++;
+                        if (videoStreamMatchesFile(is, targetFile, targetPrefix, prefixLen,
+                                targetHashHolder, reusableBuf, reusableMd)) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (is != null) {
+                            try { is.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            try {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DCIM);
+                if (dir != null && dir.isDirectory()) {
+                    File[] files = dir.listFiles();
+                    if (files != null) {
+                        int scanned = 0;
+                        byte[] reusableBuf = new byte[DUP_IO_BUF_SIZE];
+                        java.security.MessageDigest reusableMd = java.security.MessageDigest.getInstance("SHA-256");
+                        for (int i = 0; i < files.length && scanned < MAX_DUP_SCAN; i++) {
+                            File f = files[i];
+                            if (f == null || !f.isFile() || f.length() != targetSize) continue;
+                            scanned++;
+                            java.io.FileInputStream fis = null;
+                            try {
+                                fis = new java.io.FileInputStream(f);
+                                if (videoStreamMatchesFile(fis, targetFile, targetPrefix, prefixLen,
+                                        targetHashHolder, reusableBuf, reusableMd)) {
+                                    return true;
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                if (fis != null) {
+                                    try { fis.close(); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    /** 返回 1=已保存，2=相册已存在相同视频故跳过。 */
+    static int downloadAndSaveRawCdnVideoCheckDup(final android.content.Context appCtx,
+                                                  String idSeed,
+                                                  List<String> videoUrls,
+                                                  BatchSaveProgress.ProgressListener listener,
+                                                  final boolean skipDuplicate,
+                                                  android.net.Uri[] outUri,
+                                                  long[] outSize) throws Exception {
+        long ts = System.currentTimeMillis();
+        int seq = sVideoTempSeq.getAndIncrement();
+        cleanupStaleRawCache(appCtx.getCacheDir());
+        String safeId = (idSeed == null ? "" : P_SAFE_ID.matcher(idSeed).replaceAll("_"));
+        if (safeId.length() > 32) safeId = safeId.substring(0, 32);
+        final String dupSafeId = safeId;
+        File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + "_" + seq + ".mp4");
+        registerActiveTemp(tmpFile);
+        try {
+            byte[][] outSha256 = skipDuplicate ? new byte[1][] : null;
+            LivePhotoMuxer.VideoPrefixDupChecker checker = (skipDuplicate && !dupSafeId.isEmpty())
+                ? new LivePhotoMuxer.VideoPrefixDupChecker() {
+                    @Override
+                    public boolean isFastDuplicate(long contentLen, byte[] prefix, int prefixLen) {
+                        return hasSaveFixDuplicateVideoByPrefix(appCtx, dupSafeId, contentLen, prefix, prefixLen);
+                    }
+                }
+                : null;
+            int dlRes = LivePhotoMuxer.downloadVideoToFileCheckDup(videoUrls, tmpFile, listener, checker, outSha256);
+            if (dlRes == LivePhotoMuxer.VIDEO_DL_DUP_FAST) {
+                XposedBridge.log("[xhs-savefix] raw-cdn video fast-skipped duplicate (4KB): " + dupSafeId);
+                return 2;
+            }
+            if (skipDuplicate && hasDuplicateVideoInGallery(appCtx, tmpFile,
+                    outSha256 != null ? outSha256[0] : null)) {
+                XposedBridge.log("[xhs-savefix] raw-cdn video skipped duplicate: " + dupSafeId
+                    + " (" + tmpFile.length() + "B)");
+                return 2;
+            }
+            String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
+            android.net.Uri savedUri = saveVideoFileToGallery(appCtx, tmpFile, displayName);
+            long size = tmpFile.length();
+            if (outUri != null && outUri.length > 0) outUri[0] = savedUri;
+            if (outSize != null && outSize.length > 0) outSize[0] = size;
+            XposedBridge.log("[xhs-savefix] raw-cdn video saved: " + displayName + " (" + size + "B)");
+            return 1;
+        } finally {
+            unregisterActiveTemp(tmpFile);
+            LivePhotoMuxer.safeDelete(tmpFile);
+        }
+    }
+
+    static BatchImagePicker.ImgItem extractVideoCoverItem(Object noteFeed) {
+        if (noteFeed == null) return null;
+        try {
+            List<BatchImagePicker.ImgItem> imgs = BatchImagePicker.extractImages(noteFeed);
+            if (imgs != null && !imgs.isEmpty()) {
+                int idx = 0;
+                try {
+                    Object ci = XposedHelpers.getObjectField(noteFeed, "coverImageIndex");
+                    if (ci instanceof Integer) idx = ((Integer) ci).intValue();
+                } catch (Throwable ignored) {}
+                if (idx < 0 || idx >= imgs.size()) idx = 0;
+                BatchImagePicker.ImgItem picked = imgs.get(idx);
+                if (picked != null && ((picked.cdnToken != null && !picked.cdnToken.isEmpty())
+                        || (picked.url != null && !picked.url.isEmpty()))) {
+                    return picked;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        String bestUrl = null;
+        try {
+            Object v2 = XposedHelpers.getObjectField(noteFeed, "videoV2");
+            if (v2 != null) {
+                Object im = XposedHelpers.getObjectField(v2, "image");
+                if (im != null) {
+                    for (String fn : new String[]{"firstFrame", "thumbnail", "originGifUrl", "gifUrl"}) {
+                        String u = safeStrField(im, fn);
+                        if (u != null && isAllowedXhsMediaUrl(u)) {
+                            bestUrl = u;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (bestUrl == null) {
+            for (String vf : new String[]{"video", "videoV1"}) {
+                try {
+                    Object vi = XposedHelpers.getObjectField(noteFeed, vf);
+                    if (vi == null) continue;
+                    String u = safeStrField(vi, "firstFrame");
+                    if (u != null && isAllowedXhsMediaUrl(u)) {
+                        bestUrl = u;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (bestUrl == null) return null;
+        String token = extractCdnToken(null, bestUrl);
+        return new BatchImagePicker.ImgItem(1, "", bestUrl, bestUrl,
+            token == null ? "" : token, 0, 0, java.util.Collections.<String>emptyList());
+    }
+
+    static void downloadSingleRawImageItem(final android.app.Activity act,
+                                           final BatchImagePicker.ImgItem item,
+                                           final String progressTitle,
+                                           final String doneLabel) {
+        if (act == null || item == null) return;
         final android.content.Context appCtx = act.getApplicationContext() != null
             ? act.getApplicationContext() : act;
-        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "CDN 视频");
+        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, progressTitle);
         final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
             @Override
             public void onProgress(long downloadedBytes, long totalBytes) {
@@ -2031,31 +2447,85 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                long ts = System.currentTimeMillis();
-                cleanupStaleRawCache(appCtx.getCacheDir());
-                File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + ".mp4");
                 try {
-                    LivePhotoMuxer.downloadVideoToFile(videoUrls, tmpFile, listener);
-                    String safeId = (noteId == null ? "" : P_SAFE_ID.matcher(noteId).replaceAll("_"));
-                    if (safeId.length() > 32) safeId = safeId.substring(0, 32);
-                    String displayName = "XHS_VIDEO_" + ts + (safeId.isEmpty() ? "" : "_" + safeId) + ".mp4";
-                    android.net.Uri savedUri = saveVideoFileToGallery(appCtx, tmpFile, displayName);
-                    prog.setSavedMedia(savedUri, "video/mp4");
-                    long size = tmpFile.length();
-                    XposedBridge.log("[xhs-savefix] raw-cdn video saved: " + displayName + " (" + size + "B)");
-                    String doneMsg = String.format(java.util.Locale.US,
-                        "已保存视频 (%.2f MB)", size / 1048576.0);
-                    prog.finishSingle(true, doneMsg);
+                    android.net.Uri[] outUri = new android.net.Uri[1];
+                    String[] outMime = new String[1];
+                    long[] outSize = new long[1];
+                    String tok = (item.cdnToken != null && !item.cdnToken.isEmpty()) ? item.cdnToken : null;
+                    int res = downloadAndSaveRawCdnCheckDup(
+                        appCtx, tok, item.url, listener,
+                        UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outMime, outSize);
+                    if (res == 2) {
+                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
+                    } else {
+                        if (outUri[0] != null) prog.setSavedMedia(outUri[0], outMime[0]);
+                        String msg = outSize[0] > 0
+                            ? BatchSaveProgress.formatDoneWithFile(outMime[0], outSize[0])
+                            : (doneLabel != null && !doneLabel.isEmpty() ? doneLabel : "下载成功");
+                        prog.finishSingle(true, msg);
+                    }
+                } catch (Throwable err) {
+                    XposedBridge.log("[xhs-savefix] single raw item failed: " + err);
+                    prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
+                }
+            }
+        }, "xhs-savefix-single-raw");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void startRawCdnVideoDownload(final android.app.Activity act,
+                                                 final String noteId,
+                                                 final List<String> videoUrls,
+                                                 final Runnable fallbackNative) {
+        startRawCdnVideoDownload(act, noteId, videoUrls, fallbackNative, "CDN 视频");
+    }
+
+    private static void startRawCdnVideoDownload(final android.app.Activity act,
+                                                 final String noteId,
+                                                 final List<String> videoUrls,
+                                                 final Runnable fallbackNative,
+                                                 final String progressTitle) {
+        final android.content.Context appCtx = act.getApplicationContext() != null
+            ? act.getApplicationContext() : act;
+        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, progressTitle);
+        final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
+            @Override
+            public void onProgress(long downloadedBytes, long totalBytes) {
+                prog.updateBytes(downloadedBytes, totalBytes);
+            }
+        };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.net.Uri[] outUri = new android.net.Uri[1];
+                    long[] outSize = new long[1];
+                    int res = downloadAndSaveRawCdnVideoCheckDup(
+                        appCtx, noteId, videoUrls, listener,
+                        UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outSize);
+                    if (res == 2) {
+                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有视频");
+                    } else {
+                        if (outUri[0] != null) prog.setSavedMedia(outUri[0], "video/mp4");
+                        String doneMsg;
+                        if ("实况视频".equals(progressTitle)) {
+                            doneMsg = outSize[0] > 0
+                                ? String.format(java.util.Locale.US, "下载成功 实况视频 %.2f MB", outSize[0] / 1048576.0)
+                                : "下载成功 实况视频";
+                        } else {
+                            doneMsg = BatchSaveProgress.formatDoneWithFile(".mp4", outSize[0]);
+                        }
+                        prog.finishSingle(true, doneMsg);
+                    }
                 } catch (Throwable err) {
                     XposedBridge.log("[xhs-savefix] raw-cdn video failed (" + err + "), fallback native");
                     if (fallbackNative != null) {
-                        prog.finishFallback("视频直下失败，改用原生保存");
+                        prog.finishFallback("下载失败 改用原生保存");
                         fallbackNative.run();
                     } else {
-                        prog.finishSingle(false, "视频直下失败");
+                        prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
                     }
-                } finally {
-                    LivePhotoMuxer.safeDelete(tmpFile);
                 }
             }
         }, "xhs-savefix-rawvid");
@@ -2066,6 +2536,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static void handleVideoSaveWithMode(final android.app.Activity act,
                                                 final String noteId,
                                                 final List<String> videoUrls,
+                                                final BatchImagePicker.ImgItem coverItem,
                                                 final Runnable invokeNativeVideo) {
         String mode = UpdatePrompt.getSaveMode(act);
         if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(mode) || videoUrls == null || videoUrls.isEmpty()) {
@@ -2094,7 +2565,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     }
                 }
             },
-            null);
+            null,
+            -1L,
+            coverItem != null ? "保存视频封面原图" : null,
+            coverItem != null ? new Runnable() {
+                @Override
+                public void run() {
+                    downloadSingleRawImageItem(act, coverItem, "视频封面", "下载成功 视频封面");
+                }
+            } : null);
     }
 
     private void hookVideoAlbumChoice(final XC_LoadPackage.LoadPackageParam lpparam) {
@@ -2138,10 +2617,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         final List<BatchImagePicker.ImgItem> images = BatchImagePicker.extractImages(noteFeed);
                         final boolean isSlides = isSlidesNote(noteFeed);
                         final String noteId = safeStrField(noteFeed, "id");
+                        UpdatePrompt.isPreferH265VideoEnabled(act);
                         final List<String> videoUrls = extractNoteVideoCdnUrls(noteFeed, noteId);
+                        final BatchImagePicker.ImgItem coverItem = extractVideoCoverItem(noteFeed);
                         XposedBridge.log("[xhs-savefix] " + clsName + "." + methodName + " noteId=" + noteId
                             + " imgs=" + images.size() + " isSlides=" + isSlides
-                            + " vidUrls=" + videoUrls.size());
+                            + " vidUrls=" + videoUrls.size() + " hasCover=" + (coverItem != null));
                         boolean isVideoAlbum = images.size() > 1
                             || (isSlides && (!images.isEmpty() || (noteId != null && !noteId.isEmpty())));
 
@@ -2169,7 +2650,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         final Runnable handleVideoSave = new Runnable() {
                             @Override
                             public void run() {
-                                handleVideoSaveWithMode(act, noteId, videoUrls, invokeNativeVideo);
+                                handleVideoSaveWithMode(act, noteId, videoUrls, coverItem, invokeNativeVideo);
                             }
                         };
 
@@ -2315,9 +2796,11 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     if (lpObj != null) {
                         String mStr = lpObj.optString("media", "");
                         if (mStr != null && !mStr.isEmpty()) {
-                            LivePhotoMuxer.parseMediaJsonUrls(mStr, liveSet);
+                            LivePhotoMuxer.parseMediaJsonUrls(mStr, liveSet, true,
+                                UpdatePrompt.isPreferH265VideoEnabledCached());
                         } else {
-                            LivePhotoMuxer.parseMediaJsonUrls(lpObj.toString(), liveSet);
+                            LivePhotoMuxer.parseMediaJsonUrls(lpObj.toString(), liveSet, true,
+                                UpdatePrompt.isPreferH265VideoEnabledCached());
                         }
                     }
                     String lpu = firstNonEmptyJsonStr(im, "live_photo_url", "livePhotoUrl");
@@ -2325,7 +2808,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         liveSet.add(lpu);
                     }
                     if (im.optJSONObject("stream") != null) {
-                        LivePhotoMuxer.parseMediaJsonUrls(im.toString(), liveSet);
+                        LivePhotoMuxer.parseMediaJsonUrls(im.toString(), liveSet, true,
+                            UpdatePrompt.isPreferH265VideoEnabledCached());
                     }
                 } catch (Throwable ignored) {}
                 out.add(new BatchImagePicker.ImgItem(
@@ -2369,16 +2853,25 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             + "· 保存为视频：按保存模式选择 CDN下载视频 / 原生压缩MP4";
 
         int padH = BatchImagePicker.dp(act, 16);
-        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, false);
+        android.widget.LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
         root.setPadding(padH, 0, padH, BatchImagePicker.navBarInset(act) + BatchImagePicker.dp(act, 14));
+
+        android.widget.LinearLayout card = new android.widget.LinearLayout(act);
+        card.setOrientation(android.widget.LinearLayout.VERTICAL);
+        card.setPadding(BatchImagePicker.dp(act, 16), BatchImagePicker.dp(act, 16),
+            BatchImagePicker.dp(act, 16), BatchImagePicker.dp(act, 16));
+        android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
+        cardBg.setColor(BatchImagePicker.colorSurface(act));
+        cardBg.setCornerRadius(BatchImagePicker.dp(act, 16));
+        card.setBackground(cardBg);
 
         android.widget.TextView titleTv = new android.widget.TextView(act);
         titleTv.setText(titleText);
         titleTv.setTextSize(16.5f);
         titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
         titleTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
-        titleTv.setPadding(0, BatchImagePicker.dp(act, 8), 0, BatchImagePicker.dp(act, 6));
-        root.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
+        titleTv.setPadding(0, 0, 0, BatchImagePicker.dp(act, 6));
+        card.addView(titleTv, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -2387,7 +2880,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         desc.setTextSize(13f);
         desc.setTextColor(BatchImagePicker.colorTextSecondary(act));
         desc.setLineSpacing(BatchImagePicker.dp(act, 3), 1f);
-        root.addView(desc, new android.widget.LinearLayout.LayoutParams(
+        card.addView(desc, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -2416,13 +2909,20 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        android.widget.TextView btnCancel = BatchImagePicker.makeCancelBtn(act);
-        btnBox.addView(btnCancel, new android.widget.LinearLayout.LayoutParams(
+        card.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(btnBox, new android.widget.LinearLayout.LayoutParams(
+        root.addView(card, new android.widget.LinearLayout.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.LinearLayout cancelCard = BatchImagePicker.makeCancelCard(act, null);
+        android.view.View btnCancel = cancelCard.getChildAt(0);
+        android.widget.LinearLayout.LayoutParams cLp = new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = BatchImagePicker.dp(act, 10);
+        root.addView(cancelCard, cLp);
 
         final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act).create();
         dialog.setView(root, 0, 0, 0, 0);
@@ -2537,8 +3037,14 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                 new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(final MethodHookParam param) {
-                            if (Boolean.TRUE.equals(BYPASS_RAW_CDN.get())) return;
                             final Object[] args = param.args;
+                            if (args != null && args.length >= 6 && args[0] instanceof android.app.Activity) {
+                                android.app.Activity wmAct = (android.app.Activity) args[0];
+                                if (UpdatePrompt.isRemoveWatermarkEnabled(wmAct) && Boolean.FALSE.equals(args[5])) {
+                                    args[5] = Boolean.TRUE;
+                                }
+                            }
+                            if (Boolean.TRUE.equals(BYPASS_RAW_CDN.get())) return;
                             if (args == null || args.length < 11) return;
                             if (!(args[0] instanceof android.app.Activity)) return;
                             final android.app.Activity act = (android.app.Activity) args[0];
@@ -2869,6 +3375,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         param.args[0] = Boolean.FALSE;
                     }
                 });
+            try {
+                XposedHelpers.findAndHookMethod(clsName, cl, "setProgressingTitle", String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0
+                                    && param.args[0] instanceof String
+                                    && !((String) param.args[0]).isEmpty()) {
+                                NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
+                                synchronized (m) {
+                                    m.finished = false;
+                                }
+                            }
+                        }
+                    });
+            } catch (Throwable ignored) {}
             XposedHelpers.findAndHookMethod(clsName, cl, "reset",
                 new XC_MethodHook() {
                     @Override
@@ -2923,8 +3445,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         synchronized (m) {
                             m.lastProgress = pct;
                             if (isSuppressingNativeSaveUi() || m.finished) return;
-                            String title = readCachedStrField(param.thisObject, titleVField, titleVName);
-                            if (title == null || title.isEmpty()) title = "正在保存";
+                            String title = "正在下载";
                             if (m.session != null && m.session.finished.get()) {
                                 m.finished = true;
                                 return;
@@ -2954,8 +3475,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         synchronized (m) {
                             m.lastProgress = pct;
                             if (isSuppressingNativeSaveUi() || m.finished) return;
-                            String title = readCachedStrField(param.thisObject, titleVField, titleVName);
-                            if (title == null || title.isEmpty()) title = "正在保存";
+                            String title = "正在下载";
                             if (m.session != null && m.session.finished.get()) {
                                 m.finished = true;
                                 return;
@@ -2990,8 +3510,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     m.session = null;
                                     return;
                                 }
-                                String title = readCachedStrField(param.thisObject, titleWField, titleWName);
-                                if (title == null || title.isEmpty()) title = "保存成功";
+                                String title = "下载成功";
                                 if (m.session != null && !m.session.finished.get()) {
                                     m.session.finishSingle(true, title);
                                     m.session = null;
@@ -3011,16 +3530,19 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                             param.setResult(null);
                             NativeSnackbarMirror m = getSnackbarMirror(param.thisObject);
                             synchronized (m) {
+                                // 单图/实况保存完成后，宿主会先调用 d() 置为完成态，再调用 b() 挂载显示；
+                                // 若已 finished，不能覆盖为无终止信号的「正在保存…」转圈。
+                                if (m.finished) {
+                                    return;
+                                }
                                 if (m.session != null && !m.session.finished.get()) {
                                     m.session.cancelSilent();
                                 }
                                 m.session = null;
-                                m.finished = false;
                                 m.lastProgress = 0;
                                 if (isSuppressingNativeSaveUi()) return;
-                                String title = readCachedStrField(param.thisObject, titleVField, titleVName);
                                 m.session = BatchSaveProgress.startNative(
-                                    extractActivityFromSnackbar(param.thisObject), title);
+                                    extractActivityFromSnackbar(param.thisObject), "正在下载…");
                             }
                         }
                     });
@@ -3076,7 +3598,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         if (param.args != null && param.args.length > 0 && param.args[0] instanceof CharSequence) {
                             String rawMsg = param.args[0].toString().trim();
                             String msg = P_TRAIL_PUNCT.matcher(rawMsg).replaceFirst("");
-                            boolean isOk = "保存成功".equals(msg) || "图片保存成功".equals(msg) || "视频保存成功".equals(msg);
+                            boolean isOk = "保存成功".equals(msg) || "图片保存成功".equals(msg)
+                                    || "视频保存成功".equals(msg) || "已保存到相册".equals(msg)
+                                    || "图片已保存到相册".equals(msg) || "视频已保存到相册".equals(msg)
+                                    || "实况照片已保存".equals(msg);
                             boolean isErr = "保存失败".equals(msg) || "图片保存失败".equals(msg)
                                     || "视频保存失败".equals(msg) || "下载失败".equals(msg);
                             if (isOk || isErr) {
@@ -3089,7 +3614,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 boolean shown = BatchSaveProgress.showTransient(
-                                    curAct, isOk, isOk ? msg : (msg + "\n请检查网络或权限后重试"));
+                                    curAct, isOk, isOk ? "下载成功" : "下载失败\n请检查网络或权限后重试");
                                 if (shown) {
                                     param.setResult(null);
                                 }
@@ -3208,6 +3733,113 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
 
                         final String imgFileId = safeStrField(iVar, "a");
                         final String imgUrl = safeStrField(iVar, "c");
+                        final String liveMode = UpdatePrompt.getLivePhotoMode(act);
+
+                        if (UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)) {
+                            param.setResult(null);
+                            startRawCdnVideoDownload(act, liveFileId,
+                                java.util.Collections.singletonList(liveVideoUrl), null, "实况视频");
+                            return;
+                        }
+                        if (UpdatePrompt.LIVE_MODE_IMAGE.equals(liveMode)) {
+                            param.setResult(null);
+                            final String tok = extractCdnToken(imgFileId, imgUrl);
+                            final BatchImagePicker.ImgItem coverItem = new BatchImagePicker.ImgItem(
+                                1, imgFileId == null ? "" : imgFileId,
+                                imgUrl == null ? "" : imgUrl,
+                                imgUrl == null ? "" : imgUrl,
+                                tok == null ? "" : tok, 0, 0,
+                                java.util.Collections.<String>emptyList());
+                            final String saveMode = UpdatePrompt.getSaveMode(act);
+                            if (UpdatePrompt.SAVE_MODE_RAW.equals(saveMode)) {
+                                downloadSingleRawImageItem(act, coverItem, "实况静态原图", "下载成功 静态原图");
+                            } else if (UpdatePrompt.SAVE_MODE_COMPRESSED.equals(saveMode)) {
+                                BatchImagePicker.downloadBatchNative(act, cl,
+                                    java.util.Collections.singletonList(coverItem));
+                            } else {
+                                act.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        showClarityChoiceDialog(
+                                            act,
+                                            "选择实况静态图保存方式",
+                                            "当前实况导出格式为「仅存静态原图」：\nCDN下载原图：原始分辨率无压缩\n原生压缩JPG：小红书自带保存流程",
+                                            new AskConsumer() {
+                                                @Override
+                                                public void accept(boolean useRaw) {
+                                                    if (useRaw) {
+                                                        downloadSingleRawImageItem(act, coverItem, "实况静态原图", "下载成功 静态原图");
+                                                    } else {
+                                                        BatchImagePicker.downloadBatchNative(act, cl,
+                                                            java.util.Collections.singletonList(coverItem));
+                                                    }
+                                                }
+                                            },
+                                            null);
+                                    }
+                                });
+                            }
+                            return;
+                        }
+                        if (UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)) {
+                            param.setResult(null);
+                            final android.content.Context appCtx = act.getApplicationContext() != null
+                                ? act.getApplicationContext() : act;
+                            final String tok = extractCdnToken(imgFileId, imgUrl);
+                            final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "实况图+视频");
+                            final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
+                                @Override
+                                public void onProgress(long downloadedBytes, long totalBytes) {
+                                    prog.updateBytes(downloadedBytes, totalBytes);
+                                }
+                            };
+                            Thread t = new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    boolean skipDup = UpdatePrompt.isSkipDuplicateEnabled(appCtx);
+                                    int imgRes = 0;
+                                    int vidRes = 0;
+                                    android.net.Uri[] outUri = new android.net.Uri[1];
+                                    String[] outMime = new String[1];
+                                    try {
+                                        imgRes = downloadAndSaveRawCdnCheckDup(
+                                            appCtx, tok, imgUrl, listener, skipDup, outUri, outMime);
+                                    } catch (Throwable e) {
+                                        XposedBridge.log("[xhs-savefix] live both img err: " + e);
+                                    }
+                                    try {
+                                        android.net.Uri[] vidUri = new android.net.Uri[1];
+                                        long[] vidSize = new long[1];
+                                        vidRes = downloadAndSaveRawCdnVideoCheckDup(
+                                            appCtx, liveFileId,
+                                            java.util.Collections.singletonList(liveVideoUrl),
+                                            listener, skipDup, vidUri, vidSize);
+                                        if (outUri[0] == null && vidUri[0] != null) {
+                                            outUri[0] = vidUri[0];
+                                            outMime[0] = "video/mp4";
+                                        }
+                                    } catch (Throwable e) {
+                                        XposedBridge.log("[xhs-savefix] live both vid err: " + e);
+                                    }
+                                    if (outUri[0] != null) prog.setSavedMedia(outUri[0], outMime[0]);
+                                    if (imgRes == 2 && vidRes == 2) {
+                                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片和视频");
+                                    } else if (imgRes > 0 && vidRes > 0) {
+                                        prog.finishSingle(true, "下载成功 原图 + 视频");
+                                    } else if (imgRes > 0) {
+                                        prog.finishSingle(true, "下载成功 原图（视频失败）");
+                                    } else if (vidRes > 0) {
+                                        prog.finishSingle(true, "下载成功 视频（原图失败）");
+                                    } else {
+                                        prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
+                                    }
+                                }
+                            }, "xhs-savefix-live-both");
+                            t.setDaemon(true);
+                            t.start();
+                            return;
+                        }
+
                         final String mode = UpdatePrompt.getSaveMode(act);
 
                         if (UpdatePrompt.SAVE_MODE_ASK.equals(mode)) {
@@ -3220,10 +3852,22 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                 @Override
                                 public void run() {
                                     try {
+                                        final String tok = extractCdnToken(imgFileId, imgUrl);
+                                        final BatchImagePicker.ImgItem coverItem =
+                                            ((imgUrl != null && !imgUrl.isEmpty()) || (tok != null && !tok.isEmpty()))
+                                                ? new BatchImagePicker.ImgItem(
+                                                    1, imgFileId == null ? "" : imgFileId,
+                                                    imgUrl == null ? "" : imgUrl,
+                                                    imgUrl == null ? "" : imgUrl,
+                                                    tok == null ? "" : tok, 0, 0,
+                                                    java.util.Collections.<String>emptyList())
+                                                : null;
                                         showClarityChoiceDialog(
                                             act,
                                             "选择实况照片保存方式",
                                             "CDN下载原图：无压缩封面原图 + 无水印实况视频\n原生压缩JPG：小红书自带压缩封面保存流程",
+                                            "CDN下载原图",
+                                            "原生压缩JPG",
                                             new AskConsumer() {
                                                 @Override
                                                 public void accept(boolean useRaw) {
@@ -3249,7 +3893,15 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                     }
                                                 }
                                             },
-                                            null);
+                                            null,
+                                            -1L,
+                                            coverItem != null ? "仅存静态原图" : null,
+                                            coverItem != null ? new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    downloadSingleRawImageItem(act, coverItem, "实况静态原图", "下载成功 静态原图");
+                                                }
+                                            } : null);
                                     } catch (Throwable e) {
                                         XposedBridge.log("[xhs-savefix] live-photo ask dialog err: " + e);
                                     }
@@ -3558,11 +4210,30 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                              BatchSaveProgress.ProgressListener listener,
                                              boolean skipDuplicate,
                                              android.net.Uri[] outUri, String[] outMime) throws Exception {
-        String safeId = makeSafeTokenId(token);
+        return downloadAndSaveRawCdnCheckDup(ctx, token, null, listener, skipDuplicate, outUri, outMime);
+    }
+
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             String fallbackDirectUrl,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate,
+                                             android.net.Uri[] outUri, String[] outMime) throws Exception {
+        return downloadAndSaveRawCdnCheckDup(ctx, token, fallbackDirectUrl, listener,
+            skipDuplicate, outUri, outMime, null);
+    }
+
+    static int downloadAndSaveRawCdnCheckDup(android.content.Context ctx, String token,
+                                             String fallbackDirectUrl,
+                                             BatchSaveProgress.ProgressListener listener,
+                                             boolean skipDuplicate,
+                                             android.net.Uri[] outUri, String[] outMime,
+                                             long[] outSize) throws Exception {
+        String idSeed = (token != null && !token.isEmpty()) ? token : fallbackDirectUrl;
+        String safeId = makeSafeTokenId(idSeed);
         byte[][] outBytes = new byte[1][];
         String[] outMeta = new String[2];
         byte[][] outSha256 = skipDuplicate ? new byte[1][] : null;
-        downloadRawCdnImage(token, outBytes, outMeta, listener,
+        downloadRawCdnImage(token, fallbackDirectUrl, outBytes, outMeta, listener,
             skipDuplicate ? ctx : null, skipDuplicate ? safeId : null, outSha256);
         String contentType = outMeta[0];
         String usedUrl = outMeta[1];
@@ -3584,6 +4255,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         android.net.Uri savedUri = saveBytesToGallery(ctx, bytes, displayName, mime);
         if (outUri != null && outUri.length > 0) outUri[0] = savedUri;
         if (outMime != null && outMime.length > 0) outMime[0] = mime;
+        if (outSize != null && outSize.length > 0) outSize[0] = bytes.length;
         XposedBridge.log("[xhs-savefix] batch raw-cdn saved: " + displayName
             + " (" + mime + ", " + bytes.length + "B) from " + usedUrl);
         return 1;
@@ -3633,14 +4305,66 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         downloadRawCdnImage(token, outBytes, outMeta, listener, null, null, null);
     }
 
+    private static boolean isAllowedXhsMediaUrl(String url) {
+        if (url == null) return false;
+        String s = url.trim();
+        if (!s.startsWith("http://") && !s.startsWith("https://")) return false;
+        String host = uriHost(s);
+        if (host == null || host.isEmpty()) return false;
+        String h = host.toLowerCase(java.util.Locale.US);
+        return h.equals("xhscdn.com") || h.endsWith(".xhscdn.com")
+            || h.equals("xiaohongshu.com") || h.endsWith(".xiaohongshu.com");
+    }
+
+    private static String stripCdnResizeSuffix(String url) {
+        if (url == null) return null;
+        String s = url.trim();
+        int iv = s.indexOf("?imageView2/");
+        if (iv > 0) {
+            s = s.substring(0, iv);
+        } else {
+            int iv2 = s.indexOf("&imageView2/");
+            if (iv2 > 0) s = s.substring(0, iv2);
+        }
+        int scheme = s.indexOf("://");
+        int pathStart = scheme >= 0 ? s.indexOf('/', scheme + 3) : -1;
+        int q = s.indexOf('?');
+        int end = q >= 0 ? q : s.length();
+        int ex = s.indexOf('!', pathStart >= 0 ? pathStart : 0);
+        if (ex > 0 && ex < end) {
+            s = s.substring(0, ex) + (q >= 0 ? s.substring(q) : "");
+        }
+        return s;
+    }
+
     static void downloadRawCdnImage(String token, byte[][] outBytes, String[] outMeta,
                                     BatchSaveProgress.ProgressListener listener,
                                     android.content.Context dupCtx, String safeIdForDup,
                                     byte[][] outSha256) throws Exception {
-        String[] candidates = {
-            "https://sns-img-bd.xhscdn.com/" + token,
-            "https://ci.xiaohongshu.com/" + token,
-        };
+        downloadRawCdnImage(token, null, outBytes, outMeta, listener, dupCtx, safeIdForDup, outSha256);
+    }
+
+    static void downloadRawCdnImage(String token, String fallbackDirectUrl,
+                                    byte[][] outBytes, String[] outMeta,
+                                    BatchSaveProgress.ProgressListener listener,
+                                    android.content.Context dupCtx, String safeIdForDup,
+                                    byte[][] outSha256) throws Exception {
+        java.util.Set<String> candSet = new java.util.LinkedHashSet<>();
+        if (token != null && !token.isEmpty()) {
+            candSet.add("https://sns-img-bd.xhscdn.com/" + token);
+            candSet.add("https://ci.xiaohongshu.com/" + token);
+        }
+        if (fallbackDirectUrl != null && isAllowedXhsMediaUrl(fallbackDirectUrl)) {
+            String stripped = stripCdnResizeSuffix(fallbackDirectUrl);
+            if (stripped != null && isAllowedXhsMediaUrl(stripped)) {
+                candSet.add(stripped);
+            }
+            candSet.add(fallbackDirectUrl.trim());
+        }
+        if (candSet.isEmpty()) {
+            throw new java.io.IOException("no valid CDN image URL");
+        }
+        String[] candidates = candSet.toArray(new String[0]);
         Exception lastErr = null;
         for (String urlStr : candidates) {
             java.net.HttpURLConnection conn = null;
@@ -4097,7 +4821,8 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                         if (bean == null) continue;
                                         String lfid = safeStrField(bean, "livePhotoVideoFileId");
                                         if (lfid == null || lfid.isEmpty() || sLiveVideoUrlByFileId.containsKey(lfid)) continue;
-                                        List<String> lurls = LivePhotoMuxer.extractLiveVideoUrls(bean);
+                                        List<String> lurls = LivePhotoMuxer.extractLiveVideoUrls(
+                                            bean, true, UpdatePrompt.isPreferH265VideoEnabledCached());
                                         if (!lurls.isEmpty()) {
                                             cacheLiveVideoUrl(lfid, lurls.get(0));
                                         }
@@ -4124,8 +4849,16 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             Object d = param.thisObject;
-                            if (!(d instanceof android.app.Dialog) || (d instanceof android.app.AlertDialog)) return;
+                            if (!(d instanceof android.app.Dialog)
+                                    || (d instanceof android.app.AlertDialog)
+                                    || (d instanceof android.app.ProgressDialog)) return;
                             sLastPanelDialog = new java.lang.ref.WeakReference<>((android.app.Dialog) d);
+                            CommentPanelMedia pendingCmt = peekPendingCommentShareMedia();
+                            if (pendingCmt != null) {
+                                tryInjectCommentMediaSaveAction((android.app.Dialog) d, cl, pendingCmt);
+                            } else if (d.getClass().getName().endsWith("NoteCommentOperatePanelDialog")) {
+                                tryInjectCommentMediaSaveAction((android.app.Dialog) d, cl, null);
+                            }
                         } catch (Throwable ignored) {}
                     }
                 });
@@ -5823,5 +6556,690 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     else b.append(c);
             }
         }
+    }
+
+    // ---------- 1.11 评论区图片 / 动图 / 表情包无水印原图保存（零混淆类名） ----------
+
+    private static final int TAG_COMMENT_SAVE_INJECTED = 0x58534620;
+
+    private static final class CommentPanelMedia {
+        final List<BatchImagePicker.ImgItem> items;
+        final boolean hasSticker;
+
+        CommentPanelMedia(List<BatchImagePicker.ImgItem> items, boolean hasSticker) {
+            this.items = items;
+            this.hasSticker = hasSticker;
+        }
+    }
+
+    private static final java.util.WeakHashMap<android.app.Dialog, CommentPanelMedia> sCommentDialogMedia =
+        new java.util.WeakHashMap<>();
+    private static final java.util.WeakHashMap<android.view.View, CommentPanelMedia> sCommentViewMedia =
+        new java.util.WeakHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicBoolean sCommentPanelBuilderHooked =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean sShareProxyImplHooked =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final Object sPendingCommentLock = new Object();
+    private static CommentPanelMedia sPendingCommentShareMedia = null;
+    private static long sPendingCommentShareTs = 0L;
+
+    private static void recordPendingCommentMediaFromArgs(String src, Object[] args) {
+        if (args == null) return;
+        synchronized (sPendingCommentLock) {
+            if (sPendingCommentShareMedia != null
+                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 150L) {
+                return;
+            }
+        }
+        Object cmtInfo = null;
+        for (int ai = 0; ai < args.length && cmtInfo == null; ai++) {
+            cmtInfo = findCommentInfoByBfs(args[ai]);
+        }
+        if (cmtInfo == null) {
+            XposedBridge.log("[xhs-savefix] " + src + ": CommentCommentInfo not found in args");
+            return;
+        }
+        CommentPanelMedia media = extractCommentMedia(cmtInfo);
+        if (media == null || media.items.isEmpty()) {
+            return;
+        }
+        synchronized (sPendingCommentLock) {
+            sPendingCommentShareMedia = media;
+            sPendingCommentShareTs = android.os.SystemClock.uptimeMillis();
+        }
+        XposedBridge.log("[xhs-savefix] " + src + ": captured comment media items="
+            + media.items.size() + " sticker=" + media.hasSticker);
+    }
+
+    private static CommentPanelMedia peekPendingCommentShareMedia() {
+        synchronized (sPendingCommentLock) {
+            if (sPendingCommentShareMedia != null
+                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 2000L) {
+                return sPendingCommentShareMedia;
+            }
+            sPendingCommentShareMedia = null;
+            sPendingCommentShareTs = 0L;
+            return null;
+        }
+    }
+
+    private static boolean consumePendingCommentShareMedia(CommentPanelMedia expected) {
+        synchronized (sPendingCommentLock) {
+            if (expected != null && sPendingCommentShareMedia == expected
+                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 2000L) {
+                sPendingCommentShareMedia = null;
+                sPendingCommentShareTs = 0L;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static boolean hookCommentPanelBuilderClass(Class<?> cls) {
+        if (cls == null) return false;
+        java.lang.reflect.Method target = null;
+        try {
+            java.lang.reflect.Method[] ms = cls.getDeclaredMethods();
+            for (int i = 0; i < ms.length; i++) {
+                java.lang.reflect.Method m = ms[i];
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (!android.view.View.class.isAssignableFrom(m.getReturnType())) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length != 1 || !pts[0].isInterface()) continue;
+                try {
+                    java.lang.reflect.Method gc = pts[0].getMethod("getContext");
+                    if (android.content.Context.class.isAssignableFrom(gc.getReturnType())) {
+                        target = m;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (target == null) return false;
+        if (!sCommentPanelBuilderHooked.compareAndSet(false, true)) return true;
+        try {
+            XposedBridge.hookMethod(target, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object res = param.getResult();
+                        if (!(res instanceof android.view.View)) return;
+                        Object cmtInfo = findCommentInfoByBfs(param.thisObject);
+                        if (cmtInfo == null) return;
+                        CommentPanelMedia media = extractCommentMedia(cmtInfo);
+                        if (media != null && !media.items.isEmpty()) {
+                            synchronized (sCommentViewMedia) {
+                                sCommentViewMedia.put((android.view.View) res, media);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log("[xhs-savefix] hooked comment panel builder: "
+                + cls.getName() + "." + target.getName());
+            return true;
+        } catch (Throwable t) {
+            sCommentPanelBuilderHooked.set(false);
+            XposedBridge.log("[xhs-savefix] hook comment panel builder failed: " + t);
+            return false;
+        }
+    }
+
+    private static void hookCommentPanelBinding(final ClassLoader cl, final String clsName, final boolean isNewBinding) {
+        try {
+            Class<?> bCls = cl.loadClass(clsName);
+            java.lang.reflect.Constructor<?>[] ctors = bCls.getDeclaredConstructors();
+            for (int i = 0; i < ctors.length; i++) {
+                XposedBridge.hookMethod(ctors[i], new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < (isNewBinding ? 2 : 1)) return;
+                            if (!(param.args[0] instanceof android.view.View)) return;
+                            android.view.View rootView = (android.view.View) param.args[0];
+                            Object contObj = isNewBinding ? param.args[1] : param.args[0];
+                            if (!(contObj instanceof android.widget.LinearLayout)) return;
+                            android.widget.LinearLayout container = (android.widget.LinearLayout) contObj;
+                            if (!sCommentPanelBuilderHooked.get()) {
+                                StackTraceElement[] st = Thread.currentThread().getStackTrace();
+                                for (int si = 0; si < st.length; si++) {
+                                    String cn = st[si].getClassName();
+                                    if (cn == null || cn.startsWith("java.") || cn.startsWith("dalvik.")
+                                            || cn.startsWith("android.") || cn.startsWith("de.robv.")
+                                            || cn.startsWith("com.chekayo.") || cn.startsWith("com.xingin.robust.")
+                                            || cn.startsWith("com.xingin.matrix.comment.databinding.")) {
+                                        continue;
+                                    }
+                                    try {
+                                        if (hookCommentPanelBuilderClass(cl.loadClass(cn))) {
+                                            break;
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                            scheduleInjectCommentCardOnView(rootView, container, cl);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            XposedBridge.log("[xhs-savefix] hooked " + clsName + " ctors=" + ctors.length);
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook " + clsName + " skipped: " + t);
+        }
+    }
+
+    private void hookCommentMediaSave(final XC_LoadPackage.LoadPackageParam lpparam) {
+        final ClassLoader cl = lpparam.classLoader;
+        try {
+            Class<?> dlgCls = cl.loadClass(
+                "com.xingin.comment.dialog.operate.note.base.panel.NoteCommentOperatePanelDialog");
+            java.lang.reflect.Constructor<?>[] ctors = dlgCls.getDeclaredConstructors();
+            for (int i = 0; i < ctors.length; i++) {
+                XposedBridge.hookMethod(ctors[i], new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof android.app.Dialog)) return;
+                            android.app.Dialog dlg = (android.app.Dialog) param.thisObject;
+                            Object cmtInfo = null;
+                            if (param.args != null) {
+                                for (int ai = 0; ai < param.args.length && cmtInfo == null; ai++) {
+                                    cmtInfo = findCommentInfoByBfs(param.args[ai]);
+                                }
+                            }
+                            if (cmtInfo != null) {
+                                CommentPanelMedia media = extractCommentMedia(cmtInfo);
+                                if (media != null && !media.items.isEmpty()) {
+                                    synchronized (sCommentDialogMedia) {
+                                        sCommentDialogMedia.put(dlg, media);
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            XposedBridge.log("[xhs-savefix] hooked NoteCommentOperatePanelDialog ctors=" + ctors.length
+                + " (comment media save)");
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook NoteCommentOperatePanelDialog failed (non-fatal): " + t);
+        }
+        try {
+            hookCommentPanelBuilderClass(cl.loadClass("y95.f"));
+        } catch (Throwable ignored) {}
+        hookCommentPanelBinding(cl,
+            "com.xingin.matrix.comment.databinding.CommentOperateDialogComponentNotePanelLayoutBinding", false);
+        hookCommentPanelBinding(cl,
+            "com.xingin.matrix.comment.databinding.CommentOperateDialogComponentNotePanelLayoutNewBinding", true);
+        try {
+            final Class<?> shareProxyCls = cl.loadClass("android.xingin.com.spi.share.IShareProxy");
+            final Class<?> shareHelperCls = cl.loadClass("android.xingin.com.spi.share.IShareProxy$a");
+            final Class<?> noteItemCls = cl.loadClass("com.xingin.entities.NoteItemBean");
+            java.lang.reflect.Method[] ms = shareHelperCls.getDeclaredMethods();
+            int hookedShare = 0;
+            for (int i = 0; i < ms.length; i++) {
+                java.lang.reflect.Method m = ms[i];
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length < 8 || pts[0] != shareProxyCls
+                        || pts[1] != android.app.Activity.class || pts[2] != noteItemCls) {
+                    continue;
+                }
+                if (pts[3].isEnum() || pts[3] == String.class || pts[3].isPrimitive()) {
+                    continue;
+                }
+                boolean hasView = false;
+                boolean hasMap = false;
+                for (int pi = 0; pi < pts.length; pi++) {
+                    if (pts[pi] == android.view.View.class) hasView = true;
+                    if (java.util.Map.class.isAssignableFrom(pts[pi])) hasMap = true;
+                }
+                if (!hasView || hasMap) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && param.args[0] != null
+                                    && sShareProxyImplHooked.compareAndSet(false, true)) {
+                                Class<?> implCls = param.args[0].getClass();
+                                XC_MethodHook implHook = new XC_MethodHook() {
+                                    @Override
+                                    protected void beforeHookedMethod(MethodHookParam p2) {
+                                        try {
+                                            recordPendingCommentMediaFromArgs("IShareProxy.impl", p2.args);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                };
+                                XposedBridge.hookAllMethods(implCls, "noteCommentShare", implHook);
+                                XposedBridge.hookAllMethods(implCls, "noteCommentImageShare", implHook);
+                                XposedBridge.log("[xhs-savefix] hooked IShareProxy impl: " + implCls.getName());
+                            }
+                            recordPendingCommentMediaFromArgs("IShareProxy$a", param.args);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                hookedShare++;
+            }
+            XposedBridge.log("[xhs-savefix] hooked IShareProxy$a comment share methods=" + hookedShare);
+        } catch (Throwable t) {
+            XposedBridge.log("[xhs-savefix] hook IShareProxy$a failed (non-fatal): " + t);
+        }
+    }
+
+    private static Object findCommentInfoByBfs(Object root) {
+        if (root == null) return null;
+        java.util.ArrayDeque<Object> queue = new java.util.ArrayDeque<>();
+        java.util.ArrayDeque<Integer> depths = new java.util.ArrayDeque<>();
+        java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
+        queue.add(root);
+        depths.add(Integer.valueOf(0));
+        seen.put(root, Boolean.TRUE);
+        int visited = 0;
+        while (!queue.isEmpty() && visited < 200) {
+            Object cur = queue.poll();
+            int d = depths.poll().intValue();
+            if (cur == null) continue;
+            visited++;
+            String cn = cur.getClass().getName();
+            if ("com.xingin.entities.CommentCommentInfo".equals(cn)) {
+                return cur;
+            }
+            if (d >= 6) continue;
+            if (cur instanceof Class || cur instanceof String || cur instanceof Number || cur instanceof Boolean
+                    || cur instanceof Character || cur instanceof android.view.View
+                    || cur instanceof android.content.Context || cur instanceof java.lang.ref.Reference) {
+                continue;
+            }
+            if (cn.startsWith("java.") || cn.startsWith("android.") || cn.startsWith("androidx.")
+                    || cn.startsWith("kotlin.jvm.internal.Reflection")
+                    || cn.startsWith("kotlin.reflect.")) {
+                continue;
+            }
+            Class<?> cls = cur.getClass();
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                java.lang.reflect.Field[] fs;
+                try {
+                    fs = c.getDeclaredFields();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (int i = 0; i < fs.length; i++) {
+                    java.lang.reflect.Field f = fs[i];
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getType().isPrimitive()) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(cur);
+                        if (v != null && !seen.containsKey(v)) {
+                            seen.put(v, Boolean.TRUE);
+                            queue.add(v);
+                            depths.add(Integer.valueOf(d + 1));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static CommentPanelMedia extractCommentMedia(Object commentInfo) {
+        if (commentInfo == null) return null;
+        Object picsObj = null;
+        try {
+            picsObj = XposedHelpers.getObjectField(commentInfo, "pictures");
+        } catch (Throwable ignored) {}
+        if (!(picsObj instanceof List)) return null;
+        List<?> pics = (List<?>) picsObj;
+        if (pics.isEmpty()) return null;
+
+        List<BatchImagePicker.ImgItem> out = new java.util.ArrayList<>();
+        boolean hasSticker = false;
+        int idx = 1;
+        for (int i = 0; i < pics.size(); i++) {
+            Object p = pics.get(i);
+            if (p == null) continue;
+            boolean isSticker = false;
+            String bestUrl = null;
+            String fid = null;
+
+            String animUrl = safeStrField(p, "animatedUrl");
+            String animFid = safeStrField(p, "animatedFileId");
+            if (animUrl != null && isAllowedXhsMediaUrl(animUrl)) {
+                bestUrl = animUrl;
+                fid = animFid;
+                isSticker = true;
+            }
+
+            Object meme = null;
+            try { meme = XposedHelpers.getObjectField(p, "memeInfo"); } catch (Throwable ignored) {}
+            if (meme != null) {
+                isSticker = true;
+                if (bestUrl == null) {
+                    String mu = safeStrField(meme, "imageUrl");
+                    if (mu != null && isAllowedXhsMediaUrl(mu)) {
+                        bestUrl = mu;
+                        fid = null;
+                    }
+                }
+            }
+
+            Object sticker = null;
+            try { sticker = XposedHelpers.getObjectField(p, "stickerInfo"); } catch (Throwable ignored) {}
+            if (sticker != null) {
+                isSticker = true;
+                if (bestUrl == null) {
+                    String su = safeStrField(sticker, "backgroundUrl");
+                    if (su != null && isAllowedXhsMediaUrl(su)) {
+                        bestUrl = su;
+                    }
+                }
+            }
+
+            if (bestUrl == null) {
+                String origUrl = safeStrField(p, "originalPicUrl");
+                String picUrl = safeStrField(p, "picUrl");
+                String pFid = safeStrField(p, "fileId");
+                if (origUrl != null && isAllowedXhsMediaUrl(origUrl)) {
+                    bestUrl = origUrl;
+                    fid = pFid;
+                } else if (picUrl != null && isAllowedXhsMediaUrl(picUrl)) {
+                    bestUrl = picUrl;
+                    fid = pFid;
+                } else if (pFid != null && !pFid.trim().isEmpty()) {
+                    fid = pFid.trim();
+                }
+            }
+
+            String token = extractCdnToken(fid, bestUrl);
+            if ((bestUrl == null || bestUrl.isEmpty()) && (token == null || token.isEmpty())) {
+                continue;
+            }
+            if (bestUrl == null || bestUrl.isEmpty()) {
+                bestUrl = "https://sns-img-bd.xhscdn.com/" + token;
+            }
+            int w = 0;
+            int h = 0;
+            try { w = ((Integer) XposedHelpers.getObjectField(p, "width")).intValue(); } catch (Throwable ignored) {}
+            try { h = ((Integer) XposedHelpers.getObjectField(p, "height")).intValue(); } catch (Throwable ignored) {}
+            if (isSticker) hasSticker = true;
+            out.add(new BatchImagePicker.ImgItem(
+                idx++, fid == null ? "" : fid, bestUrl, bestUrl,
+                token == null ? "" : token, w, h,
+                java.util.Collections.<String>emptyList()));
+        }
+        return out.isEmpty() ? null : new CommentPanelMedia(out, hasSticker);
+    }
+
+    private static android.widget.LinearLayout findCommentPanelContainer(android.view.View v, int depth, boolean scrollOnly) {
+        if (v == null || depth > 14) return null;
+        if (v instanceof android.widget.LinearLayout) {
+            android.widget.LinearLayout ll = (android.widget.LinearLayout) v;
+            String cn = ll.getClass().getName();
+            boolean inScroll = ll.getParent() instanceof android.widget.ScrollView
+                || (ll.getParent() != null && ll.getParent().getClass().getName().contains("NestedScrollView"));
+            if (ll.getOrientation() == android.widget.LinearLayout.VERTICAL
+                    && ll.getChildCount() >= 1
+                    && (inScroll || (!scrollOnly && cn.contains("RoundLinearLayout")))) {
+                return ll;
+            }
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                android.widget.LinearLayout found = findCommentPanelContainer(vg.getChildAt(i), depth + 1, scrollOnly);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static Object findCommentInfoFromViewListeners(android.view.View v, int depth) {
+        if (v == null || depth > 8) return null;
+        try {
+            Object tag = v.getTag();
+            if (tag != null) {
+                Object info = findCommentInfoByBfs(tag);
+                if (info != null) return info;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object li = XposedHelpers.getObjectField(v, "mListenerInfo");
+            if (li != null) {
+                Object clist = XposedHelpers.getObjectField(li, "mOnClickListener");
+                if (clist != null) {
+                    Object info = findCommentInfoByBfs(clist);
+                    if (info != null) return info;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                Object found = findCommentInfoFromViewListeners(vg.getChildAt(i), depth + 1);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void injectCommentCardIntoContainer(
+            final android.app.Activity act,
+            final ClassLoader cl,
+            final android.widget.LinearLayout container,
+            final android.view.View rootView,
+            final android.app.Dialog dlg,
+            final CommentPanelMedia finalMedia) {
+        if (Boolean.TRUE.equals(container.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+        if (rootView != null && Boolean.TRUE.equals(rootView.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+        container.setTag(TAG_COMMENT_SAVE_INJECTED, Boolean.TRUE);
+        if (rootView != null) {
+            rootView.setTag(TAG_COMMENT_SAVE_INJECTED, Boolean.TRUE);
+        }
+
+        android.widget.LinearLayout card = new android.widget.LinearLayout(act);
+        card.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        int padH = BatchImagePicker.dp(act, 16);
+        int padV = BatchImagePicker.dp(act, 15);
+        card.setPadding(padH, padV, padH, padV);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(BatchImagePicker.colorShareCardSurface(act));
+        bg.setCornerRadius(BatchImagePicker.dp(act, 16));
+        card.setBackground(BatchImagePicker.wrapRipple(act, bg, false));
+        card.setClickable(true);
+
+        android.widget.ImageView iconIv = new android.widget.ImageView(act);
+        int iconSz = BatchImagePicker.dp(act, 20);
+        iconIv.setImageDrawable(UpdatePrompt.createSaveFixIcon(BatchImagePicker.colorTextPrimary(act)));
+        android.widget.LinearLayout.LayoutParams iconLp =
+            new android.widget.LinearLayout.LayoutParams(iconSz, iconSz);
+        iconLp.rightMargin = BatchImagePicker.dp(act, 12);
+        card.addView(iconIv, iconLp);
+
+        android.widget.TextView labelTv = new android.widget.TextView(act);
+        String label;
+        if (finalMedia.items.size() > 1) {
+            label = "保存评论全部原图（" + finalMedia.items.size() + " 张，无水印）";
+        } else if (finalMedia.hasSticker) {
+            label = "保存评论表情/动图（无水印）";
+        } else {
+            label = "保存评论原图（无水印）";
+        }
+        labelTv.setText(label);
+        labelTv.setTextSize(15f);
+        labelTv.setTextColor(BatchImagePicker.colorTextPrimary(act));
+        card.addView(labelTv, new android.widget.LinearLayout.LayoutParams(
+            0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        android.widget.TextView tagTv = new android.widget.TextView(act);
+        tagTv.setText("CDN原图");
+        tagTv.setTextSize(12f);
+        tagTv.setTextColor(BatchImagePicker.colorTextMuted(act));
+        card.addView(tagTv, new android.widget.LinearLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        card.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                try {
+                    if (dlg != null) {
+                        dlg.dismiss();
+                    } else if (rootView != null) {
+                        Object obs = rootView.getTag();
+                        if (obs != null) {
+                            Class<?> unitCls = cl.loadClass("kotlin.Unit");
+                            Object unitInst = unitCls.getField("INSTANCE").get(null);
+                            XposedHelpers.callMethod(obs, "onNext", unitInst);
+                        }
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log("[xhs-savefix] dismiss comment panel err: " + t);
+                }
+                if (finalMedia.items.size() > 1) {
+                    BatchImagePicker.showItems(act, cl, finalMedia.items);
+                } else {
+                    String pt = finalMedia.hasSticker ? "评论表情/动图" : "评论原图";
+                    String dt = finalMedia.hasSticker ? "下载成功 表情动图" : "下载成功 评论原图";
+                    downloadSingleRawImageItem(act, finalMedia.items.get(0), pt, dt);
+                }
+            }
+        });
+
+        android.widget.LinearLayout.LayoutParams cardLp =
+            new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.leftMargin = BatchImagePicker.dp(act, 16);
+        cardLp.rightMargin = BatchImagePicker.dp(act, 16);
+        int insertIdx = 0;
+        if (container.getChildCount() >= 2
+                && !(container.getChildAt(0) instanceof android.widget.LinearLayout)) {
+            insertIdx = 1;
+            cardLp.topMargin = 0;
+            cardLp.bottomMargin = BatchImagePicker.dp(act, 12);
+        } else {
+            cardLp.topMargin = BatchImagePicker.dp(act, 10);
+            cardLp.bottomMargin = BatchImagePicker.dp(act, 2);
+        }
+        if (container.getChildCount() > insertIdx) {
+            android.view.ViewGroup.LayoutParams sibLp = container.getChildAt(insertIdx).getLayoutParams();
+            if (sibLp instanceof android.view.ViewGroup.MarginLayoutParams) {
+                android.view.ViewGroup.MarginLayoutParams mlp = (android.view.ViewGroup.MarginLayoutParams) sibLp;
+                if (mlp.leftMargin > 0) {
+                    cardLp.leftMargin = mlp.leftMargin;
+                    cardLp.rightMargin = mlp.rightMargin;
+                }
+            }
+        }
+        container.addView(card, insertIdx, cardLp);
+        XposedBridge.log("[xhs-savefix] injected comment media save action items="
+            + finalMedia.items.size() + " sticker=" + finalMedia.hasSticker);
+    }
+
+    private static void scheduleInjectCommentCardOnView(
+            final android.view.View rootView,
+            final android.widget.LinearLayout container,
+            final ClassLoader cl) {
+        container.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (Boolean.TRUE.equals(container.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+                    if (rootView != null && Boolean.TRUE.equals(rootView.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+                    CommentPanelMedia media;
+                    synchronized (sCommentViewMedia) {
+                        media = sCommentViewMedia.get(rootView);
+                    }
+                    if (media == null) {
+                        Object found = findCommentInfoFromViewListeners(container, 0);
+                        if (found != null) {
+                            media = extractCommentMedia(found);
+                            if (media != null && rootView != null) {
+                                synchronized (sCommentViewMedia) {
+                                    sCommentViewMedia.put(rootView, media);
+                                }
+                            }
+                        }
+                    }
+                    if (media == null || media.items.isEmpty()) return;
+                    final android.app.Activity act = BatchImagePicker.findActivity(container.getContext());
+                    if (act == null || act.isFinishing()
+                            || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+                        return;
+                    }
+                    injectCommentCardIntoContainer(act, cl, container, rootView, null, media);
+                } catch (Throwable t) {
+                    XposedBridge.log("[xhs-savefix] inject comment view action err: " + t);
+                }
+            }
+        });
+    }
+
+    private static void tryInjectCommentMediaSaveAction(final android.app.Dialog dlg,
+                                                        final ClassLoader cl,
+                                                        final CommentPanelMedia pendingCandidate) {
+        CommentPanelMedia media = pendingCandidate;
+        if (media == null) {
+            synchronized (sCommentDialogMedia) {
+                media = sCommentDialogMedia.get(dlg);
+            }
+        }
+        if (media == null) {
+            Object found = findCommentInfoByBfs(dlg);
+            if (found != null) {
+                media = extractCommentMedia(found);
+                if (media != null) {
+                    synchronized (sCommentDialogMedia) {
+                        sCommentDialogMedia.put(dlg, media);
+                    }
+                }
+            } else {
+                XposedBridge.log("[xhs-savefix] comment panel: CommentCommentInfo not found via BFS");
+            }
+        }
+        if (media == null || media.items.isEmpty()) return;
+        final CommentPanelMedia finalMedia = media;
+        android.view.Window w = dlg.getWindow();
+        if (w == null || w.getDecorView() == null) return;
+        final android.view.View decor = w.getDecorView();
+        decor.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!dlg.isShowing()) return;
+                    if (Boolean.TRUE.equals(decor.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+                    android.widget.LinearLayout container = findCommentPanelContainer(decor, 0, true);
+                    if (container == null) {
+                        container = findCommentPanelContainer(decor, 0, false);
+                    }
+                    if (container == null) {
+                        XposedBridge.log("[xhs-savefix] comment panel container not found");
+                        return;
+                    }
+                    if (Boolean.TRUE.equals(container.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
+                    if (pendingCandidate != null && !consumePendingCommentShareMedia(pendingCandidate)) {
+                        return;
+                    }
+                    if (pendingCandidate != null) {
+                        synchronized (sCommentDialogMedia) {
+                            sCommentDialogMedia.put(dlg, pendingCandidate);
+                        }
+                    }
+                    final android.app.Activity act = BatchImagePicker.findActivity(dlg.getContext());
+                    if (act == null || act.isFinishing()
+                            || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+                        return;
+                    }
+                    decor.setTag(TAG_COMMENT_SAVE_INJECTED, Boolean.TRUE);
+                    injectCommentCardIntoContainer(act, cl, container, null, dlg, finalMedia);
+                } catch (Throwable t) {
+                    XposedBridge.log("[xhs-savefix] inject comment media action err: " + t);
+                }
+            }
+        });
     }
 }
