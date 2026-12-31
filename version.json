@@ -1,16 +1,16 @@
 {
-  "versionCode": 10,
-  "versionName": "1.4.0",
-  "summary": "原生设置卡片与下滑抽屉、视频 CDN 原画直下、去重/去水印开关、9.61.0 与自动混淆适配",
-  "changelog": "· 原生设置页顶部卡片入口 + 全模块弹窗统一为支持两段式展开与跟手下滑关闭的底部抽屉 · 视频帖与图集视频接入 CDN 原画直下（上限 250 MB 流式落盘，失败自动回退原生）并统一保存文案 · 新增三大可选功能开关：移除水印、显示「⊘禁下载」5 档自适应标签、跳过相册已有相同图片（4KB 快速预检 + 流式 SHA-256） · 统一全链路保存进度到底部半透明圆环胶囊并全局隐藏原生微信分享按钮 · 适配小红书 9.61.0 / 9.60.1 并新增纯 Java DEX 索引跨版本自动混淆适配（DexAutoAdapter）",
+  "versionCode": 11,
+  "versionName": "1.4.1",
+  "summary": "评论区原图/表情保存、视频封面、实况四模式导出、视频去重/H.265 优先与胶囊统一修复",
+  "changelog": "· feat: 评论区原图/表情保存、视频封面、实况四模式导出、视频去重/H.265 优先与胶囊统一修复 · fix: address all 8 CodeRabbit review comments on PR #11 · feat: 评论区原图/表情无水印保存、视频封面原图、实况四模式导出、视频去重/H.265 优先与原生 UI 胶囊统一 · ci: 无重大问题 PR 零延迟自动审批合入发版 + 手动点击 Merge 自动发版联动",
   "channel": "https://t.me/xhssavefix",
   "downloads": [
-    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@10-1.4.0/dist/xhs-savefix-1.4.0.apk",
-    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/10-1.4.0/xhs-savefix-1.4.0.apk",
-    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@10-1.4.0/dist/xhs-savefix-1.4.0.apk",
+    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk",
+    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/11-1.4.1/xhs-savefix-1.4.1.apk",
+    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk",
     "https://t.me/xhssavefix",
     "https://github.com/haikow/xhs-savefix/releases/latest",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix/releases/latest"
   ],
-  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@10-1.4.0/dist/xhs-savefix-1.4.0.apk"
+  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk"
 }
