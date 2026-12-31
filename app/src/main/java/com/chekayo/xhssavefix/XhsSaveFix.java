@@ -2337,8 +2337,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         long ts = System.currentTimeMillis();
         int seq = sVideoTempSeq.getAndIncrement();
         cleanupStaleRawCache(appCtx.getCacheDir());
-        String safeId = (idSeed == null ? "" : P_SAFE_ID.matcher(idSeed).replaceAll("_"));
-        if (safeId.length() > 32) safeId = safeId.substring(0, 32);
+        String safeId = makeSafeTokenId(idSeed);
         final String dupSafeId = safeId;
         File tmpFile = new File(appCtx.getCacheDir(), "xhs_raw_vid_" + ts + "_" + seq + ".mp4");
         registerActiveTemp(tmpFile);
@@ -2938,7 +2937,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                     BatchImagePicker.showItems(act, appCl, images);
                     return;
                 }
-                final BatchSaveProgress.Session fetchProg = BatchSaveProgress.startNative(act, "正在获取图集…");
+                final BatchSaveProgress.Session fetchProg = BatchSaveProgress.startStatus(act, "获取图集", "正在获取图集…");
                 Thread ft = new Thread(new Runnable() {
                     @Override
                     public void run() {
@@ -3783,60 +3782,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         }
                         if (UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)) {
                             param.setResult(null);
-                            final android.content.Context appCtx = act.getApplicationContext() != null
-                                ? act.getApplicationContext() : act;
-                            final String tok = extractCdnToken(imgFileId, imgUrl);
-                            final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "实况图+视频");
-                            final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
-                                @Override
-                                public void onProgress(long downloadedBytes, long totalBytes) {
-                                    prog.updateBytes(downloadedBytes, totalBytes);
-                                }
-                            };
-                            Thread t = new Thread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    boolean skipDup = UpdatePrompt.isSkipDuplicateEnabled(appCtx);
-                                    int imgRes = 0;
-                                    int vidRes = 0;
-                                    android.net.Uri[] outUri = new android.net.Uri[1];
-                                    String[] outMime = new String[1];
-                                    try {
-                                        imgRes = downloadAndSaveRawCdnCheckDup(
-                                            appCtx, tok, imgUrl, listener, skipDup, outUri, outMime);
-                                    } catch (Throwable e) {
-                                        XposedBridge.log("[xhs-savefix] live both img err: " + e);
-                                    }
-                                    try {
-                                        android.net.Uri[] vidUri = new android.net.Uri[1];
-                                        long[] vidSize = new long[1];
-                                        vidRes = downloadAndSaveRawCdnVideoCheckDup(
-                                            appCtx, liveFileId,
-                                            java.util.Collections.singletonList(liveVideoUrl),
-                                            listener, skipDup, vidUri, vidSize);
-                                        if (outUri[0] == null && vidUri[0] != null) {
-                                            outUri[0] = vidUri[0];
-                                            outMime[0] = "video/mp4";
-                                        }
-                                    } catch (Throwable e) {
-                                        XposedBridge.log("[xhs-savefix] live both vid err: " + e);
-                                    }
-                                    if (outUri[0] != null) prog.setSavedMedia(outUri[0], outMime[0]);
-                                    if (imgRes == 2 && vidRes == 2) {
-                                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片和视频");
-                                    } else if (imgRes > 0 && vidRes > 0) {
-                                        prog.finishSingle(true, "下载成功 原图 + 视频");
-                                    } else if (imgRes > 0) {
-                                        prog.finishSingle(true, "下载成功 原图（视频失败）");
-                                    } else if (vidRes > 0) {
-                                        prog.finishSingle(true, "下载成功 视频（原图失败）");
-                                    } else {
-                                        prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
-                                    }
-                                }
-                            }, "xhs-savefix-live-both");
-                            t.setDaemon(true);
-                            t.start();
+                            startSingleLiveBothDownload(act, imgFileId, imgUrl, liveFileId, liveVideoUrl);
                             return;
                         }
 
@@ -3862,46 +3808,68 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                                                     tok == null ? "" : tok, 0, 0,
                                                     java.util.Collections.<String>emptyList())
                                                 : null;
+                                        final AskConsumer invokeMux = new AskConsumer() {
+                                            @Override
+                                            public void accept(boolean useRaw) {
+                                                if (useRaw) {
+                                                    if (imgFileId != null && !imgFileId.isEmpty()) {
+                                                        sPendingLiveCoverRaw.put(imgFileId, Boolean.TRUE);
+                                                    }
+                                                    if (imgUrl != null && !imgUrl.isEmpty()) {
+                                                        sPendingLiveCoverRaw.put(imgUrl, Boolean.TRUE);
+                                                    }
+                                                }
+                                                BYPASS_LIVE_ASK.set(Boolean.TRUE);
+                                                LIVE_UNWATERMARKED_VIDEO_URL.set(liveVideoUrl);
+                                                LIVE_COVER_USE_RAW.set(Boolean.valueOf(useRaw));
+                                                try {
+                                                    XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
+                                                } catch (Throwable t) {
+                                                    XposedBridge.log("[xhs-savefix] live-photo invoke err: " + t);
+                                                } finally {
+                                                    BYPASS_LIVE_ASK.remove();
+                                                    LIVE_UNWATERMARKED_VIDEO_URL.remove();
+                                                    LIVE_COVER_USE_RAW.remove();
+                                                }
+                                            }
+                                        };
+                                        String curLiveLabel = UpdatePrompt.liveModeShortLabel(act);
                                         showClarityChoiceDialog(
                                             act,
                                             "选择实况照片保存方式",
                                             "CDN下载原图：无压缩封面原图 + 无水印实况视频\n原生压缩JPG：小红书自带压缩封面保存流程",
                                             "CDN下载原图",
                                             "原生压缩JPG",
-                                            new AskConsumer() {
-                                                @Override
-                                                public void accept(boolean useRaw) {
-                                                    if (useRaw) {
-                                                        if (imgFileId != null && !imgFileId.isEmpty()) {
-                                                            sPendingLiveCoverRaw.put(imgFileId, Boolean.TRUE);
-                                                        }
-                                                        if (imgUrl != null && !imgUrl.isEmpty()) {
-                                                            sPendingLiveCoverRaw.put(imgUrl, Boolean.TRUE);
-                                                        }
-                                                    }
-                                                    BYPASS_LIVE_ASK.set(Boolean.TRUE);
-                                                    LIVE_UNWATERMARKED_VIDEO_URL.set(liveVideoUrl);
-                                                    LIVE_COVER_USE_RAW.set(Boolean.valueOf(useRaw));
-                                                    try {
-                                                        XposedBridge.invokeOriginalMethod(method, thisObj, origArgs);
-                                                    } catch (Throwable t) {
-                                                        XposedBridge.log("[xhs-savefix] live-photo invoke err: " + t);
-                                                    } finally {
-                                                        BYPASS_LIVE_ASK.remove();
-                                                        LIVE_UNWATERMARKED_VIDEO_URL.remove();
-                                                        LIVE_COVER_USE_RAW.remove();
-                                                    }
-                                                }
-                                            },
+                                            invokeMux,
                                             null,
                                             -1L,
-                                            coverItem != null ? "仅存静态原图" : null,
-                                            coverItem != null ? new Runnable() {
+                                            "实况导出格式：" + curLiveLabel + " ▾",
+                                            new Runnable() {
                                                 @Override
                                                 public void run() {
-                                                    downloadSingleRawImageItem(act, coverItem, "实况静态原图", "下载成功 静态原图");
+                                                    UpdatePrompt.showLiveModePickerDialog(act, null, new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            String chosen = UpdatePrompt.getLivePhotoMode(act);
+                                                            if (UpdatePrompt.LIVE_MODE_VIDEO.equals(chosen)) {
+                                                                startRawCdnVideoDownload(act, liveFileId,
+                                                                    java.util.Collections.singletonList(liveVideoUrl),
+                                                                    null, "实况视频");
+                                                            } else if (UpdatePrompt.LIVE_MODE_IMAGE.equals(chosen)) {
+                                                                if (coverItem != null) {
+                                                                    downloadSingleRawImageItem(act, coverItem,
+                                                                        "实况静态原图", "下载成功 静态原图");
+                                                                }
+                                                            } else if (UpdatePrompt.LIVE_MODE_BOTH.equals(chosen)) {
+                                                                startSingleLiveBothDownload(act, imgFileId, imgUrl,
+                                                                    liveFileId, liveVideoUrl);
+                                                            } else {
+                                                                invokeMux.accept(true);
+                                                            }
+                                                        }
+                                                    });
                                                 }
-                                            } : null);
+                                            });
                                     } catch (Throwable e) {
                                         XposedBridge.log("[xhs-savefix] live-photo ask dialog err: " + e);
                                     }
@@ -3938,6 +3906,65 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
             XposedBridge.log("[xhs-savefix] hook " + clsName + "." + methodName + " failed (non-fatal): " + t);
             return false;
         }
+    }
+
+    private static void startSingleLiveBothDownload(final android.app.Activity act,
+                                                    final String imgFileId, final String imgUrl,
+                                                    final String liveFileId, final String liveVideoUrl) {
+        final android.content.Context appCtx = act.getApplicationContext() != null
+            ? act.getApplicationContext() : act;
+        final String tok = extractCdnToken(imgFileId, imgUrl);
+        final BatchSaveProgress.Session prog = BatchSaveProgress.startSingle(act, "实况图+视频");
+        final BatchSaveProgress.ProgressListener listener = new BatchSaveProgress.ProgressListener() {
+            @Override
+            public void onProgress(long downloadedBytes, long totalBytes) {
+                prog.updateBytes(downloadedBytes, totalBytes);
+            }
+        };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean skipDup = UpdatePrompt.isSkipDuplicateEnabled(appCtx);
+                int imgRes = 0;
+                int vidRes = 0;
+                android.net.Uri[] outUri = new android.net.Uri[1];
+                String[] outMime = new String[1];
+                try {
+                    imgRes = downloadAndSaveRawCdnCheckDup(
+                        appCtx, tok, imgUrl, listener, skipDup, outUri, outMime);
+                } catch (Throwable e) {
+                    XposedBridge.log("[xhs-savefix] live both img err: " + e);
+                }
+                try {
+                    android.net.Uri[] vidUri = new android.net.Uri[1];
+                    long[] vidSize = new long[1];
+                    vidRes = downloadAndSaveRawCdnVideoCheckDup(
+                        appCtx, liveFileId,
+                        java.util.Collections.singletonList(liveVideoUrl),
+                        listener, skipDup, vidUri, vidSize);
+                    if (outUri[0] == null && vidUri[0] != null) {
+                        outUri[0] = vidUri[0];
+                        outMime[0] = "video/mp4";
+                    }
+                } catch (Throwable e) {
+                    XposedBridge.log("[xhs-savefix] live both vid err: " + e);
+                }
+                if (outUri[0] != null) prog.setSavedMedia(outUri[0], outMime[0]);
+                if (imgRes == 2 && vidRes == 2) {
+                    prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片和视频");
+                } else if (imgRes > 0 && vidRes > 0) {
+                    prog.finishSingle(true, "下载成功 原图 + 视频");
+                } else if (imgRes > 0) {
+                    prog.finishSingle(true, "下载成功 原图（视频失败）");
+                } else if (vidRes > 0) {
+                    prog.finishSingle(true, "下载成功 视频（原图失败）");
+                } else {
+                    prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
+                }
+            }
+        }, "xhs-savefix-live-both");
+        t.setDaemon(true);
+        t.start();
     }
 
     static void runWithBypassRawCdn(Runnable r) {
@@ -4309,7 +4336,12 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
         if (url == null) return false;
         String s = url.trim();
         if (!s.startsWith("http://") && !s.startsWith("https://")) return false;
-        String host = uriHost(s);
+        String host;
+        try {
+            host = new java.net.URI(s).getHost();
+        } catch (Throwable t) {
+            return false;
+        }
         if (host == null || host.isEmpty()) return false;
         String h = host.toLowerCase(java.util.Locale.US);
         return h.equals("xhscdn.com") || h.endsWith(".xhscdn.com")
@@ -6584,38 +6616,58 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static CommentPanelMedia sPendingCommentShareMedia = null;
     private static long sPendingCommentShareTs = 0L;
 
-    private static void recordPendingCommentMediaFromArgs(String src, Object[] args) {
-        if (args == null) return;
-        synchronized (sPendingCommentLock) {
-            if (sPendingCommentShareMedia != null
-                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 150L) {
-                return;
-            }
-        }
+    private static CommentPanelMedia recordPendingCommentMediaFromArgs(String src, Object[] args) {
+        if (args == null) return null;
         Object cmtInfo = null;
         for (int ai = 0; ai < args.length && cmtInfo == null; ai++) {
             cmtInfo = findCommentInfoByBfs(args[ai]);
         }
         if (cmtInfo == null) {
             XposedBridge.log("[xhs-savefix] " + src + ": CommentCommentInfo not found in args");
-            return;
+            return null;
         }
         CommentPanelMedia media = extractCommentMedia(cmtInfo);
         if (media == null || media.items.isEmpty()) {
-            return;
+            clearPendingCommentShareMedia();
+            return null;
         }
         synchronized (sPendingCommentLock) {
             sPendingCommentShareMedia = media;
             sPendingCommentShareTs = android.os.SystemClock.uptimeMillis();
         }
+        final CommentPanelMedia capturedMedia = media;
+        BatchSaveProgress.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                clearPendingCommentShareMedia(capturedMedia);
+            }
+        }, 800L);
         XposedBridge.log("[xhs-savefix] " + src + ": captured comment media items="
             + media.items.size() + " sticker=" + media.hasSticker);
+        return media;
+    }
+
+    private static void clearPendingCommentShareMedia() {
+        synchronized (sPendingCommentLock) {
+            sPendingCommentShareMedia = null;
+            sPendingCommentShareTs = 0L;
+        }
+    }
+
+    private static void clearPendingCommentShareMedia(CommentPanelMedia expected) {
+        if (expected == null) return;
+        synchronized (sPendingCommentLock) {
+            if (sPendingCommentShareMedia == expected) {
+                sPendingCommentShareMedia = null;
+                sPendingCommentShareTs = 0L;
+            }
+        }
     }
 
     private static CommentPanelMedia peekPendingCommentShareMedia() {
         synchronized (sPendingCommentLock) {
             if (sPendingCommentShareMedia != null
-                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 2000L) {
+                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 1000L) {
                 return sPendingCommentShareMedia;
             }
             sPendingCommentShareMedia = null;
@@ -6627,7 +6679,7 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static boolean consumePendingCommentShareMedia(CommentPanelMedia expected) {
         synchronized (sPendingCommentLock) {
             if (expected != null && sPendingCommentShareMedia == expected
-                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 2000L) {
+                    && (android.os.SystemClock.uptimeMillis() - sPendingCommentShareTs) <= 1000L) {
                 sPendingCommentShareMedia = null;
                 sPendingCommentShareTs = 0L;
                 return true;
@@ -7182,27 +7234,34 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
     private static void tryInjectCommentMediaSaveAction(final android.app.Dialog dlg,
                                                         final ClassLoader cl,
                                                         final CommentPanelMedia pendingCandidate) {
-        CommentPanelMedia media = pendingCandidate;
-        if (media == null) {
-            synchronized (sCommentDialogMedia) {
-                media = sCommentDialogMedia.get(dlg);
-            }
+        CommentPanelMedia media;
+        synchronized (sCommentDialogMedia) {
+            media = sCommentDialogMedia.get(dlg);
         }
+        boolean usedPending = false;
         if (media == null) {
             Object found = findCommentInfoByBfs(dlg);
             if (found != null) {
-                media = extractCommentMedia(found);
-                if (media != null) {
+                CommentPanelMedia ownMedia = extractCommentMedia(found);
+                if (ownMedia != null && !ownMedia.items.isEmpty()) {
+                    media = ownMedia;
                     synchronized (sCommentDialogMedia) {
-                        sCommentDialogMedia.put(dlg, media);
+                        sCommentDialogMedia.put(dlg, ownMedia);
                     }
+                } else {
+                    // 此弹窗本身绑定的是无图/无表情评论，严禁混入其它评论的 pending 媒体
+                    return;
                 }
+            } else if (pendingCandidate != null) {
+                media = pendingCandidate;
+                usedPending = true;
             } else {
                 XposedBridge.log("[xhs-savefix] comment panel: CommentCommentInfo not found via BFS");
             }
         }
         if (media == null || media.items.isEmpty()) return;
         final CommentPanelMedia finalMedia = media;
+        final boolean needConsumePending = usedPending;
         android.view.Window w = dlg.getWindow();
         if (w == null || w.getDecorView() == null) return;
         final android.view.View decor = w.getDecorView();
@@ -7221,10 +7280,10 @@ public class XhsSaveFix implements IXposedHookLoadPackage {
                         return;
                     }
                     if (Boolean.TRUE.equals(container.getTag(TAG_COMMENT_SAVE_INJECTED))) return;
-                    if (pendingCandidate != null && !consumePendingCommentShareMedia(pendingCandidate)) {
+                    if (needConsumePending && !consumePendingCommentShareMedia(pendingCandidate)) {
                         return;
                     }
-                    if (pendingCandidate != null) {
+                    if (needConsumePending) {
                         synchronized (sCommentDialogMedia) {
                             sCommentDialogMedia.put(dlg, pendingCandidate);
                         }

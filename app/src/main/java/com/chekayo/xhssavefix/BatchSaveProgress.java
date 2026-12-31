@@ -300,11 +300,24 @@ public final class BatchSaveProgress {
         }
 
         void finish(int okCount, int liveOkCount, int skippedCount) {
-            int failCount = Math.max(0, total - okCount - skippedCount);
-            String failSuffix = failCount > 0 ? ("（失败 " + failCount + "）") : "";
+            finish(okCount, liveOkCount, skippedCount, 0);
+        }
+
+        void finish(int okCount, int liveOkCount, int skippedCount, int partialCount) {
+            int failCount = Math.max(0, total - okCount - skippedCount - partialCount);
+            String failSuffix;
+            if (partialCount > 0 && failCount > 0) {
+                failSuffix = "（" + partialCount + " 项部分失败，失败 " + failCount + "）";
+            } else if (partialCount > 0) {
+                failSuffix = "（" + partialCount + " 项部分失败）";
+            } else if (failCount > 0) {
+                failSuffix = "（失败 " + failCount + "）";
+            } else {
+                failSuffix = "";
+            }
             String finalMsg;
             String notifMsg;
-            if (skippedCount > 0 && okCount == 0) {
+            if (skippedCount > 0 && okCount == 0 && partialCount == 0) {
                 finalMsg = "下载成功" + failSuffix + "\n已跳过下载相册已有图片";
                 notifMsg = "下载成功，已跳过下载相册已有 " + skippedCount + " 张图片" + failSuffix;
             } else if (skippedCount > 0) {
@@ -312,6 +325,9 @@ public final class BatchSaveProgress {
                         ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片")
                         : ("下载成功 " + okCount + " 张" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片");
                 notifMsg = finalMsg.replace('\n', '，') + "（" + modeLabel + "）";
+            } else if (okCount == 0 && skippedCount == 0 && partialCount > 0) {
+                finalMsg = "下载成功 " + partialCount + "/" + total + " 张（部分失败）";
+                notifMsg = "下载完成 " + partialCount + "/" + total + " 张（" + partialCount + " 项部分失败，" + modeLabel + "）";
             } else if (okCount == 0 && skippedCount == 0) {
                 finalMsg = "下载失败 0/" + total + " 张\n请检查网络或权限后重试";
                 notifMsg = "下载失败 0/" + total + " 张（" + modeLabel + "）";
@@ -323,7 +339,7 @@ public final class BatchSaveProgress {
                         ? ("下载成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况" + failSuffix + "，" + modeLabel + "）")
                         : ("下载成功 " + okCount + "/" + total + " 张" + failSuffix + "（" + modeLabel + "）");
             }
-            boolean ok = okCount > 0 || skippedCount > 0;
+            boolean ok = okCount > 0 || skippedCount > 0 || partialCount > 0;
             finishInternal(ok, finalMsg, notifMsg, ok ? 2400L : 2600L);
         }
 
@@ -456,11 +472,16 @@ public final class BatchSaveProgress {
     }
 
     static Session startNative(Activity act, String initialTitle) {
+        return startStatus(act, "原生保存", initialTitle);
+    }
+
+    static Session startStatus(Activity act, String modeLabel, String initialTitle) {
         Activity live = isAlive(act) ? act : getCurrentActivityOr(act);
         if (live != null) ensureLifecycleHook(live);
         Context appCtx = live != null ? live.getApplicationContext() : null;
         if (appCtx == null) appCtx = live;
-        final Session s = new Session(appCtx, "原生保存", 1, 0, true);
+        String safeMode = (modeLabel == null || modeLabel.isEmpty()) ? "状态" : modeLabel;
+        final Session s = new Session(appCtx, safeMode, 1, 0, true);
         s.pillReady = true;
         s.customStatus = (initialTitle == null || initialTitle.isEmpty()) ? "正在下载…" : initialTitle;
         s.itemFraction = -1f;
@@ -498,6 +519,7 @@ public final class BatchSaveProgress {
         ensureLifecycleHook(act);
         String display = (msg == null || msg.isEmpty())
                 ? (success ? "下载成功" : "下载失败\n请检查网络或权限后重试") : msg;
+        boolean needRefresh = false;
         synchronized (STATE_LOCK) {
             if (!ACTIVE_SESSIONS.isEmpty()) {
                 boolean allNative = true;
@@ -508,33 +530,41 @@ public final class BatchSaveProgress {
                     }
                 }
                 if (!allNative) return false;
-                for (Session s : ACTIVE_SESSIONS) {
-                    s.finished.compareAndSet(false, true);
-                }
-                ACTIVE_SESSIONS.clear();
-            }
-            if (sAutoHideTask != null) {
-                MAIN.removeCallbacks(sAutoHideTask);
-                sAutoHideTask = null;
-            }
-            sShowingFinal = true;
-            sFinalSuccess = success;
-            sFinalText = display;
-            sPillHiddenByUser = false;
-            final Runnable hideTask = new Runnable() {
-                @Override
-                public void run() {
-                    synchronized (STATE_LOCK) {
-                        if (!ACTIVE_SESSIONS.isEmpty()) return;
-                        sShowingFinal = false;
-                        sAutoHideTask = null;
+                if (success && ACTIVE_SESSIONS.size() > 1) {
+                    Session oldest = ACTIVE_SESSIONS.remove(0);
+                    oldest.finished.compareAndSet(false, true);
+                    needRefresh = true;
+                } else {
+                    for (Session s : ACTIVE_SESSIONS) {
+                        s.finished.compareAndSet(false, true);
                     }
-                    Activity cur = getCurrentActivityOr(null);
-                    if (cur != null) animateDetachPillFrom(cur);
+                    ACTIVE_SESSIONS.clear();
                 }
-            };
-            sAutoHideTask = hideTask;
-            MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
+            }
+            if (!needRefresh) {
+                if (sAutoHideTask != null) {
+                    MAIN.removeCallbacks(sAutoHideTask);
+                    sAutoHideTask = null;
+                }
+                sShowingFinal = true;
+                sFinalSuccess = success;
+                sFinalText = display;
+                sPillHiddenByUser = false;
+                final Runnable hideTask = new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (STATE_LOCK) {
+                            if (!ACTIVE_SESSIONS.isEmpty()) return;
+                            sShowingFinal = false;
+                            sAutoHideTask = null;
+                        }
+                        Activity cur = getCurrentActivityOr(null);
+                        if (cur != null) animateDetachPillFrom(cur);
+                    }
+                };
+                sAutoHideTask = hideTask;
+                MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
+            }
         }
         refreshPillOnMain();
         return true;

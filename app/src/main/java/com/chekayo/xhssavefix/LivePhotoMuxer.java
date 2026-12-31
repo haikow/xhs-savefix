@@ -361,11 +361,6 @@ public final class LivePhotoMuxer {
                         if (a.pixels != b.pixels) {
                             return a.pixels > b.pixels ? -1 : 1;
                         }
-                        int aFpsTier = a.fps >= 48 ? 1 : 0;
-                        int bFpsTier = b.fps >= 48 ? 1 : 0;
-                        if (aFpsTier != bFpsTier) {
-                            return bFpsTier - aFpsTier;
-                        }
                         if (preferH265) {
                             int aHdr = a.hdrType > 0 ? 1 : 0;
                             int bHdr = b.hdrType > 0 ? 1 : 0;
@@ -377,6 +372,11 @@ public final class LivePhotoMuxer {
                             }
                         } else if (a.codecRank != b.codecRank) {
                             return Integer.compare(a.codecRank, b.codecRank);
+                        }
+                        int aFpsTier = a.fps >= 48 ? 1 : 0;
+                        int bFpsTier = b.fps >= 48 ? 1 : 0;
+                        if (aFpsTier != bFpsTier) {
+                            return bFpsTier - aFpsTier;
                         }
                         if (a.bitrate != b.bitrate) {
                             return Integer.compare(b.bitrate, a.bitrate);

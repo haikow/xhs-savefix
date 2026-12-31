@@ -1500,6 +1500,7 @@ public final class BatchImagePicker {
                 int ok = 0;
                 int liveOk = 0;
                 int skipped = 0;
+                int partial = 0;
                 boolean hadLiveItem = false;
                 boolean usedNativeFallback = false;
                 boolean bothImgOnly = false;
@@ -1516,10 +1517,10 @@ public final class BatchImagePicker {
                         skipped++;
                     } else if (r == 4) {
                         bothImgOnly = true;
-                        ok++;
+                        partial++;
                     } else if (r == 5) {
                         bothVidOnly = true;
-                        ok++;
+                        partial++;
                     } else {
                         boolean saved = r > 0;
                         if (r == 2) liveOk++;
@@ -1534,7 +1535,7 @@ public final class BatchImagePicker {
                         if (saved) ok++;
                     }
                     if (!singleMode) {
-                        prog.step(done, ok + skipped);
+                        prog.step(done, ok + skipped + partial);
                     }
                 }
                 if (singleMode) {
@@ -1546,7 +1547,7 @@ public final class BatchImagePicker {
                         } else {
                             prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                         }
-                    } else if (ok > 0) {
+                    } else if (ok > 0 || partial > 0) {
                         String msg;
                         if (bothImgOnly) {
                             msg = "下载成功 原图（视频失败）";
@@ -1570,7 +1571,7 @@ public final class BatchImagePicker {
                         prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
                     }
                 } else {
-                    prog.finish(ok, liveOk, skipped);
+                    prog.finish(ok, liveOk, skipped, partial);
                 }
             }
         }, "xhs-savefix-batchraw");
@@ -1638,6 +1639,8 @@ public final class BatchImagePicker {
         final AtomicInteger ok = new AtomicInteger(0);
         final AtomicInteger liveOk = new AtomicInteger(0);
         final AtomicInteger skipped = new AtomicInteger(0);
+        final AtomicInteger partialImgOnly = new AtomicInteger(0);
+        final AtomicInteger partialVidOnly = new AtomicInteger(0);
         final java.util.concurrent.atomic.AtomicBoolean batchDone =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable finishBatchOnce = new Runnable() {
@@ -1645,6 +1648,7 @@ public final class BatchImagePicker {
             public void run() {
                 if (!batchDone.compareAndSet(false, true)) return;
                 XhsSaveFix.sNativeBatchDepth.decrementAndGet();
+                int partial = partialImgOnly.get() + partialVidOnly.get();
                 if (singleMode) {
                     String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
                     if (skipped.get() > 0) {
@@ -1653,6 +1657,10 @@ public final class BatchImagePicker {
                         } else {
                             prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
                         }
+                    } else if (partialImgOnly.get() > 0) {
+                        prog.finishSingle(true, "下载成功 原图（视频失败）");
+                    } else if (partialVidOnly.get() > 0) {
+                        prog.finishSingle(true, "下载成功 视频（原图失败）");
                     } else if (ok.get() > 0) {
                         String msg;
                         if (liveOk.get() > 0) {
@@ -1671,13 +1679,14 @@ public final class BatchImagePicker {
                         prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
                     }
                 } else {
-                    prog.finish(ok.get(), liveOk.get(), skipped.get());
+                    prog.finish(ok.get(), liveOk.get(), skipped.get(), partial);
                 }
             }
         };
         XhsSaveFix.sNativeBatchDepth.incrementAndGet();
         try {
-            runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped, prog, singleMode, finishBatchOnce);
+            runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped,
+                    partialImgOnly, partialVidOnly, prog, singleMode, finishBatchOnce);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "downloadBatchNative fatal err: " + t);
             finishBatchOnce.run();
@@ -1687,7 +1696,8 @@ public final class BatchImagePicker {
     private static void runNextNative(final Context appCtx, final Activity seedAct,
                                       final ClassLoader appCl, final List<ImgItem> selected,
                                       final int idx, final AtomicInteger ok, final AtomicInteger liveOk,
-                                      final AtomicInteger skipped, final BatchSaveProgress.Session prog,
+                                      final AtomicInteger skipped, final AtomicInteger partialImgOnly,
+                                      final AtomicInteger partialVidOnly, final BatchSaveProgress.Session prog,
                                       final boolean singleMode, final Runnable finishBatchOnce) {
         final int total = selected.size();
         if (idx >= total) {
@@ -1713,10 +1723,11 @@ public final class BatchImagePicker {
                     public void run() {
                         if (!advanced.compareAndSet(false, true)) return;
                         if (!singleMode) {
-                            prog.step(idx + 1, ok.get() + skipped.get());
+                            prog.step(idx + 1, ok.get() + skipped.get() + partialImgOnly.get() + partialVidOnly.get());
                         }
                         try {
-                            runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog, singleMode, finishBatchOnce);
+                            runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped,
+                                    partialImgOnly, partialVidOnly, prog, singleMode, finishBatchOnce);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + "runNextNative err: " + t);
                             finishBatchOnce.run();
@@ -1725,28 +1736,21 @@ public final class BatchImagePicker {
                 });
             }
         };
-        BatchSaveProgress.postDelayed(new Runnable() {
+        final java.util.concurrent.atomic.AtomicBoolean bothVideoStarted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable[] startBothVideoHolder = new Runnable[2];
+        final java.util.concurrent.atomic.AtomicBoolean bothImgSucceeded =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable startBothVideo = new Runnable() {
             @Override
             public void run() {
-                if (itemClaimed.compareAndSet(false, true)) {
-                    XposedBridge.log(TAG + "batch-native item " + item.index + " timed out after 25s, advancing");
-                    advance.run();
-                }
-            }
-        }, 25000L);
-        final FileCallback onOk = new FileCallback() {
-            @Override
-            public void onSaved(final File coverFile) {
-                if (!itemClaimed.compareAndSet(false, true)) return;
-                if (liveAsImageOnly || !isLive) {
-                    ok.incrementAndGet();
-                    advance.run();
-                    return;
-                }
-                if (liveAsBoth) {
+                if (!bothVideoStarted.compareAndSet(false, true)) return;
+                final boolean imgOk = bothImgSucceeded.get();
+                try {
                     Thread bothVid = new Thread(new Runnable() {
                         @Override
                         public void run() {
+                            boolean vidOk = false;
                             try {
                                 android.net.Uri[] outUri = new android.net.Uri[1];
                                 long[] outSize = new long[1];
@@ -1762,20 +1766,57 @@ public final class BatchImagePicker {
                                         appCtx, item.cdnToken, item.liveVideoUrls, vidListener,
                                         UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outSize);
                                 if (outUri[0] != null) prog.setSavedMedia(outUri[0], "video/mp4");
-                                ok.incrementAndGet();
-                                if (vr == 1 || vr == 2) {
-                                    liveOk.incrementAndGet();
-                                }
+                                vidOk = (vr == 1 || vr == 2);
                             } catch (Throwable err) {
                                 XposedBridge.log(TAG + "batch-native live-both vid err: " + err);
-                                ok.incrementAndGet();
                             } finally {
+                                if (imgOk && vidOk) {
+                                    ok.incrementAndGet();
+                                    liveOk.incrementAndGet();
+                                } else if (imgOk) {
+                                    partialImgOnly.incrementAndGet();
+                                } else if (vidOk) {
+                                    partialVidOnly.incrementAndGet();
+                                }
                                 advance.run();
                             }
                         }
                     }, "xhs-savefix-nlive-both");
                     bothVid.setDaemon(true);
                     bothVid.start();
+                } catch (Throwable t) {
+                    if (imgOk) partialImgOnly.incrementAndGet();
+                    advance.run();
+                }
+            }
+        };
+        startBothVideoHolder[0] = startBothVideo;
+        BatchSaveProgress.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (itemClaimed.compareAndSet(false, true)) {
+                    XposedBridge.log(TAG + "batch-native item " + item.index + " timed out after 25s, advancing");
+                    if (liveAsBoth && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty()) {
+                        bothImgSucceeded.set(false);
+                        startBothVideoHolder[0].run();
+                    } else {
+                        advance.run();
+                    }
+                }
+            }
+        }, 25000L);
+        final FileCallback onOk = new FileCallback() {
+            @Override
+            public void onSaved(final File coverFile) {
+                if (!itemClaimed.compareAndSet(false, true)) return;
+                if (liveAsImageOnly || !isLive) {
+                    ok.incrementAndGet();
+                    advance.run();
+                    return;
+                }
+                if (liveAsBoth) {
+                    bothImgSucceeded.set(true);
+                    startBothVideoHolder[0].run();
                     return;
                 }
                 if (coverFile == null || !coverFile.isFile()) {
@@ -1844,7 +1885,12 @@ public final class BatchImagePicker {
             @Override
             public void run() {
                 if (!itemClaimed.compareAndSet(false, true)) return;
-                advance.run();
+                if (liveAsBoth && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty()) {
+                    bothImgSucceeded.set(false);
+                    startBothVideoHolder[0].run();
+                } else {
+                    advance.run();
+                }
             }
         };
         BatchSaveProgress.runOnMain(new Runnable() {
@@ -1865,6 +1911,10 @@ public final class BatchImagePicker {
                                             int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false, null);
                                             if (r == 3) {
                                                 skipped.incrementAndGet();
+                                            } else if (r == 4) {
+                                                partialImgOnly.incrementAndGet();
+                                            } else if (r == 5) {
+                                                partialVidOnly.incrementAndGet();
                                             } else if (r > 0) {
                                                 ok.incrementAndGet();
                                                 if (r == 2) liveOk.incrementAndGet();
