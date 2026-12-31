@@ -183,7 +183,8 @@ public final class BatchImagePicker {
             }
             int w = intField(bean, "width");
             int h = intField(bean, "height");
-            List<String> liveUrls = LivePhotoMuxer.extractLiveVideoUrls(bean);
+            List<String> liveUrls = LivePhotoMuxer.extractLiveVideoUrls(
+                    bean, true, UpdatePrompt.isPreferH265VideoEnabledCached());
             out.add(new ImgItem(idx++, fid == null ? "" : fid,
                     fullUrl == null ? "" : fullUrl,
                     thumbUrl == null ? "" : thumbUrl,
@@ -197,7 +198,16 @@ public final class BatchImagePicker {
                 || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
             return;
         }
-        showItems(act, appCl, extractImages(noteFeed));
+        UpdatePrompt.isPreferH265VideoEnabled(act);
+        List<ImgItem> imgs = extractImages(noteFeed);
+        if (imgs.isEmpty()) {
+            ImgItem cover = XhsSaveFix.extractVideoCoverItem(noteFeed);
+            if (cover != null) {
+                imgs = new ArrayList<>();
+                imgs.add(cover);
+            }
+        }
+        showItems(act, appCl, imgs);
     }
 
     static void showItems(final Activity act, final ClassLoader appCl, final List<ImgItem> items) {
@@ -217,22 +227,34 @@ public final class BatchImagePicker {
         final int screenH = decorH > 0 ? decorH : dm.heightPixels;
         final int cols = (screenW > screenH) ? 5 : COLS;
         final int padH = dp(act, 16);
+        final int cardPadH = dp(act, 14);
         final int gap = dp(act, 6);
         final int cellSize = Math.max(dp(act, 64),
-                Math.min((screenW - padH * 2 - gap * (cols - 1)) / cols, Math.round(screenH * 0.28f)));
+                Math.min((screenW - (padH + cardPadH) * 2 - gap * (cols - 1)) / cols, Math.round(screenH * 0.28f)));
 
-        final LinearLayout root = makeBottomSheetRoot(act, false);
+        final LinearLayout root = makeBottomSheetRoot(act, true);
         int navInset = navBarInset(act);
         root.setPadding(padH, 0, padH, navInset + dp(act, 14));
         if (root instanceof BottomSheetSwipeLayout) {
             ((BottomSheetSwipeLayout) root).setMaxHeightRatio(0.90f);
         }
 
+        final LinearLayout mainCard = new LinearLayout(act);
+        mainCard.setOrientation(LinearLayout.VERTICAL);
+        mainCard.setPadding(cardPadH, dp(act, 14), cardPadH, dp(act, 14));
+        GradientDrawable mainCardBg = new GradientDrawable();
+        mainCardBg.setColor(colorSurface(act));
+        mainCardBg.setCornerRadius(dp(act, 16));
+        mainCard.setBackground(mainCardBg);
+        if (Build.VERSION.SDK_INT >= 21) {
+            mainCard.setClipToOutline(true);
+        }
+
         // --- Header ---
         LinearLayout header = new LinearLayout(act);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, dp(act, 6), 0, dp(act, 12));
+        header.setPadding(0, 0, 0, dp(act, 12));
 
         final TextView titleTv = new TextView(act);
         titleTv.setTextSize(16f);
@@ -252,8 +274,58 @@ public final class BatchImagePicker {
         toggleAllBtn.setClickable(true);
         header.addView(toggleAllBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(header, new LinearLayout.LayoutParams(
+        mainCard.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final int n = items.size();
+        int liveCnt = 0;
+        for (int i = 0; i < n; i++) {
+            if (items.get(i).isLivePhoto()) liveCnt++;
+        }
+        final int totalLive = liveCnt;
+
+        final Runnable[] refreshUiRef = new Runnable[1];
+        if (totalLive > 0) {
+            LinearLayout liveBar = new LinearLayout(act);
+            liveBar.setOrientation(LinearLayout.HORIZONTAL);
+            liveBar.setGravity(Gravity.CENTER_VERTICAL);
+            liveBar.setPadding(0, 0, 0, dp(act, 10));
+
+            TextView liveLabel = new TextView(act);
+            liveLabel.setText("实况导出格式");
+            liveLabel.setTextSize(12.5f);
+            liveLabel.setTextColor(colorTextMuted(act));
+            liveBar.addView(liveLabel, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView liveModePill = new TextView(act);
+            liveModePill.setText(UpdatePrompt.liveModeShortLabel(act) + " ▾");
+            liveModePill.setTextSize(12.5f);
+            liveModePill.setTypeface(null, Typeface.BOLD);
+            liveModePill.setTextColor(colorTextPrimary(act));
+            liveModePill.setPadding(dp(act, 10), dp(act, 4), dp(act, 10), dp(act, 4));
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setColor(colorSecondaryFill(act));
+            pillBg.setCornerRadius(dp(act, 12));
+            liveModePill.setBackground(wrapRipple(act, pillBg, false));
+            liveModePill.setClickable(true);
+            liveModePill.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    UpdatePrompt.showLiveModePickerDialog(act, null, new Runnable() {
+                        @Override
+                        public void run() {
+                            liveModePill.setText(UpdatePrompt.liveModeShortLabel(act) + " ▾");
+                            if (refreshUiRef[0] != null) refreshUiRef[0].run();
+                        }
+                    });
+                }
+            });
+            liveBar.addView(liveModePill, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            mainCard.addView(liveBar, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
 
         // --- Scrollable 3-column grid ---
         final ScrollView scroll = new ScrollView(act);
@@ -266,7 +338,7 @@ public final class BatchImagePicker {
         int rowCount = (items.size() + cols - 1) / cols;
         int desiredGridH = rowCount * cellSize + Math.max(0, rowCount - 1) * gap;
         int maxSheetH = Math.round(screenH * 0.90f);
-        int chromeH = dp(act, 206) + navInset;
+        int chromeH = dp(act, 256) + (totalLive > 0 ? dp(act, 38) : 0) + navInset;
         int maxScrollH = Math.max(0, maxSheetH - chromeH);
         int capRatioH = (int) (screenH * (screenW > screenH ? 0.45f : 0.52f));
         int scrollHeight = Math.min(desiredGridH, Math.min(maxScrollH, Math.max(capRatioH, cellSize * 3 + gap * 3)));
@@ -279,7 +351,7 @@ public final class BatchImagePicker {
             scrollLp.height = 0;
             scrollLp.weight = 1f;
         }
-        root.addView(scroll, scrollLp);
+        mainCard.addView(scroll, scrollLp);
 
         // --- Bottom buttons ---
         LinearLayout btnBox = new LinearLayout(act);
@@ -290,7 +362,7 @@ public final class BatchImagePicker {
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
 
         final TextView btnRaw = makeActionBtn(act, COLOR_XHS_RED, Color.WHITE, true);
-        LinearLayout.LayoutParams rawLp = new LinearLayout.LayoutParams(
+        final LinearLayout.LayoutParams rawLp = new LinearLayout.LayoutParams(
                 0, dp(act, 44), 1f);
         rawLp.rightMargin = dp(act, 8);
         actionRow.addView(btnRaw, rawLp);
@@ -302,11 +374,17 @@ public final class BatchImagePicker {
         btnBox.addView(actionRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final TextView btnCancel = makeCancelBtn(act);
-        btnBox.addView(btnCancel, new LinearLayout.LayoutParams(
+        mainCard.addView(btnBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(btnBox, new LinearLayout.LayoutParams(
+        root.addView(mainCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout cancelCard = makeCancelCard(act, null);
+        final View btnCancel = cancelCard.getChildAt(0);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(act, 10);
+        root.addView(cancelCard, cLp);
 
         // --- Thumbnail pool ---
         final ExecutorService pool = Executors.newFixedThreadPool(4, new ThreadFactory() {
@@ -321,12 +399,6 @@ public final class BatchImagePicker {
         final java.util.concurrent.atomic.AtomicBoolean closed =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
 
-        final int n = items.size();
-        int liveCnt = 0;
-        for (int i = 0; i < n; i++) {
-            if (items.get(i).isLivePhoto()) liveCnt++;
-        }
-        final int totalLive = liveCnt;
         final View[] dimViews = new View[n];
         final View[] borderViews = new View[n];
         final TextView[] checkBadges = new TextView[n];
@@ -348,13 +420,31 @@ public final class BatchImagePicker {
                     styleCheckBadge(act, checkBadges[i], s);
                 }
                 if (totalLive > 0) {
-                    titleTv.setText("批量保存图片（已选 " + sel + " / " + n + " 张 · 含 " + selLive + " 张实况）");
+                    titleTv.setText("批量保存（" + sel + "/" + n + " · " + selLive + " 实况）");
                 } else {
                     titleTv.setText("批量保存图片（已选 " + sel + " / " + n + " 张）");
                 }
                 toggleAllBtn.setText(sel == n ? "取消全选" : "全选");
-                btnRaw.setText("CDN下载原图 (" + sel + ")");
-                btnCmp.setText("原生压缩JPG (" + sel + ")");
+                String lm = UpdatePrompt.getLivePhotoMode(act);
+                boolean videoOnlySingleBtn = UpdatePrompt.LIVE_MODE_VIDEO.equals(lm)
+                        && (sel > 0 ? (selLive == sel) : (totalLive == n));
+                if (videoOnlySingleBtn) {
+                    btnRaw.setText("CDN下载视频 (" + sel + ")");
+                    btnCmp.setVisibility(View.GONE);
+                    rawLp.rightMargin = 0;
+                    btnRaw.setLayoutParams(rawLp);
+                } else {
+                    btnCmp.setVisibility(View.VISIBLE);
+                    rawLp.rightMargin = dp(act, 8);
+                    btnRaw.setLayoutParams(rawLp);
+                    if (sel > 0 && selLive > 0 && UpdatePrompt.LIVE_MODE_VIDEO.equals(lm)) {
+                        btnRaw.setText("CDN下载 (" + sel + ")");
+                        btnCmp.setText("原生压缩 (" + sel + ")");
+                    } else {
+                        btnRaw.setText("CDN下载原图 (" + sel + ")");
+                        btnCmp.setText("原生压缩JPG (" + sel + ")");
+                    }
+                }
                 boolean hasSel = sel > 0;
                 btnRaw.setEnabled(hasSel);
                 btnCmp.setEnabled(hasSel);
@@ -362,6 +452,7 @@ public final class BatchImagePicker {
                 btnCmp.setAlpha(hasSel ? 1f : 0.4f);
             }
         };
+        refreshUiRef[0] = refreshUi;
 
         // Populate grid rows
         LinearLayout curRow = null;
@@ -631,31 +722,35 @@ public final class BatchImagePicker {
     }
 
     static int colorSurface(Context ctx) {
-        return isNightMode(ctx) ? 0xFF1E1E1E : 0xFFFFFFFF;
+        return isNightMode(ctx) ? 0xFF1A191F : 0xFFFFFFFF;
+    }
+
+    static int colorShareCardSurface(Context ctx) {
+        return isNightMode(ctx) ? 0xFF302F34 : 0xFFFFFFFF;
     }
 
     static int colorSheetBg(Context ctx) {
-        return isNightMode(ctx) ? 0xFF121212 : 0xFFF5F5F5;
+        return isNightMode(ctx) ? 0xFF0E0E10 : 0xFFF5F5F5;
     }
 
     static int colorSecondaryFill(Context ctx) {
-        return isNightMode(ctx) ? 0xFF2C2C2E : 0xFFF2F2F2;
+        return isNightMode(ctx) ? 0xFF26252B : 0xFFF3F3F5;
     }
 
     static int colorTextPrimary(Context ctx) {
-        return isNightMode(ctx) ? 0xFFEAEAEA : 0xFF222222;
+        return isNightMode(ctx) ? 0xFFF0F0F2 : 0xFF222222;
     }
 
     static int colorTextSecondary(Context ctx) {
-        return isNightMode(ctx) ? 0xFFA0A0A0 : 0xFF666666;
+        return isNightMode(ctx) ? 0xFF9E9DA3 : 0xFF666666;
     }
 
     static int colorTextMuted(Context ctx) {
-        return isNightMode(ctx) ? 0xFF777777 : 0xFF999999;
+        return isNightMode(ctx) ? 0xFF737278 : 0xFF999999;
     }
 
     static int colorDivider(Context ctx) {
-        return isNightMode(ctx) ? 0x1AFFFFFF : 0x14000000;
+        return isNightMode(ctx) ? 0x12FFFFFF : 0x10000000;
     }
 
     private static final class BottomSheetSwipeLayout extends LinearLayout {
@@ -1027,7 +1122,7 @@ public final class BatchImagePicker {
     static LinearLayout makeBottomSheetRoot(Activity act, boolean grouped) {
         BottomSheetSwipeLayout root = new BottomSheetSwipeLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
-        float r = dp(act, 16);
+        float r = dp(act, 18);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(grouped ? colorSheetBg(act) : colorSurface(act));
         bg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
@@ -1037,7 +1132,7 @@ public final class BatchImagePicker {
         handleHit.setPadding(0, dp(act, 14), 0, dp(act, 10));
         View handle = new View(act);
         GradientDrawable hbg = new GradientDrawable();
-        hbg.setColor(isNightMode(act) ? 0x44FFFFFF : 0x22000000);
+        hbg.setColor(isNightMode(act) ? 0x33FFFFFF : 0x22000000);
         hbg.setCornerRadius(dp(act, 2));
         handle.setBackground(hbg);
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
@@ -1134,27 +1229,39 @@ public final class BatchImagePicker {
                 android.content.res.ColorStateList.valueOf(rippleColor), bg, mask);
     }
 
-    static TextView makeCancelBtn(Context ctx) {
-        TextView tv = new TextView(ctx);
-        tv.setText("取消");
-        tv.setTextSize(14f);
-        tv.setTextColor(colorTextSecondary(ctx));
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(0, dp(ctx, 10), 0, dp(ctx, 2));
-        tv.setBackground(wrapRipple(ctx, null, false));
-        tv.setClickable(true);
-        return tv;
+    static LinearLayout makeCancelCard(Context ctx, View.OnClickListener onCancel) {
+        LinearLayout cancelCard = new LinearLayout(ctx);
+        cancelCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cancelBg = new GradientDrawable();
+        cancelBg.setColor(colorSurface(ctx));
+        cancelBg.setCornerRadius(dp(ctx, 16));
+        cancelCard.setBackground(cancelBg);
+        if (Build.VERSION.SDK_INT >= 21) {
+            cancelCard.setClipToOutline(true);
+        }
+        TextView btnCancel = new TextView(ctx);
+        btnCancel.setText("取消");
+        btnCancel.setTextSize(15f);
+        btnCancel.setTextColor(colorTextSecondary(ctx));
+        btnCancel.setGravity(Gravity.CENTER);
+        btnCancel.setPadding(0, dp(ctx, 14), 0, dp(ctx, 14));
+        btnCancel.setBackground(wrapRipple(ctx, null, false));
+        btnCancel.setClickable(true);
+        if (onCancel != null) btnCancel.setOnClickListener(onCancel);
+        cancelCard.addView(btnCancel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return cancelCard;
     }
 
     static TextView makeActionBtn(Context ctx, int bgColor, int textColor, boolean bold) {
         TextView tv = new TextView(ctx);
         tv.setGravity(Gravity.CENTER);
-        tv.setTextSize(13.5f);
+        tv.setTextSize(14.5f);
         tv.setTextColor(textColor);
         if (bold) tv.setTypeface(null, Typeface.BOLD);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
-        bg.setCornerRadius(dp(ctx, 21));
+        bg.setCornerRadius(dp(ctx, 22));
         tv.setBackground(wrapRipple(ctx, bg, bgColor == COLOR_XHS_RED));
         tv.setClickable(true);
         return tv;
@@ -1233,7 +1340,7 @@ public final class BatchImagePicker {
 
     private static int saveRawLiveOrStatic(Context appCtx, Activity optAct, ClassLoader appCl,
                                            ImgItem item, final BatchSaveProgress.Session prog,
-                                           final boolean singleMode) {
+                                           final boolean singleMode, final String[] outDetail) {
         if (item == null || item.cdnToken == null || item.cdnToken.isEmpty()) return 0;
         final BatchSaveProgress.ProgressListener listener = prog == null ? null
                 : new BatchSaveProgress.ProgressListener() {
@@ -1242,7 +1349,62 @@ public final class BatchImagePicker {
                         prog.updateBytes(downloadedBytes, totalBytes);
                     }
                 };
-        if (item.isLivePhoto()) {
+        final String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
+        if (item.isLivePhoto() && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)) {
+            try {
+                android.net.Uri[] outUri = new android.net.Uri[1];
+                long[] outSize = new long[1];
+                int res = XhsSaveFix.downloadAndSaveRawCdnVideoCheckDup(
+                        appCtx, item.cdnToken, item.liveVideoUrls, listener,
+                        UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outSize);
+                if (prog != null && outUri[0] != null) {
+                    prog.setSavedMedia(outUri[0], "video/mp4");
+                }
+                if (res != 2 && outDetail != null && outDetail.length > 0) {
+                    outDetail[0] = outSize[0] > 0
+                            ? String.format(java.util.Locale.US, "下载成功 实况视频 %.2f MB", outSize[0] / 1048576.0)
+                            : "下载成功 实况视频";
+                }
+                return res == 2 ? 3 : 2;
+            } catch (Throwable err) {
+                XposedBridge.log(TAG + "batch-raw live video-only failed: " + err);
+                return 0;
+            }
+        }
+        if (item.isLivePhoto() && UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)) {
+            boolean skipDup = UpdatePrompt.isSkipDuplicateEnabled(appCtx);
+            int imgRes = 0;
+            int vidRes = 0;
+            android.net.Uri[] outUri = new android.net.Uri[1];
+            String[] outMime = new String[1];
+            try {
+                imgRes = XhsSaveFix.downloadAndSaveRawCdnCheckDup(
+                        appCtx, item.cdnToken, item.url, listener, skipDup, outUri, outMime);
+            } catch (Throwable err) {
+                XposedBridge.log(TAG + "batch-raw live both img failed: " + err);
+            }
+            try {
+                android.net.Uri[] vidUri = new android.net.Uri[1];
+                long[] vidSize = new long[1];
+                vidRes = XhsSaveFix.downloadAndSaveRawCdnVideoCheckDup(
+                        appCtx, item.cdnToken, item.liveVideoUrls, listener, skipDup, vidUri, vidSize);
+                if (outUri[0] == null && vidUri[0] != null) {
+                    outUri[0] = vidUri[0];
+                    outMime[0] = "video/mp4";
+                }
+            } catch (Throwable err) {
+                XposedBridge.log(TAG + "batch-raw live both vid failed: " + err);
+            }
+            if (prog != null && outUri[0] != null) {
+                prog.setSavedMedia(outUri[0], outMime[0]);
+            }
+            if (imgRes == 2 && vidRes == 2) return 3;
+            if (imgRes > 0 && vidRes > 0) return 2;
+            if (imgRes > 0) return 4;
+            if (vidRes > 0) return 5;
+            return 0;
+        }
+        if (item.isLivePhoto() && !UpdatePrompt.LIVE_MODE_IMAGE.equals(liveMode)) {
             File coverFile = null;
             File videoFile = null;
             byte[] downloadedRaw = null;
@@ -1306,11 +1468,15 @@ public final class BatchImagePicker {
         try {
             android.net.Uri[] outUri = new android.net.Uri[1];
             String[] outMime = new String[1];
+            long[] outSize = new long[1];
             int res = XhsSaveFix.downloadAndSaveRawCdnCheckDup(
-                    appCtx, item.cdnToken, listener, UpdatePrompt.isSkipDuplicateEnabled(appCtx),
-                    outUri, outMime);
+                    appCtx, item.cdnToken, item.url, listener, UpdatePrompt.isSkipDuplicateEnabled(appCtx),
+                    outUri, outMime, outSize);
             if (prog != null && outUri[0] != null) {
                 prog.setSavedMedia(outUri[0], outMime[0]);
+            }
+            if (res != 2 && outDetail != null && outDetail.length > 0 && outSize[0] > 0) {
+                outDetail[0] = BatchSaveProgress.formatDoneWithFile(outMime[0], outSize[0]);
             }
             return res == 2 ? 3 : 1;
         } catch (Throwable err) {
@@ -1334,20 +1500,32 @@ public final class BatchImagePicker {
                 int ok = 0;
                 int liveOk = 0;
                 int skipped = 0;
+                int partial = 0;
                 boolean hadLiveItem = false;
                 boolean usedNativeFallback = false;
+                boolean bothImgOnly = false;
+                boolean bothVidOnly = false;
+                String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
+                String[] singleDetail = singleMode ? new String[1] : null;
                 for (int i = 0; i < total; i++) {
                     final ImgItem item = selected.get(i);
                     if (item.isLivePhoto()) hadLiveItem = true;
                     final int done = i + 1;
                     int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(act),
-                            appCl, item, prog, singleMode);
+                            appCl, item, prog, singleMode, singleDetail);
                     if (r == 3) {
                         skipped++;
+                    } else if (r == 4) {
+                        bothImgOnly = true;
+                        partial++;
+                    } else if (r == 5) {
+                        bothVidOnly = true;
+                        partial++;
                     } else {
                         boolean saved = r > 0;
                         if (r == 2) liveOk++;
-                        if (!saved) {
+                        boolean skipFallback = item.isLivePhoto() && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode);
+                        if (!saved && !skipFallback) {
                             Activity liveAct = BatchSaveProgress.getCurrentActivityOr(act);
                             if (liveAct != null) {
                                 saved = invokeNativeSyncFallback(liveAct, appCl, item);
@@ -1357,24 +1535,43 @@ public final class BatchImagePicker {
                         if (saved) ok++;
                     }
                     if (!singleMode) {
-                        prog.step(done, ok + skipped);
+                        prog.step(done, ok + skipped + partial);
                     }
                 }
                 if (singleMode) {
                     if (skipped > 0) {
-                        prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
-                    } else if (ok > 0) {
-                        String msg = liveOk > 0
-                                ? "已保存实况照片"
-                                : (hadLiveItem && !usedNativeFallback
-                                    ? "已保存封面原图（实况未合成）"
-                                    : (usedNativeFallback ? "已通过原生保存" : "已保存原图"));
+                        if (hadLiveItem && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)) {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有视频");
+                        } else if (hadLiveItem && UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)) {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片和视频");
+                        } else {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
+                        }
+                    } else if (ok > 0 || partial > 0) {
+                        String msg;
+                        if (bothImgOnly) {
+                            msg = "下载成功 原图（视频失败）";
+                        } else if (bothVidOnly) {
+                            msg = "下载成功 视频（原图失败）";
+                        } else if (liveOk > 0) {
+                            msg = UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)
+                                    ? (singleDetail != null && singleDetail[0] != null ? singleDetail[0] : "下载成功 实况视频")
+                                    : (UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)
+                                        ? "下载成功 原图 + 视频"
+                                        : "下载成功 实况照片");
+                        } else if (hadLiveItem && !usedNativeFallback && !UpdatePrompt.LIVE_MODE_IMAGE.equals(liveMode)) {
+                            msg = "下载成功 封面原图（实况未合成）";
+                        } else if (usedNativeFallback) {
+                            msg = "下载成功";
+                        } else {
+                            msg = (singleDetail != null && singleDetail[0] != null) ? singleDetail[0] : "下载成功 原图";
+                        }
                         prog.finishSingle(true, msg);
                     } else {
-                        prog.finishSingle(false, "保存失败");
+                        prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
                     }
                 } else {
-                    prog.finish(ok, liveOk, skipped);
+                    prog.finish(ok, liveOk, skipped, partial);
                 }
             }
         }, "xhs-savefix-batchraw");
@@ -1426,11 +1623,24 @@ public final class BatchImagePicker {
     static void downloadBatchNative(final Activity act, final ClassLoader appCl,
                                     final List<ImgItem> selected) {
         final int total = selected.size();
+        final boolean singleMode = (total == 1);
+        boolean hadLiveTmp = false;
+        for (int i = 0; i < total; i++) {
+            if (selected.get(i).isLivePhoto()) {
+                hadLiveTmp = true;
+                break;
+            }
+        }
+        final boolean hadLiveItem = hadLiveTmp;
         final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
-        final BatchSaveProgress.Session prog = BatchSaveProgress.start(act, "原生压缩JPG", total);
+        final BatchSaveProgress.Session prog = singleMode
+                ? BatchSaveProgress.startSingle(act, "原生压缩JPG")
+                : BatchSaveProgress.start(act, "原生压缩JPG", total);
         final AtomicInteger ok = new AtomicInteger(0);
         final AtomicInteger liveOk = new AtomicInteger(0);
         final AtomicInteger skipped = new AtomicInteger(0);
+        final AtomicInteger partialImgOnly = new AtomicInteger(0);
+        final AtomicInteger partialVidOnly = new AtomicInteger(0);
         final java.util.concurrent.atomic.AtomicBoolean batchDone =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final Runnable finishBatchOnce = new Runnable() {
@@ -1438,12 +1648,45 @@ public final class BatchImagePicker {
             public void run() {
                 if (!batchDone.compareAndSet(false, true)) return;
                 XhsSaveFix.sNativeBatchDepth.decrementAndGet();
-                prog.finish(ok.get(), liveOk.get(), skipped.get());
+                int partial = partialImgOnly.get() + partialVidOnly.get();
+                if (singleMode) {
+                    String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
+                    if (skipped.get() > 0) {
+                        if (hadLiveItem && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)) {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有视频");
+                        } else {
+                            prog.finishSingle(true, "下载成功\n已跳过下载相册已有图片");
+                        }
+                    } else if (partialImgOnly.get() > 0) {
+                        prog.finishSingle(true, "下载成功 原图（视频失败）");
+                    } else if (partialVidOnly.get() > 0) {
+                        prog.finishSingle(true, "下载成功 视频（原图失败）");
+                    } else if (ok.get() > 0) {
+                        String msg;
+                        if (liveOk.get() > 0) {
+                            msg = UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)
+                                    ? "下载成功 实况视频"
+                                    : (UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode)
+                                        ? "下载成功 原图 + 视频"
+                                        : "下载成功 实况照片");
+                        } else if (hadLiveItem && UpdatePrompt.LIVE_MODE_IMAGE.equals(liveMode)) {
+                            msg = "下载成功 静态图";
+                        } else {
+                            msg = "下载成功";
+                        }
+                        prog.finishSingle(true, msg);
+                    } else {
+                        prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
+                    }
+                } else {
+                    prog.finish(ok.get(), liveOk.get(), skipped.get(), partial);
+                }
             }
         };
         XhsSaveFix.sNativeBatchDepth.incrementAndGet();
         try {
-            runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped, prog, finishBatchOnce);
+            runNextNative(appCtx, act, appCl, selected, 0, ok, liveOk, skipped,
+                    partialImgOnly, partialVidOnly, prog, singleMode, finishBatchOnce);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "downloadBatchNative fatal err: " + t);
             finishBatchOnce.run();
@@ -1453,15 +1696,21 @@ public final class BatchImagePicker {
     private static void runNextNative(final Context appCtx, final Activity seedAct,
                                       final ClassLoader appCl, final List<ImgItem> selected,
                                       final int idx, final AtomicInteger ok, final AtomicInteger liveOk,
-                                      final AtomicInteger skipped, final BatchSaveProgress.Session prog,
-                                      final Runnable finishBatchOnce) {
+                                      final AtomicInteger skipped, final AtomicInteger partialImgOnly,
+                                      final AtomicInteger partialVidOnly, final BatchSaveProgress.Session prog,
+                                      final boolean singleMode, final Runnable finishBatchOnce) {
         final int total = selected.size();
         if (idx >= total) {
             finishBatchOnce.run();
             return;
         }
         final ImgItem item = selected.get(idx);
+        final String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
         final boolean isLive = item.isLivePhoto();
+        final boolean liveAsImageOnly = isLive && UpdatePrompt.LIVE_MODE_IMAGE.equals(liveMode);
+        final boolean liveAsVideoOnly = isLive && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode);
+        final boolean liveAsBoth = isLive && UpdatePrompt.LIVE_MODE_BOTH.equals(liveMode);
+        final boolean effectiveLiveMux = isLive && UpdatePrompt.LIVE_MODE_MUX.equals(liveMode);
         final java.util.concurrent.atomic.AtomicBoolean advanced =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean itemClaimed =
@@ -1473,9 +1722,12 @@ public final class BatchImagePicker {
                     @Override
                     public void run() {
                         if (!advanced.compareAndSet(false, true)) return;
-                        prog.step(idx + 1, ok.get() + skipped.get());
+                        if (!singleMode) {
+                            prog.step(idx + 1, ok.get() + skipped.get() + partialImgOnly.get() + partialVidOnly.get());
+                        }
                         try {
-                            runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped, prog, finishBatchOnce);
+                            runNextNative(appCtx, seedAct, appCl, selected, idx + 1, ok, liveOk, skipped,
+                                    partialImgOnly, partialVidOnly, prog, singleMode, finishBatchOnce);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + "runNextNative err: " + t);
                             finishBatchOnce.run();
@@ -1484,12 +1736,72 @@ public final class BatchImagePicker {
                 });
             }
         };
+        final java.util.concurrent.atomic.AtomicBoolean bothVideoStarted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable[] startBothVideoHolder = new Runnable[2];
+        final java.util.concurrent.atomic.AtomicBoolean bothImgSucceeded =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable startBothVideo = new Runnable() {
+            @Override
+            public void run() {
+                if (!bothVideoStarted.compareAndSet(false, true)) return;
+                final boolean imgOk = bothImgSucceeded.get();
+                try {
+                    Thread bothVid = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            boolean vidOk = false;
+                            try {
+                                android.net.Uri[] outUri = new android.net.Uri[1];
+                                long[] outSize = new long[1];
+                                BatchSaveProgress.ProgressListener vidListener = singleMode
+                                        ? new BatchSaveProgress.ProgressListener() {
+                                            @Override
+                                            public void onProgress(long dl, long tot) {
+                                                prog.updateBytes(dl, tot);
+                                            }
+                                        }
+                                        : null;
+                                int vr = XhsSaveFix.downloadAndSaveRawCdnVideoCheckDup(
+                                        appCtx, item.cdnToken, item.liveVideoUrls, vidListener,
+                                        UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outSize);
+                                if (outUri[0] != null) prog.setSavedMedia(outUri[0], "video/mp4");
+                                vidOk = (vr == 1 || vr == 2);
+                            } catch (Throwable err) {
+                                XposedBridge.log(TAG + "batch-native live-both vid err: " + err);
+                            } finally {
+                                if (imgOk && vidOk) {
+                                    ok.incrementAndGet();
+                                    liveOk.incrementAndGet();
+                                } else if (imgOk) {
+                                    partialImgOnly.incrementAndGet();
+                                } else if (vidOk) {
+                                    partialVidOnly.incrementAndGet();
+                                }
+                                advance.run();
+                            }
+                        }
+                    }, "xhs-savefix-nlive-both");
+                    bothVid.setDaemon(true);
+                    bothVid.start();
+                } catch (Throwable t) {
+                    if (imgOk) partialImgOnly.incrementAndGet();
+                    advance.run();
+                }
+            }
+        };
+        startBothVideoHolder[0] = startBothVideo;
         BatchSaveProgress.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (itemClaimed.compareAndSet(false, true)) {
                     XposedBridge.log(TAG + "batch-native item " + item.index + " timed out after 25s, advancing");
-                    advance.run();
+                    if (liveAsBoth && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty()) {
+                        bothImgSucceeded.set(false);
+                        startBothVideoHolder[0].run();
+                    } else {
+                        advance.run();
+                    }
                 }
             }
         }, 25000L);
@@ -1497,9 +1809,14 @@ public final class BatchImagePicker {
             @Override
             public void onSaved(final File coverFile) {
                 if (!itemClaimed.compareAndSet(false, true)) return;
-                if (!isLive) {
+                if (liveAsImageOnly || !isLive) {
                     ok.incrementAndGet();
                     advance.run();
+                    return;
+                }
+                if (liveAsBoth) {
+                    bothImgSucceeded.set(true);
+                    startBothVideoHolder[0].run();
                     return;
                 }
                 if (coverFile == null || !coverFile.isFile()) {
@@ -1568,7 +1885,12 @@ public final class BatchImagePicker {
             @Override
             public void run() {
                 if (!itemClaimed.compareAndSet(false, true)) return;
-                advance.run();
+                if (liveAsBoth && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty()) {
+                    bothImgSucceeded.set(false);
+                    startBothVideoHolder[0].run();
+                } else {
+                    advance.run();
+                }
             }
         };
         BatchSaveProgress.runOnMain(new Runnable() {
@@ -1579,15 +1901,20 @@ public final class BatchImagePicker {
                     Activity liveAct = BatchSaveProgress.getCurrentActivityOr(seedAct);
                     if (liveAct == null) {
                         if (!itemClaimed.compareAndSet(false, true)) return;
-                        if (item.cdnToken != null && !item.cdnToken.isEmpty()) {
+                        if ((item.cdnToken != null && !item.cdnToken.isEmpty())
+                                || (item.url != null && !item.url.isEmpty())) {
                             try {
                                 Thread fb = new Thread(new Runnable() {
                                     @Override
                                     public void run() {
                                         try {
-                                            int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false);
+                                            int r = saveRawLiveOrStatic(appCtx, null, appCl, item, prog, false, null);
                                             if (r == 3) {
                                                 skipped.incrementAndGet();
+                                            } else if (r == 4) {
+                                                partialImgOnly.incrementAndGet();
+                                            } else if (r == 5) {
+                                                partialVidOnly.incrementAndGet();
                                             } else if (r > 0) {
                                                 ok.incrementAndGet();
                                                 if (r == 2) liveOk.incrementAndGet();
@@ -1610,7 +1937,44 @@ public final class BatchImagePicker {
                         }
                         return;
                     }
-                    boolean started = callNativeSaveOne(liveAct, appCl, item, !isLive, onOk, onErr);
+                    if (liveAsVideoOnly) {
+                        if (!itemClaimed.compareAndSet(false, true)) return;
+                        Thread vidOnly = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    android.net.Uri[] outUri = new android.net.Uri[1];
+                                    long[] outSize = new long[1];
+                                    BatchSaveProgress.ProgressListener vidListener = singleMode
+                                            ? new BatchSaveProgress.ProgressListener() {
+                                                @Override
+                                                public void onProgress(long dl, long tot) {
+                                                    prog.updateBytes(dl, tot);
+                                                }
+                                            }
+                                            : null;
+                                    int vr = XhsSaveFix.downloadAndSaveRawCdnVideoCheckDup(
+                                            appCtx, item.cdnToken, item.liveVideoUrls, vidListener,
+                                            UpdatePrompt.isSkipDuplicateEnabled(appCtx), outUri, outSize);
+                                    if (outUri[0] != null) prog.setSavedMedia(outUri[0], "video/mp4");
+                                    if (vr == 2) {
+                                        skipped.incrementAndGet();
+                                    } else if (vr == 1) {
+                                        ok.incrementAndGet();
+                                        liveOk.incrementAndGet();
+                                    }
+                                } catch (Throwable err) {
+                                    XposedBridge.log(TAG + "batch-native live-vid-only err: " + err);
+                                } finally {
+                                    advance.run();
+                                }
+                            }
+                        }, "xhs-savefix-nlive-vid");
+                        vidOnly.setDaemon(true);
+                        vidOnly.start();
+                        return;
+                    }
+                    boolean started = callNativeSaveOne(liveAct, appCl, item, !effectiveLiveMux, onOk, onErr);
                     if (!started) onErr.run();
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + "runNextNative dispatch err: " + t);

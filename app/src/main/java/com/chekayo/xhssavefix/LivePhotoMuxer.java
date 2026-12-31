@@ -98,12 +98,27 @@ public final class LivePhotoMuxer {
         }
     }
 
+    static final int VIDEO_DL_OK = 1;
+    static final int VIDEO_DL_DUP_FAST = 2;
+
+    interface VideoPrefixDupChecker {
+        boolean isFastDuplicate(long contentLen, byte[] prefix, int prefixLen);
+    }
+
     static File downloadVideoToFile(List<String> urls, File dst) throws Exception {
         return downloadVideoToFile(urls, dst, null);
     }
 
     static File downloadVideoToFile(List<String> urls, File dst,
                                     BatchSaveProgress.ProgressListener listener) throws Exception {
+        downloadVideoToFileCheckDup(urls, dst, listener, null, null);
+        return dst;
+    }
+
+    static int downloadVideoToFileCheckDup(List<String> urls, File dst,
+                                           BatchSaveProgress.ProgressListener listener,
+                                           VideoPrefixDupChecker dupChecker,
+                                           byte[][] outSha256) throws Exception {
         if (urls == null || urls.isEmpty()) {
             throw new IOException("no video URLs");
         }
@@ -133,20 +148,51 @@ public final class LivePhotoMuxer {
                 if (contentLen > MAX_VIDEO_BYTES) {
                     throw new IOException("video too large (>" + MAX_VIDEO_BYTES + "B)");
                 }
+                is = conn.getInputStream();
+                byte[] initBuf = null;
+                int initLen = 0;
+                if (dupChecker != null && contentLen > 0L) {
+                    int want = (int) Math.min(4096L, contentLen);
+                    initBuf = new byte[want];
+                    while (initLen < want) {
+                        int r = is.read(initBuf, initLen, want - initLen);
+                        if (r <= 0) break;
+                        initLen += r;
+                    }
+                    if (initLen < want) {
+                        lastErr = new IOException("truncated video (" + initLen + "/" + contentLen + "B)");
+                        continue;
+                    }
+                    if (dupChecker.isFastDuplicate(contentLen, initBuf, initLen)) {
+                        return VIDEO_DL_DUP_FAST;
+                    }
+                }
                 File parent = dst.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
-                is = conn.getInputStream();
                 fos = new FileOutputStream(dst);
+                java.security.MessageDigest md = null;
+                if (outSha256 != null && outSha256.length > 0) {
+                    try {
+                        md = java.security.MessageDigest.getInstance("SHA-256");
+                    } catch (Throwable ignored) {}
+                }
                 byte[] buf = new byte[65536];
                 long total = 0L;
                 int n;
                 if (listener != null) listener.onProgress(0L, contentLen);
+                if (initLen > 0) {
+                    fos.write(initBuf, 0, initLen);
+                    if (md != null) md.update(initBuf, 0, initLen);
+                    total = initLen;
+                    if (listener != null) listener.onProgress(total, contentLen);
+                }
                 while ((n = is.read(buf)) > 0) {
                     total += n;
                     if (total > MAX_VIDEO_BYTES) {
                         throw new IOException("video too large (>250MB)");
                     }
                     fos.write(buf, 0, n);
+                    if (md != null) md.update(buf, 0, n);
                     if (listener != null) listener.onProgress(total, contentLen);
                 }
                 fos.flush();
@@ -165,7 +211,10 @@ public final class LivePhotoMuxer {
                     safeDelete(dst);
                     continue;
                 }
-                return dst;
+                if (md != null && outSha256 != null && outSha256.length > 0) {
+                    outSha256[0] = md.digest();
+                }
+                return VIDEO_DL_OK;
             } catch (Exception e) {
                 lastErr = e;
                 safeDelete(dst);
@@ -188,15 +237,19 @@ public final class LivePhotoMuxer {
         final int codecRank;
         final int defaultStream;
         final long pixels;
+        final int fps;
+        final int hdrType;
         final int bitrate;
         final String masterUrl;
         final List<String> backupUrls;
 
-        StreamCandidate(int codecRank, int defaultStream, long pixels, int bitrate,
-                        String masterUrl, List<String> backupUrls) {
+        StreamCandidate(int codecRank, int defaultStream, long pixels, int fps, int hdrType,
+                        int bitrate, String masterUrl, List<String> backupUrls) {
             this.codecRank = codecRank;
             this.defaultStream = defaultStream;
             this.pixels = pixels;
+            this.fps = fps;
+            this.hdrType = hdrType;
             this.bitrate = bitrate;
             this.masterUrl = masterUrl;
             this.backupUrls = backupUrls;
@@ -215,6 +268,10 @@ public final class LivePhotoMuxer {
      * 从 ImageBean 提取无水印实况视频直链（优先 h264 -> h265 -> h266，排除 fmp4）。
      */
     static List<String> extractLiveVideoUrls(Object imageBean) {
+        return extractLiveVideoUrls(imageBean, false, false);
+    }
+
+    static List<String> extractLiveVideoUrls(Object imageBean, boolean preferHighest, boolean preferH265) {
         Set<String> ordered = new LinkedHashSet<>();
         if (imageBean == null) return new ArrayList<>();
 
@@ -227,7 +284,7 @@ public final class LivePhotoMuxer {
                     mediaObj = XposedHelpers.getObjectField(livePhoto, "media");
                 } catch (Throwable ignored) {}
                 if (mediaObj != null) {
-                    parseMediaJsonUrls(String.valueOf(mediaObj), ordered);
+                    parseMediaJsonUrls(String.valueOf(mediaObj), ordered, preferHighest, preferH265);
                 }
                 if (ordered.isEmpty()) {
                     try {
@@ -282,10 +339,15 @@ public final class LivePhotoMuxer {
     }
 
     static void parseMediaJsonUrls(String jsonStr, Set<String> out) {
-        parseMediaJsonUrls(jsonStr, out, false);
+        parseMediaJsonUrls(jsonStr, out, false, false);
     }
 
     static void parseMediaJsonUrls(String jsonStr, Set<String> out, final boolean preferHighest) {
+        parseMediaJsonUrls(jsonStr, out, preferHighest, false);
+    }
+
+    static void parseMediaJsonUrls(String jsonStr, Set<String> out,
+                                   final boolean preferHighest, final boolean preferH265) {
         if (jsonStr == null || jsonStr.isEmpty()) return;
         try {
             JSONObject root = new JSONObject(jsonStr);
@@ -299,16 +361,30 @@ public final class LivePhotoMuxer {
                         if (a.pixels != b.pixels) {
                             return a.pixels > b.pixels ? -1 : 1;
                         }
-                        if (a.codecRank != b.codecRank) {
+                        if (preferH265) {
+                            int aHdr = a.hdrType > 0 ? 1 : 0;
+                            int bHdr = b.hdrType > 0 ? 1 : 0;
+                            if (aHdr != bHdr) {
+                                return bHdr - aHdr;
+                            }
+                            if (a.codecRank != b.codecRank) {
+                                return Integer.compare(b.codecRank, a.codecRank);
+                            }
+                        } else if (a.codecRank != b.codecRank) {
                             return Integer.compare(a.codecRank, b.codecRank);
+                        }
+                        int aFpsTier = a.fps >= 48 ? 1 : 0;
+                        int bFpsTier = b.fps >= 48 ? 1 : 0;
+                        if (aFpsTier != bFpsTier) {
+                            return bFpsTier - aFpsTier;
                         }
                         if (a.bitrate != b.bitrate) {
                             return Integer.compare(b.bitrate, a.bitrate);
                         }
-                        return b.defaultStream - a.defaultStream;
+                        return Integer.compare(b.defaultStream, a.defaultStream);
                     }
                     if (a.defaultStream != b.defaultStream) {
-                        return b.defaultStream - a.defaultStream;
+                        return Integer.compare(b.defaultStream, a.defaultStream);
                     }
                     if (a.pixels != b.pixels) {
                         return a.pixels > b.pixels ? -1 : 1;
@@ -335,6 +411,8 @@ public final class LivePhotoMuxer {
                     int w = item.optInt("width", 0);
                     int h = item.optInt("height", 0);
                     long pixels = (long) Math.max(0, w) * (long) Math.max(0, h);
+                    int fps = (int) Math.round(item.optDouble("fps", 0.0));
+                    int hdrType = item.optInt("hdr_type", 0);
                     int br = item.optInt("video_bitrate", 0);
                     if (br <= 0) br = item.optInt("avg_bitrate", 0);
                     String master = item.optString("master_url", "");
@@ -346,7 +424,7 @@ public final class LivePhotoMuxer {
                             if (!bu.isEmpty()) backups.add(bu);
                         }
                     }
-                    StreamCandidate sc = new StreamCandidate(cIdx, defStream, pixels, br, master, backups);
+                    StreamCandidate sc = new StreamCandidate(cIdx, defStream, pixels, fps, hdrType, br, master, backups);
                     all.add(sc);
                     if (!"fmp4".equalsIgnoreCase(format)) {
                         nonFmp4.add(sc);

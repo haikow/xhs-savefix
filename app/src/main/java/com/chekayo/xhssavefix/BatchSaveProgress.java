@@ -209,6 +209,7 @@ public final class BatchSaveProgress {
         long lastStatusUiMs = 0L;
         boolean lastStatusIndet = false;
         long lastNotifyMs = 0L;
+        volatile long lastActivityMs = 0L;
 
         void setSavedMedia(android.net.Uri uri, String mime) {
             if (uri != null) {
@@ -224,11 +225,14 @@ public final class BatchSaveProgress {
             this.notifId = notifId;
             this.byteMode = byteMode;
             this.startMs = System.currentTimeMillis();
+            this.lastActivityMs = this.startMs;
             this.pillReady = !byteMode;
         }
 
         void updateBytes(long dl, long tot) {
             if (this.finished.get()) return;
+            long now = System.currentTimeMillis();
+            this.lastActivityMs = now;
             this.customStatus = null;
             this.bytesDone = Math.max(0L, dl);
             this.bytesTotal = tot;
@@ -240,7 +244,6 @@ public final class BatchSaveProgress {
             } else {
                 this.itemFraction = -1f;
             }
-            long now = System.currentTimeMillis();
             if (this.pillReady && !sPillHiddenByUser && (now - lastUiMs >= 65L || (tot > 0L && dl >= tot))) {
                 lastUiMs = now;
                 refreshPillOnMain();
@@ -261,11 +264,12 @@ public final class BatchSaveProgress {
 
         void setStatus(String status, float fraction) {
             if (this.finished.get()) return;
+            long now = System.currentTimeMillis();
+            this.lastActivityMs = now;
             boolean first = (this.customStatus == null);
             boolean indet = (fraction < 0f);
             this.customStatus = status;
             this.itemFraction = fraction;
-            long now = System.currentTimeMillis();
             if (first || fraction >= 1f || indet != this.lastStatusIndet || now - this.lastStatusUiMs >= 65L) {
                 this.lastStatusUiMs = now;
                 this.lastStatusIndet = indet;
@@ -275,13 +279,14 @@ public final class BatchSaveProgress {
 
         void step(int doneCount, int okCount) {
             if (this.finished.get()) return;
+            long now = System.currentTimeMillis();
+            this.lastActivityMs = now;
             this.done = doneCount;
             this.ok = okCount;
             this.bytesDone = 0L;
             this.bytesTotal = -1L;
             this.itemFraction = 0f;
             this.customStatus = null;
-            long now = System.currentTimeMillis();
             if (doneCount == 0 || doneCount >= total || now - lastNotifyMs >= 500L) {
                 lastNotifyMs = now;
                 notifPosted = true;
@@ -295,11 +300,24 @@ public final class BatchSaveProgress {
         }
 
         void finish(int okCount, int liveOkCount, int skippedCount) {
-            int failCount = Math.max(0, total - okCount - skippedCount);
-            String failSuffix = failCount > 0 ? ("（失败 " + failCount + "）") : "";
+            finish(okCount, liveOkCount, skippedCount, 0);
+        }
+
+        void finish(int okCount, int liveOkCount, int skippedCount, int partialCount) {
+            int failCount = Math.max(0, total - okCount - skippedCount - partialCount);
+            String failSuffix;
+            if (partialCount > 0 && failCount > 0) {
+                failSuffix = "（" + partialCount + " 项部分失败，失败 " + failCount + "）";
+            } else if (partialCount > 0) {
+                failSuffix = "（" + partialCount + " 项部分失败）";
+            } else if (failCount > 0) {
+                failSuffix = "（失败 " + failCount + "）";
+            } else {
+                failSuffix = "";
+            }
             String finalMsg;
             String notifMsg;
-            if (skippedCount > 0 && okCount == 0) {
+            if (skippedCount > 0 && okCount == 0 && partialCount == 0) {
                 finalMsg = "下载成功" + failSuffix + "\n已跳过下载相册已有图片";
                 notifMsg = "下载成功，已跳过下载相册已有 " + skippedCount + " 张图片" + failSuffix;
             } else if (skippedCount > 0) {
@@ -307,32 +325,35 @@ public final class BatchSaveProgress {
                         ? ("下载成功 " + okCount + " 张（含 " + liveOkCount + " 实况）" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片")
                         : ("下载成功 " + okCount + " 张" + failSuffix + "\n已跳过下载相册已有 " + skippedCount + " 张图片");
                 notifMsg = finalMsg.replace('\n', '，') + "（" + modeLabel + "）";
+            } else if (okCount == 0 && skippedCount == 0 && partialCount > 0) {
+                finalMsg = "下载成功 " + partialCount + "/" + total + " 张（部分失败）";
+                notifMsg = "下载完成 " + partialCount + "/" + total + " 张（" + partialCount + " 项部分失败，" + modeLabel + "）";
             } else if (okCount == 0 && skippedCount == 0) {
-                finalMsg = "保存失败（0/" + total + " 张）\n请检查网络或存储权限后重试";
-                notifMsg = "保存失败（0/" + total + " 张，" + modeLabel + "）";
+                finalMsg = "下载失败 0/" + total + " 张\n请检查网络或权限后重试";
+                notifMsg = "下载失败 0/" + total + " 张（" + modeLabel + "）";
             } else {
                 finalMsg = liveOkCount > 0
-                        ? ("保存完成 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）" + failSuffix)
-                        : ("保存完成 " + okCount + "/" + total + " 张" + failSuffix);
+                        ? ("下载成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况）" + failSuffix)
+                        : ("下载成功 " + okCount + "/" + total + " 张" + failSuffix);
                 notifMsg = liveOkCount > 0
-                        ? ("保存成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 张实况" + failSuffix + "，" + modeLabel + "）")
-                        : ("保存成功 " + okCount + "/" + total + " 张" + failSuffix + "（" + modeLabel + "）");
+                        ? ("下载成功 " + okCount + "/" + total + " 张（含 " + liveOkCount + " 实况" + failSuffix + "，" + modeLabel + "）")
+                        : ("下载成功 " + okCount + "/" + total + " 张" + failSuffix + "（" + modeLabel + "）");
             }
-            boolean ok = okCount > 0 || skippedCount > 0;
+            boolean ok = okCount > 0 || skippedCount > 0 || partialCount > 0;
             finishInternal(ok, finalMsg, notifMsg, ok ? 2400L : 2600L);
         }
 
         void finishSingle(boolean success, String finalMsg) {
             String msg = finalMsg;
             if (!success && (msg == null || msg.isEmpty())) {
-                msg = "下载失败\n请稍后重试";
+                msg = "下载失败\n请检查网络或权限后重试";
             }
             String notifMsg = msg == null ? "" : msg.replace('\n', ' ');
             finishInternal(success, msg, notifMsg, success ? 1900L : 2600L, true);
         }
 
         void finishFallback(String finalMsg) {
-            String msg = (finalMsg == null || finalMsg.isEmpty()) ? "下载失败，改用原生保存" : finalMsg;
+            String msg = (finalMsg == null || finalMsg.isEmpty()) ? "下载失败 改用原生保存" : finalMsg;
             String notifMsg = msg.replace('\n', ' ');
             finishInternal(false, msg, notifMsg, 2600L, false);
         }
@@ -404,21 +425,65 @@ public final class BatchSaveProgress {
             }
             if (notifPosted && notifId != 0) {
                 boolean isVideo = modeLabel != null && modeLabel.contains("视频");
-                notifyFinished(appCtx, notifId, byteMode ? (success ? "保存完成" : "保存失败") : "批量保存完成",
+                notifyFinished(appCtx, notifId, byteMode ? (success ? "下载完成" : "下载失败") : "批量下载完成",
                         effectiveNotif, isVideo, lastSavedUri, lastSavedMime);
             }
             refreshPillOnMain();
         }
     }
 
+    static String formatDoneWithFile(String extOrMime, long bytes) {
+        String fmt = "";
+        if (extOrMime != null) {
+            String s = extOrMime.trim().toLowerCase(Locale.US);
+            if (".jpg".equals(s) || ".jpeg".equals(s) || "image/jpeg".equals(s)) {
+                fmt = "JPG";
+            } else if (".png".equals(s) || "image/png".equals(s)) {
+                fmt = "PNG";
+            } else if (".webp".equals(s) || "image/webp".equals(s)) {
+                fmt = "WEBP";
+            } else if (".gif".equals(s) || "image/gif".equals(s)) {
+                fmt = "GIF";
+            } else if (".heic".equals(s) || "image/heic".equals(s)) {
+                fmt = "HEIC";
+            } else if (".heif".equals(s) || "image/heif".equals(s)) {
+                fmt = "HEIF";
+            } else if (".mp4".equals(s) || "video/mp4".equals(s)) {
+                fmt = "MP4";
+            } else if (s.startsWith(".") && s.length() > 1) {
+                fmt = s.substring(1).toUpperCase(Locale.US);
+            } else {
+                int slash = s.indexOf('/');
+                if (slash >= 0 && slash + 1 < s.length()) {
+                    fmt = s.substring(slash + 1).toUpperCase(Locale.US);
+                }
+            }
+        }
+        if (bytes > 0L && !fmt.isEmpty()) {
+            return String.format(Locale.US, "下载成功 %s %.2f MB", fmt, bytes / BYTES_PER_MB);
+        }
+        if (bytes > 0L) {
+            return String.format(Locale.US, "下载成功 %.2f MB", bytes / BYTES_PER_MB);
+        }
+        if (!fmt.isEmpty()) {
+            return "下载成功 " + fmt;
+        }
+        return "下载成功";
+    }
+
     static Session startNative(Activity act, String initialTitle) {
+        return startStatus(act, "原生保存", initialTitle);
+    }
+
+    static Session startStatus(Activity act, String modeLabel, String initialTitle) {
         Activity live = isAlive(act) ? act : getCurrentActivityOr(act);
         if (live != null) ensureLifecycleHook(live);
         Context appCtx = live != null ? live.getApplicationContext() : null;
         if (appCtx == null) appCtx = live;
-        Session s = new Session(appCtx, "原生保存", 1, 0, true);
+        String safeMode = (modeLabel == null || modeLabel.isEmpty()) ? "状态" : modeLabel;
+        final Session s = new Session(appCtx, safeMode, 1, 0, true);
         s.pillReady = true;
-        s.customStatus = (initialTitle == null || initialTitle.isEmpty()) ? "正在保存…" : initialTitle;
+        s.customStatus = (initialTitle == null || initialTitle.isEmpty()) ? "正在下载…" : initialTitle;
         s.itemFraction = -1f;
         synchronized (STATE_LOCK) {
             if (ACTIVE_SESSIONS.isEmpty()) sOverlapFailedCount = 0;
@@ -431,6 +496,20 @@ public final class BatchSaveProgress {
             ACTIVE_SESSIONS.add(s);
         }
         refreshPillOnMain();
+        final long idleTimeoutMs = 25000L;
+        final Runnable watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (s.finished.get() || s.itemFraction >= 0f) return;
+                long elapsed = System.currentTimeMillis() - s.lastActivityMs;
+                if (elapsed >= idleTimeoutMs) {
+                    s.cancelSilent();
+                } else {
+                    MAIN.postDelayed(this, Math.max(5000L, idleTimeoutMs - elapsed));
+                }
+            }
+        };
+        MAIN.postDelayed(watchdog, idleTimeoutMs);
         return s;
     }
 
@@ -439,48 +518,53 @@ public final class BatchSaveProgress {
         if (act == null) return false;
         ensureLifecycleHook(act);
         String display = (msg == null || msg.isEmpty())
-                ? (success ? "保存成功" : "下载失败\n请稍后重试") : msg;
+                ? (success ? "下载成功" : "下载失败\n请检查网络或权限后重试") : msg;
+        boolean needRefresh = false;
         synchronized (STATE_LOCK) {
             if (!ACTIVE_SESSIONS.isEmpty()) {
-                if (!success) {
-                    boolean allNative = true;
-                    for (Session s : ACTIVE_SESSIONS) {
-                        if (!"原生保存".equals(s.modeLabel)) {
-                            allNative = false;
-                            break;
-                        }
+                boolean allNative = true;
+                for (Session s : ACTIVE_SESSIONS) {
+                    if (!"原生保存".equals(s.modeLabel)) {
+                        allNative = false;
+                        break;
                     }
-                    if (!allNative) return false;
+                }
+                if (!allNative) return false;
+                if (success && ACTIVE_SESSIONS.size() > 1) {
+                    Session oldest = ACTIVE_SESSIONS.remove(0);
+                    oldest.finished.compareAndSet(false, true);
+                    needRefresh = true;
+                } else {
                     for (Session s : ACTIVE_SESSIONS) {
                         s.finished.compareAndSet(false, true);
                     }
                     ACTIVE_SESSIONS.clear();
-                } else {
-                    return false;
                 }
             }
-            if (sAutoHideTask != null) {
-                MAIN.removeCallbacks(sAutoHideTask);
-                sAutoHideTask = null;
-            }
-            sShowingFinal = true;
-            sFinalSuccess = success;
-            sFinalText = display;
-            sPillHiddenByUser = false;
-            final Runnable hideTask = new Runnable() {
-                @Override
-                public void run() {
-                    synchronized (STATE_LOCK) {
-                        if (!ACTIVE_SESSIONS.isEmpty()) return;
-                        sShowingFinal = false;
-                        sAutoHideTask = null;
+            if (!needRefresh) {
+                if (sAutoHideTask != null) {
+                    MAIN.removeCallbacks(sAutoHideTask);
+                    sAutoHideTask = null;
+                }
+                sShowingFinal = true;
+                sFinalSuccess = success;
+                sFinalText = display;
+                sPillHiddenByUser = false;
+                final Runnable hideTask = new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (STATE_LOCK) {
+                            if (!ACTIVE_SESSIONS.isEmpty()) return;
+                            sShowingFinal = false;
+                            sAutoHideTask = null;
+                        }
+                        Activity cur = getCurrentActivityOr(null);
+                        if (cur != null) animateDetachPillFrom(cur);
                     }
-                    Activity cur = getCurrentActivityOr(null);
-                    if (cur != null) animateDetachPillFrom(cur);
-                }
-            };
-            sAutoHideTask = hideTask;
-            MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
+                };
+                sAutoHideTask = hideTask;
+                MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
+            }
         }
         refreshPillOnMain();
         return true;
@@ -703,7 +787,7 @@ public final class BatchSaveProgress {
             boolean isError = !inProgress && !success;
             int bgColor = isError
                     ? (night ? 0xD93A1E22 : 0xE6FFF2F3)
-                    : (night ? 0xDC242426 : 0xE3FFFFFF);
+                    : (night ? 0xE026252B : 0xE3FFFFFF);
             int strokeColor = isError
                     ? (night ? 0x66FF4D5E : 0x4DFF2442)
                     : (night ? 0x33FFFFFF : 0x1F000000);
@@ -1164,7 +1248,7 @@ public final class BatchSaveProgress {
                     ? ("正在下载 " + cur + "/" + total + " 张图")
                     : ("正在下载 " + cur + "/" + total + " 张图（失败 " + (done - ok) + "）");
             b.setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle(modeLabel + " 后台保存中")
+                    .setContentTitle(modeLabel + " 下载中")
                     .setContentText(body)
                     .setSubText(cur + "/" + total)
                     .setProgress(total, done, false)
