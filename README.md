@@ -1,98 +1,155 @@
-# XHS SaveFix · 小红书解除「作者关闭保存」+ 去水印
+<div align="center">
 
-一个极简 LSPosed 模块：解除小红书（`com.xingin.xhs`）笔记图片、实况照片与视频的「作者已关闭下载/保存」限制，支持自定义去水印与 CDN 原图/原画直下，并将设置入口与进度提示统一为贴近原生的 UI 交互。
+<img src="docs/icon.png" width="96" height="96" alt="XHS SaveFix" />
 
-> 仅供个人学习与逆向研究使用。请尊重原作者版权与平台规则，勿用于侵权或商业用途。
+# XHS SaveFix
 
-## 原理（一段话）
+解除小红书「作者已关闭保存」，支持去水印、原图原画直下、评论区存图与批量保存。
 
-保存被拦有**两条门**，模块都拆：
+<p>
+  <a href="https://github.com/haikow/xhs-savefix/releases/latest"><img src="https://img.shields.io/github/v/release/haikow/xhs-savefix?style=flat-square&color=FF2442&label=Release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Android-5.1%2B%20%C2%B7%20LSPosed-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5.1+ LSPosed" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License MIT" /></a>
+  <a href="https://t.me/xhssavefix"><img src="https://img.shields.io/badge/Telegram-%E7%BA%A2%F0%9F%8D%A0%E7%A7%8D%E5%9C%B0-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram" /></a>
+</p>
 
-1. **旧门**：笔记数据里 `MediaSaveConfig` 的 JSON 字段 **`disable_save: true`** 表示作者关闭了保存。客户端在下载路径（`DownloadController.onDownloadClick`）里检查 getter `b()`，为 `true` 就弹 toast 并 `return`。模块把 `b()` 强制返回 `false`。
-2. **新门**（v9.33.x 服务端灰度，[issue #2](../../issues/2)）：笔记详情改为下发权限数组 `[{"reason":"作者已关闭下载权限，无法保存","type":"image_download","enable":false},...]`，模型 `com.xingin.entities.notedetail.FunctionSwitch`（getter `a()`=enable、`c()`=type）。长按面板和分享面板的「保存图片」按 `enable=false` 置灰。模块对 `image_download`/`video_download` 类型把 `a()` 强制返回 `true`（`ShareInfoDetail$Operate` 的 `disable` 同理）。同时通过哨兵对象动态探测各实体类混淆布尔 getter，并在首次进帖详情未返回前为 `NoteFeed.functionSwitch` getter 补齐启用态空窗兜底，消除未缓存帖子首次进帖保存按钮瞬时置灰。
+<p>
+  <a href="#功能介绍">功能介绍</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#下载与安装">下载与安装</a> ·
+  <a href="#设置说明">设置说明</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="#原理与构建">原理与构建</a>
+</p>
 
-**去水印**：保存时的水印是客户端 `jm7.j.a()` 合成的，受两个服务端字段控制——作者水印看 `MediaSaveConfig.c()`（`disable_watermark`，**true 才是不画**，旧版模块把它强制 `false` 恰恰会把水印画上），「AI生成」标签看 `ImageBean.u()`（`disable_ai`）。模块将去水印封装为 **`移除水印`** 设置开关（**默认开启**），开启时把 `c()` 与 `u()` 恒置 `true`，并绕过实况无水印视频接口；关闭后可恢复宿主原生水印逻辑（早期的 `jm7.j.b()` 兜底因 `u()` 恒 `true` 后已冗余移除）。
+</div>
 
-**视频保存**：视频还有第三道门——点保存时客户端会请求服务端 `/api/sns/v10/note/video/save`，作者关闭时服务端直接返回 `disable:true` 且不给下载地址。模块平时缓存浏览过的视频播放直链，拦到该接口被拒时改写响应注入直链，让客户端正常下载落盘（详见逆向文档 8.4）。同时，**普通视频帖与图集视频 / 影集帖**均已接入 **CDN 视频直下**（上限 `250 MB`，流式写入 `MediaStore`，失败自动回退原生保存），按钮文案对称统一为 **`CDN下载视频` / `原生压缩MP4`**。
+> 仅供个人学习与研究使用。请尊重原作者版权与平台规则，勿用于侵权或商业用途。
 
-**图片原图直下、批量保存、实况照片与原生化增强**：
-- **CDN 原图直下 & 三模式切换**：支持跳过客户端解码 + JPEG 二次压缩，直接拉取原始分辨率与格式（JPG / PNG / WebP / GIF / HEIC / AVIF）写入相册；图片/实况/批量选择器文案对称统一为 **`CDN下载原图` / `原生压缩JPG`**；支持「每次弹窗询问 / 默认 CDN 原图 / 默认原生压缩」三种模式，立即生效无需重启。
-- **原生设置页顶部入口 & 底部抽屉化**：移除旧版设置页右下角红色悬浮按钮，将 **`XHS SaveFix`** 作为独立圆角卡片插入小红书原生设置页顶部（复用宿主布局、字体与深浅色配色，纯 Java 自绘线性下载图标）。全部弹窗统一为原生风格底部抽屉，支持跟手下滑与甩动关闭；设置抽屉采用**两段式半展开交互**（默认停在 ~62% 高度并显露下方选项，可继续上滑展开）。
-- **全链路统一底部圆环进度胶囊**：将 CDN 保存进度、原生保存底部 snackbar 及居中白色保存吐司全部统一收敛到同一个底部半透明圆环进度胶囊（支持深浅色自适应、时间驱动圆环旋转、下滑/横滑关闭、成功红勾与失败红底兜底），并全局隐藏原生「微信 分享」按钮。
-- **长按批量保存与实况照片**：长按面板或分享面板的「保存图片」按钮弹出 3 列缩略图选择器（横屏 5 列），支持后台非阻塞批量保存与通知栏点击直开已保存媒体。实况照片支持图集实况流解析、无水印原始流绕过，优先复用宿主内置厂商实况 SDK（vivo/iQOO、小米/Redmi/POCO、华为、OPPO/一加/真我/荣耀/魅族等），非国产机型自动回退 Google Motion Photo XMP，并采用 **64 KB 流式写入 `MediaStore`** 防大视频 OOM。
-- **两项默认关闭的可选增强**：
-  - **`显示「⊘禁下载」标签`（默认关闭）**：在作者关闭下载的帖子发帖时间旁标注，兼容 `TextTokenCustomView` 与 `TimeSwitchTextView`，支持 **5 档自适应降级排布**（同行 `⊘作者已关闭下载` → `⊘已关闭下载` → `⊘禁下载` → 仅 `⊘` 图标 → 极端拥挤移至时间行上方完整显示）。
-  - **`跳过已保存的相同图片`（默认关闭）**：保存原图前执行 **4KB 零额外 HTTP 快速预检**（复用单次 GET 连接比对 `MediaStore` 文件名、大小与前 4KB）与**单次流式 SHA-256** 兜底；未授权相册或异常时安全放行，命中跳过时提示 `下载成功 / 已跳过下载相册已有图片`。
+## 功能介绍
 
-**更新提示**：打开小红书主页时自动检查更新（5 路国内优先镜像链拉取 `version.json`），有新版本会在顶部弹横幅，也可随时从原生设置页顶部 **`XHS SaveFix`** 卡片打开设置抽屉手动检查更新、切换保存模式与可选开关，点击有新版时唤起多下载源底部抽屉或直达 Release 页面。
+- **解除保存限制**：绕过笔记图片、实况照片和视频的「作者已关闭下载」限制，打开新帖子也能直接保存。
+- **去掉水印和 AI 标识**：默认开启，保存图片、实况和视频时去掉作者水印与「AI 生成」角标；也可以在设置里关掉，恢复原生行为。
+- **CDN 原图 / 原画视频直下**：跳过客户端二次压缩，直接按原始分辨率和格式保存（JPG / PNG / WebP / GIF / HEIC / AVIF）；视频支持原画直下（默认优先 H.265，无流自动回退 H.264），也支持单独保存视频封面原图。
+- **评论区存图与表情包**：长按评论即可无水印保存评论区图片和表情包。
+- **批量保存**：长按或点分享面板里的「保存图片」，可以直接选多张一起存到相册（竖屏 3 列、横屏 5 列），后台下载不卡界面。
+- **实况照片多种导出方式**：支持合成实况、仅保存静态图、仅保存无水印 MP4、或原图 + 视频分别保存。国产机型优先调用系统/厂商 SDK 合成，其他机型自动用 Motion Photo 方案兼容。
+- **可选小功能**（默认关闭）：
+  - 在禁下载帖子的发帖时间旁显示「⊘禁下载」提示；
+  - 保存前检查相册里是不是已经有同一张图或同一个视频，有就跳过，避免重复占空间。
+- **贴近小红书原生的界面**：入口直接放在小红书「设置」页顶部，抽屉可下滑关闭，下载进度统一用底部小圆环胶囊显示，并顺手隐藏了原生保存面板里的「微信 分享」按钮。
 
-完整逆向过程见 **[逆向分析与思路.md](逆向分析与思路.md)**。
+## 界面预览
 
-## 适用
+| 设置抽屉 | 批量选图 | 实况导出模式 | 下载进度胶囊 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/settings_drawer.png" width="185" alt="设置抽屉" /> | <img src="docs/screenshots/batch_picker.png" width="185" alt="批量选图" /> | <img src="docs/screenshots/livephoto_modes.png" width="185" alt="实况导出模式" /> | <img src="docs/screenshots/download_capsule.png" width="185" alt="下载进度胶囊" /> |
 
-- 小红书 `com.xingin.xhs`，已在 **v9.33.4 / v9.54.1 / v9.56.0 / v9.60.1 / v9.61.0** 验证。
-- 内置纯 Java 轻量 DEX 索引自动适配引擎（[`DexAutoAdapter.java`](app/src/main/java/com/chekayo/xhssavefix/DexAutoAdapter.java)）：已知版本走静态表 `0ms` 生效，遇到未知新版时后台一次性扫描并按 APK 指纹缓存热挂载，零 native 依赖（后期若遇大重构失效的 DexKit 兜底预案见 [逆向分析与思路.md](逆向分析与思路.md) 第 11 节）。
-- 仅注入宿主主进程（自动跳过 `:pushservice` 等子进程，零额外开销）。
-- 需要 Android + Root + **LSPosed**（或兼容的 Xposed 框架）。
-- 小红书带反 Frida（`libmsaoaidsec.so`），外部 Frida 注入会被掐断；但 LSPosed 模块在 App 进程内、以 App 身份运行，过反调试。
+## 下载与安装
 
-## 安装使用
+### 下载地址
 
-1. 下载安装（任选其一）：
-   - **Telegram 官方群（红🍠种地）**：https://t.me/xhssavefix （「更新看这」话题置顶直下 + 问题反馈交流）
-   - **LSPosed 管理器**内检查更新（推荐）：模块已上架 [Xposed-Modules-Repo](https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix)
-   - GitHub Releases：https://github.com/haikow/xhs-savefix/releases/latest
-   - **jsDelivr 镜像**（国内直连）：[fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk) ｜ [cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@9-1.3.1/dist/xhs-savefix-1.3.1.apk)
-   - 更新数据 `version.json`（程序化检查用）：[jsDelivr main](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json) ｜ [GitHub](https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json)
-2. 在 **LSPosed** 中启用 **XHS SaveFix** 模块，作用域勾选 **小红书 `com.xingin.xhs`**。
-3. **每次更新模块后必须强制停止小红书再重新打开**，否则新代码不生效（进程里还是旧 hook）。
-4. 打开受限笔记 → 长按图片/视频 → 保存到相册。
+| 渠道 | 链接 |
+| --- | --- |
+| **LSPosed 管理器**（推荐） | 模块已上架 [Xposed-Modules-Repo](https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix)，可直接更新 |
+| **Telegram 群（红🍠种地）** | [t.me/xhssavefix](https://t.me/xhssavefix)（置顶直下、反馈问题） |
+| **GitHub Releases** | [releases/latest](https://github.com/haikow/xhs-savefix/releases/latest) |
+| **jsDelivr 国内镜像** | [fastly.jsdelivr.net](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@13-1.4.3/dist/xhs-savefix-1.4.3.apk) ｜ [cdn.jsdelivr.net](https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@13-1.4.3/dist/xhs-savefix-1.4.3.apk) |
+| **更新数据 `version.json`** | [jsDelivr](https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@main/version.json) ｜ [GitHub Raw](https://raw.githubusercontent.com/haikow/xhs-savefix/main/version.json) |
 
-加载成功时 LSPosed 日志可见：
+### 使用步骤
 
-```
+1. 下载并安装 APK。
+2. 在 **LSPosed** 里启用 **XHS SaveFix**，作用域勾选 **小红书（`com.xingin.xhs`）**。
+3. **强制停止小红书**，再重新打开。
+4. 打开受限笔记，长按图片 / 视频 / 评论即可保存。
+
+> [!IMPORTANT]
+> 每次更新模块后，一定要**强制停止小红书再重开**，不然进程里加载的还是旧版本。
+
+启用成功时，LSPosed 日志里可以看到类似记录：
+
+```text
 LSPosedFramework: (com.xingin.xhs)[com.chekayo.xhssavefix] [xhs-savefix] hooked MediaSaveConfig.b() (disableSaveMedia) -> false
 ```
 
-## 自行构建
+## 设置说明
 
-需要 JDK 11+、Android SDK（build-tools + 一个 platform 的 `android.jar`）。
+打开小红书 **我 → 设置 → 顶部 `XHS SaveFix`** 即可调整，多数开关改完立刻生效：
+
+| 选项 | 默认值 | 作用 |
+| --- | :---: | --- |
+| 保存模式 | 每次下载时选择 | 每次弹窗询问（CDN 原图 / 原生压缩 JPG、CDN 下载视频 / 原生压缩 MP4），或固定默认方式 |
+| 移除水印 | 开启 | 保存图片、实况与视频时去除作者水印和 AI 标签 |
+| 实况照片导出格式 | 合成实况照片 | 可切换为仅静态原图、仅无水印 MP4、或原图 + 视频双存 |
+| 视频直下优先 H.265 原画 | 开启 | 同分辨率下优先下载 H.265 / HDR 流，失败自动回退 H.264 |
+| 跳过已保存的相同图片/视频 | 关闭 | 保存前比对本地相册，已有相同文件就跳过；未授权相册时正常下载 |
+| 显示「⊘禁下载」标签 | 关闭 | 在作者关闭下载的帖子时间旁显示提示 |
+| 检查更新 | 自动 | 打开主页时自动检查新版本（走多路国内镜像），也可手动点开检查 |
+
+## 常见问题
+
+**Q：更新模块后功能没变化？**
+强制停止小红书再打开即可。LSPosed 模块只有在宿主进程重启后才会重新注入。
+
+**Q：支持哪些小红书版本和系统？**
+Android 5.1+（需要 Root + LSPosed 或兼容框架）。已实测小红书 **9.33.4 / 9.54.1 / 9.56.0 / 9.60.1 / 9.61.0**；遇到更新版本时模块会自动在后台扫描适配一次并缓存结果。
+
+**Q：实况照片支持哪些手机？**
+优先复用小红书自带的厂商 SDK（vivo / iQOO、小米 / Redmi / POCO、华为、OPPO / 一加 / 真我、荣耀、魅族等），其他机型会自动回退 Google Motion Photo 格式。
+
+**Q：开了「跳过已保存的相同图片/视频」，但没有相册读取权限会卡住吗？**
+不会。没有权限或查询出错时会直接继续正常下载。
+
+**Q：会修改账号或上传数据吗？**
+不会。只在本地设备进程内解除客户端限制和直下公开 CDN 资源，不修改服务器数据，也不涉及账号信息；仅在检查更新时会请求仓库的 `version.json`。
+
+## 原理与构建
+
+对逆向过程、混淆适配和实现细节感兴趣，可以直接看 **[逆向分析与思路.md](逆向分析与思路.md)**。
+
+### 自行构建
+
+需要 JDK 11+ 和 Android SDK（`build-tools` + 任意 platform 的 `android.jar`）。纯 Java 编写，没有 native 库或第三方依赖：
 
 ```bash
 ANDROID_HOME=~/Android/Sdk ./build.sh
 # 产物: xhs-savefix.apk
 ```
 
-纯 Java，无 native 依赖。核心源码位于 [`app/src/main/java/com/chekayo/xhssavefix/`](app/src/main/java/com/chekayo/xhssavefix/)：
+<details>
+<summary>查看源码文件说明</summary>
 
-| 文件 | 职责 |
-|---|---|
-| [`XhsSaveFix.java`](app/src/main/java/com/chekayo/xhssavefix/XhsSaveFix.java) | 主入口：权限门/去水印 hook、首次进帖空窗兜底、图片/视频 CDN 直下、去重预检、禁下载标签与原生进度/吐司拦截 |
-| [`UpdatePrompt.java`](app/src/main/java/com/chekayo/xhssavefix/UpdatePrompt.java) | 原生设置页顶部 `XHS SaveFix` 卡片注入、两段式设置抽屉、开关持久化与 5 路镜像更新检查 |
-| [`BatchImagePicker.java`](app/src/main/java/com/chekayo/xhssavefix/BatchImagePicker.java) | 底部抽屉手势容器（`BottomSheetSwipeLayout`）、批量缩略图选择器（6MB `LruCache`）与并发下载调度 |
-| [`BatchSaveProgress.java`](app/src/main/java/com/chekayo/xhssavefix/BatchSaveProgress.java) | 统一底部半透明圆环进度胶囊（`RingProgressView`）、成功/失败兜底样式与通知栏进度 |
-| [`LivePhotoMuxer.java`](app/src/main/java/com/chekayo/xhssavefix/LivePhotoMuxer.java) | 实况照片厂商 SDK 复用、Motion Photo XMP 回退与 64 KB 流式合成入库 |
-| [`DexAutoAdapter.java`](app/src/main/java/com/chekayo/xhssavefix/DexAutoAdapter.java) | 纯 Java 轻量 DEX 索引自动适配引擎（静态快路径 + APK 指纹缓存 + 后台扫描热挂钩） |
+| 文件 | 作用 |
+| --- | --- |
+| [`XhsSaveFix.java`](app/src/main/java/com/chekayo/xhssavefix/XhsSaveFix.java) | 主入口：解除保存限制、去水印、图片/视频/封面/评论区下载、去重与标签 |
+| [`UpdatePrompt.java`](app/src/main/java/com/chekayo/xhssavefix/UpdatePrompt.java) | 设置页顶部入口、设置抽屉、配置读写与更新检查 |
+| [`BatchImagePicker.java`](app/src/main/java/com/chekayo/xhssavefix/BatchImagePicker.java) | 底部抽屉手势、批量选图界面与下载调度 |
+| [`BatchSaveProgress.java`](app/src/main/java/com/chekayo/xhssavefix/BatchSaveProgress.java) | 底部圆环进度胶囊、Toast 回退与通知栏进度 |
+| [`LivePhotoMuxer.java`](app/src/main/java/com/chekayo/xhssavefix/LivePhotoMuxer.java) | 实况照片合成、H.265/H.264 排序与流式写入相册 |
+| [`DexAutoAdapter.java`](app/src/main/java/com/chekayo/xhssavefix/DexAutoAdapter.java) | 纯 Java DEX 索引自动适配与本地缓存 |
+
+</details>
 
 ## 贡献者
 
-感谢所有为本项目提交适配、新特性与修复的贡献者：
+- **[@haikow](https://github.com/haikow)**：项目发起与维护
+- **[@wuhutakeoffyoo](https://github.com/wuhutakeoffyoo)**：9.56.0 ~ 9.61.0 适配、CDN 原图/视频直下、批量保存、实况四模式、评论区存图、视频封面、原生设置卡片与进度胶囊、去重、`⊘禁下载` 标签、自动混淆适配、模块图标与稳定性修复（[#5](https://github.com/haikow/xhs-savefix/pull/5)、[#6](https://github.com/haikow/xhs-savefix/pull/6)、[#8](https://github.com/haikow/xhs-savefix/pull/8)、[#11](https://github.com/haikow/xhs-savefix/pull/11)、[#12](https://github.com/haikow/xhs-savefix/pull/12)、[#13](https://github.com/haikow/xhs-savefix/pull/13)、[#14](https://github.com/haikow/xhs-savefix/pull/14)）
+- **[@asdukw](https://github.com/asdukw)**：修复模块版本号读取并补齐构建一致性校验（[#7](https://github.com/haikow/xhs-savefix/pull/7)）
 
-- **[@haikow](https://github.com/haikow)**：项目发起与维护（解除保存限制、去水印、视频保存、楼中楼展开采集与在线更新）
-- **[@wuhutakeoffyoo](https://github.com/wuhutakeoffyoo)**：小红书 `9.56.0`（[#5](https://github.com/haikow/xhs-savefix/pull/5)）及 `9.60.1` / `9.61.0` 适配、CDN 原图/原画视频直下与三模式切换、长按批量保存、实况照片无水印流式合成、原生设置页顶部卡片与底部抽屉 UI、全链路统一底部圆环进度胶囊、重复图 4KB 快速跳过、`⊘禁下载` 自适应标签及纯 Java DEX 自动适配引擎（[#6](https://github.com/haikow/xhs-savefix/pull/6)）
-- **[@asdukw](https://github.com/asdukw)**：运行时模块版本读取修复与构建期版本号一致性校验（[#7](https://github.com/haikow/xhs-savefix/pull/7)）
-
-<p>
-  <a href="https://github.com/haikow" title="haikow"><img src="https://avatars.githubusercontent.com/u/22428382?s=96&v=4" width="52" height="52" alt="@haikow" /></a>&nbsp;&nbsp;
-  <a href="https://github.com/wuhutakeoffyoo" title="wuhutakeoffyoo"><img src="https://avatars.githubusercontent.com/u/154216950?s=96&v=4" width="52" height="52" alt="@wuhutakeoffyoo" /></a>&nbsp;&nbsp;
-  <a href="https://github.com/asdukw" title="asdukw"><img src="https://avatars.githubusercontent.com/u/113411984?s=96&v=4" width="52" height="52" alt="@asdukw" /></a>
+<p align="center">
+  <a href="https://github.com/haikow" title="haikow"><img src="https://avatars.githubusercontent.com/u/22428382?s=96&v=4" width="48" height="48" alt="@haikow" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/wuhutakeoffyoo" title="wuhutakeoffyoo"><img src="https://avatars.githubusercontent.com/u/154216950?s=96&v=4" width="48" height="48" alt="@wuhutakeoffyoo" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/asdukw" title="asdukw"><img src="https://avatars.githubusercontent.com/u/113411984?s=96&v=4" width="48" height="48" alt="@asdukw" /></a>
 </p>
 
 ## 赞赏
 
-如果这个小工具帮到了你，欢迎请作者喝杯咖啡 ☕，非常感谢！
+觉得好用的话，欢迎请作者喝杯咖啡 ☕
 
-<img src="images/reward.png" alt="微信赞赏码" width="240">
+<p align="center">
+  <img src="images/reward.png" alt="微信赞赏码" width="220" />
+</p>
 
 ## 免责声明
 

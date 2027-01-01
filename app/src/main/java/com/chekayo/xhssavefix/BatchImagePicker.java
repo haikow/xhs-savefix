@@ -716,27 +716,13 @@ public final class BatchImagePicker {
         try {
             int mode = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
             if (mode == Configuration.UI_MODE_NIGHT_YES) return true;
+            if (mode == Configuration.UI_MODE_NIGHT_NO) return false;
         } catch (Throwable ignored) {}
         try {
-            android.util.TypedValue tv = new android.util.TypedValue();
-            if (ctx.getTheme() != null && ctx.getTheme().resolveAttribute(android.R.attr.colorBackground, tv, true)
-                    && tv.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT
-                    && tv.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) {
-                int c = tv.data;
-                double lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0;
-                if (Color.alpha(c) >= 128 && lum < 0.45) return true;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            if (ctx instanceof Activity) {
-                android.view.Window w = ((Activity) ctx).getWindow();
-                android.view.View decor = w == null ? null : w.getDecorView();
-                android.graphics.drawable.Drawable bg = decor == null ? null : decor.getBackground();
-                if (bg instanceof android.graphics.drawable.ColorDrawable) {
-                    int c = ((android.graphics.drawable.ColorDrawable) bg).getColor();
-                    double lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0;
-                    if (Color.alpha(c) >= 128 && lum < 0.45) return true;
-                }
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx != null && appCtx != ctx) {
+                int appMode = appCtx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+                if (appMode == Configuration.UI_MODE_NIGHT_YES) return true;
             }
         } catch (Throwable ignored) {}
         return false;
