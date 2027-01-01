@@ -1,16 +1,16 @@
 {
-  "versionCode": 12,
-  "versionName": "1.4.2",
-  "summary": "新增基于小红书视觉风格的纯矢量 Adaptive Icon 模块图标（方案 B）",
-  "changelog": "· feat: 新增基于小红书视觉风格的纯矢量 Adaptive Icon 模块图标（方案 B）",
+  "versionCode": 13,
+  "versionName": "1.4.3",
+  "summary": "修复 PR #12 图标山脉镂空绕向与安全区裁切，并放行 G5 Android XML 命名空间",
+  "changelog": "· fix(icon,ci): 修复 PR #12 图标山脉镂空绕向与安全区裁切，并放行 G5 Android XML 命名空间 · fix: 全面加固兜底容错、生命周期安全、反射降级与存储/网络异常恢复 · ci(gate): 允许 Android XML 命名空间 http://schemas.android.com/ 通过 G5 白名单 · fix: harden fallback, lifecycle, reflection, and storage recovery paths · fix(icon): reverse mountain cutout winding to CCW and fit within safe zone",
   "channel": "https://t.me/xhssavefix",
   "downloads": [
-    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk",
-    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/12-1.4.2/xhs-savefix-1.4.2.apk",
-    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk",
+    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@13-1.4.3/dist/xhs-savefix-1.4.3.apk",
+    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/13-1.4.3/xhs-savefix-1.4.3.apk",
+    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@13-1.4.3/dist/xhs-savefix-1.4.3.apk",
     "https://t.me/xhssavefix",
     "https://github.com/haikow/xhs-savefix/releases/latest",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix/releases/latest"
   ],
-  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk"
+  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@13-1.4.3/dist/xhs-savefix-1.4.3.apk"
 }

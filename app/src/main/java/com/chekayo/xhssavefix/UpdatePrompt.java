@@ -62,8 +62,8 @@ public final class UpdatePrompt {
     private static final long RETRY_INTERVAL_MS = 10L * 60 * 1000;  // 全镜像失败时至少隔 10min 再自动重试
 
     /** 与 AndroidManifest versionName/versionCode 同步(PackageInfo 不可见时的回退基准) */
-    static final String MODULE_VERSION = "1.4.2";
-    static final int MODULE_VERSION_CODE = 12;
+    static final String MODULE_VERSION = "1.4.3";
+    static final int MODULE_VERSION_CODE = 13;
 
     static final String SAVE_MODE_RAW = "raw";
     static final String SAVE_MODE_COMPRESSED = "compressed";
