@@ -1,16 +1,16 @@
 {
-  "versionCode": 11,
-  "versionName": "1.4.1",
-  "summary": "评论区原图/表情保存、视频封面、实况四模式导出、视频去重/H.265 优先与胶囊统一修复",
-  "changelog": "· feat: 评论区原图/表情保存、视频封面、实况四模式导出、视频去重/H.265 优先与胶囊统一修复 · fix: address all 8 CodeRabbit review comments on PR #11 · feat: 评论区原图/表情无水印保存、视频封面原图、实况四模式导出、视频去重/H.265 优先与原生 UI 胶囊统一 · ci: 无重大问题 PR 零延迟自动审批合入发版 + 手动点击 Merge 自动发版联动",
+  "versionCode": 12,
+  "versionName": "1.4.2",
+  "summary": "新增基于小红书视觉风格的纯矢量 Adaptive Icon 模块图标（方案 B）",
+  "changelog": "· feat: 新增基于小红书视觉风格的纯矢量 Adaptive Icon 模块图标（方案 B）",
   "channel": "https://t.me/xhssavefix",
   "downloads": [
-    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk",
-    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/11-1.4.1/xhs-savefix-1.4.1.apk",
-    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk",
+    "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk",
+    "https://ghproxy.net/https://github.com/haikow/xhs-savefix/releases/download/12-1.4.2/xhs-savefix-1.4.2.apk",
+    "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk",
     "https://t.me/xhssavefix",
     "https://github.com/haikow/xhs-savefix/releases/latest",
     "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix/releases/latest"
   ],
-  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@11-1.4.1/dist/xhs-savefix-1.4.1.apk"
+  "download": "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix@12-1.4.2/dist/xhs-savefix-1.4.2.apk"
 }
