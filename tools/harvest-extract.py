@@ -6,8 +6,8 @@
 #   accounts.csv 按红书号去重的账号(标企业号 + 出现次数),疑似公司官号排前
 #   hashtags.csv 话题标签词频(品牌/公司名线索),高频在前
 #   emails.txt   从标题/正文正则抽到的邮箱(聊胜于无,主力靠站外补全)
-import json, re, sys, csv, os, argparse
-from collections import defaultdict, Counter
+import json, re, csv, os, argparse
+from collections import Counter
 
 # 小红书正文话题多为开放式 "#优必选 "(空格结尾、不闭合),也有 "#xxx[话题]#"。
 HASHTAG = re.compile(r'#([^#\[\]\s]{1,30})')

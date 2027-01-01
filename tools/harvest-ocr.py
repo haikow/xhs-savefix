@@ -4,7 +4,7 @@
 #   用法: python3 harvest-ocr.py harvest-out/notes.ndjson -s <serial> [--notes recruit_notes.csv] [--max 40]
 #   产物: image_contacts.csv  note_id | image_url | emails | wechat | ocr摘要
 # 依赖: tesseract(chi_sim+eng)、手机端 curl、adb。
-import json, re, sys, csv, os, subprocess, argparse, tempfile
+import json, re, csv, os, subprocess, argparse, tempfile
 
 # ---- 抗变形:把 OCR/防爬变形还原成正常邮箱 ----
 def norm(text):
