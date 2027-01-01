@@ -36,6 +36,7 @@ ALLOWED_URL_PREFIXES = (
     "http://ns.adobe.com/",
     "http://ns.google.com/",
     "http://www.w3.org/",
+    "http://schemas.android.com/",
 )
 
 FORBIDDEN_EXTS = (
