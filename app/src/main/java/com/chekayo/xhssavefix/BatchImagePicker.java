@@ -715,10 +715,31 @@ public final class BatchImagePicker {
         if (ctx == null) return false;
         try {
             int mode = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-            return mode == Configuration.UI_MODE_NIGHT_YES;
-        } catch (Throwable ignored) {
-            return false;
-        }
+            if (mode == Configuration.UI_MODE_NIGHT_YES) return true;
+        } catch (Throwable ignored) {}
+        try {
+            android.util.TypedValue tv = new android.util.TypedValue();
+            if (ctx.getTheme() != null && ctx.getTheme().resolveAttribute(android.R.attr.colorBackground, tv, true)
+                    && tv.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT
+                    && tv.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) {
+                int c = tv.data;
+                double lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0;
+                if (Color.alpha(c) >= 128 && lum < 0.45) return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (ctx instanceof Activity) {
+                android.view.Window w = ((Activity) ctx).getWindow();
+                android.view.View decor = w == null ? null : w.getDecorView();
+                android.graphics.drawable.Drawable bg = decor == null ? null : decor.getBackground();
+                if (bg instanceof android.graphics.drawable.ColorDrawable) {
+                    int c = ((android.graphics.drawable.ColorDrawable) bg).getColor();
+                    double lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0;
+                    if (Color.alpha(c) >= 128 && lum < 0.45) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     static int colorSurface(Context ctx) {
@@ -1341,7 +1362,14 @@ public final class BatchImagePicker {
     private static int saveRawLiveOrStatic(Context appCtx, Activity optAct, ClassLoader appCl,
                                            ImgItem item, final BatchSaveProgress.Session prog,
                                            final boolean singleMode, final String[] outDetail) {
-        if (item == null || item.cdnToken == null || item.cdnToken.isEmpty()) return 0;
+        if (item == null) return 0;
+        final String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
+        boolean hasToken = item.cdnToken != null && !item.cdnToken.isEmpty();
+        boolean hasUrl = item.url != null && !item.url.isEmpty();
+        boolean hasLiveVideo = item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty();
+        if (!hasToken && !hasUrl && !(item.isLivePhoto() && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode) && hasLiveVideo)) {
+            return 0;
+        }
         final BatchSaveProgress.ProgressListener listener = prog == null ? null
                 : new BatchSaveProgress.ProgressListener() {
                     @Override
@@ -1349,7 +1377,6 @@ public final class BatchImagePicker {
                         prog.updateBytes(downloadedBytes, totalBytes);
                     }
                 };
-        final String liveMode = UpdatePrompt.getLivePhotoMode(appCtx);
         if (item.isLivePhoto() && UpdatePrompt.LIVE_MODE_VIDEO.equals(liveMode)) {
             try {
                 android.net.Uri[] outUri = new android.net.Uri[1];
@@ -1412,7 +1439,7 @@ public final class BatchImagePicker {
             try {
                 byte[][] outBytes = new byte[1][];
                 String[] outMeta = new String[2];
-                XhsSaveFix.downloadRawCdnImage(item.cdnToken, outBytes, outMeta, listener);
+                XhsSaveFix.downloadRawCdnImage(item.cdnToken, item.url, outBytes, outMeta, listener, null, null, null);
                 downloadedRaw = outBytes[0];
                 downloadedCt = outMeta[0];
                 byte[] jpegBytes = LivePhotoMuxer.ensureJpegBytes(downloadedRaw);
@@ -1451,7 +1478,7 @@ public final class BatchImagePicker {
                         XhsSaveFix.saveBytesToGallery(appCtx, downloadedRaw,
                                 "XHS_RAW_LIVE_COV_" + System.currentTimeMillis() + "_" + item.index + fmt[0], fmt[1]);
                     } else {
-                        XhsSaveFix.downloadAndSaveRawCdn(appCtx, item.cdnToken, listener);
+                        XhsSaveFix.downloadAndSaveRawCdnCheckDup(appCtx, item.cdnToken, item.url, listener, false, null, null);
                     }
                     return 1;
                 } catch (Throwable err2) {
@@ -1576,7 +1603,16 @@ public final class BatchImagePicker {
             }
         }, "xhs-savefix-batchraw");
         t.setDaemon(true);
-        t.start();
+        try {
+            t.start();
+        } catch (Throwable startErr) {
+            XposedBridge.log(TAG + "batch-raw start err: " + startErr);
+            if (singleMode) {
+                prog.finishSingle(false, "下载失败\n请检查网络或权限后重试");
+            } else {
+                prog.finish(0, 0, 0, 0);
+            }
+        }
     }
 
     private static boolean invokeNativeSyncFallback(final Activity act, final ClassLoader appCl,
@@ -1888,6 +1924,38 @@ public final class BatchImagePicker {
                 if (liveAsBoth && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty()) {
                     bothImgSucceeded.set(false);
                     startBothVideoHolder[0].run();
+                } else if ((item.cdnToken != null && !item.cdnToken.isEmpty())
+                        || (item.url != null && !item.url.isEmpty())
+                        || (liveAsVideoOnly && item.liveVideoUrls != null && !item.liveVideoUrls.isEmpty())) {
+                    try {
+                        Thread fb = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    int r = saveRawLiveOrStatic(appCtx, BatchSaveProgress.getCurrentActivityOr(seedAct), appCl, item, prog, singleMode, null);
+                                    if (r == 3) {
+                                        skipped.incrementAndGet();
+                                    } else if (r == 4) {
+                                        partialImgOnly.incrementAndGet();
+                                    } else if (r == 5) {
+                                        partialVidOnly.incrementAndGet();
+                                    } else if (r > 0) {
+                                        ok.incrementAndGet();
+                                        if (r == 2) liveOk.incrementAndGet();
+                                    }
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "batch-native onErr fb err: " + t);
+                                } finally {
+                                    advance.run();
+                                }
+                            }
+                        }, "xhs-savefix-nfb-err");
+                        fb.setDaemon(true);
+                        fb.start();
+                    } catch (Throwable startErr) {
+                        XposedBridge.log(TAG + "batch-native onErr fb start err: " + startErr);
+                        advance.run();
+                    }
                 } else {
                     advance.run();
                 }
@@ -1971,7 +2039,12 @@ public final class BatchImagePicker {
                             }
                         }, "xhs-savefix-nlive-vid");
                         vidOnly.setDaemon(true);
-                        vidOnly.start();
+                        try {
+                            vidOnly.start();
+                        } catch (Throwable startErr) {
+                            XposedBridge.log(TAG + "batch-native live-vid-only start err: " + startErr);
+                            advance.run();
+                        }
                         return;
                     }
                     boolean started = callNativeSaveOne(liveAct, appCl, item, !effectiveLiveMux, onOk, onErr);

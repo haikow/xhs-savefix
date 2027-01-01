@@ -74,33 +74,169 @@ public final class UpdatePrompt {
             "Account", "General", "Privacy", "About"
     };
 
+    private static final String CONFIG_MISSING = new String("");
+    private static final String CONFIG_READ_ERROR = new String("");
+
+    private static String readConfigFileFromDir(File dir, String fileName, int maxBytes) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) return CONFIG_READ_ERROR;
+        java.io.FileInputStream fis = null;
+        try {
+            File f = new File(dir, fileName);
+            if (!f.exists()) return CONFIG_MISSING;
+            byte[] b = new byte[maxBytes];
+            fis = new java.io.FileInputStream(f);
+            int n = fis.read(b);
+            return n <= 0 ? "" : new String(b, 0, n, "UTF-8").trim();
+        } catch (Throwable ignored) {
+            return CONFIG_READ_ERROR;
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String readConfigFile(Context ctx, String fileName, int maxBytes) {
+        if (ctx == null) return CONFIG_READ_ERROR;
+        File dir = ctx.getFilesDir();
+        if (dir == null) return CONFIG_READ_ERROR;
+        return readConfigFileFromDir(dir, fileName, maxBytes);
+    }
+
+    private static void preloadFromAppInfo(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            if (lpparam == null) return;
+            android.content.pm.ApplicationInfo appInfo =
+                    (android.content.pm.ApplicationInfo) XposedHelpers.getObjectField(lpparam, "appInfo");
+            if (appInfo == null || appInfo.dataDir == null || appInfo.dataDir.isEmpty()) {
+                return;
+            }
+            File filesDir = new File(appInfo.dataDir, "files");
+            if (sSaveMode == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_save_mode.txt", 32);
+                if (raw != CONFIG_READ_ERROR) {
+                    String mode = SAVE_MODE_ASK;
+                    if (raw != CONFIG_MISSING && !raw.isEmpty()) {
+                        String val = raw.toLowerCase();
+                        if (SAVE_MODE_RAW.equals(val)) mode = SAVE_MODE_RAW;
+                        else if (SAVE_MODE_COMPRESSED.equals(val)) mode = SAVE_MODE_COMPRESSED;
+                    }
+                    sSaveMode = mode;
+                }
+            }
+            if (sRemoveWatermarkEnabled == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_remove_watermark.txt", 16);
+                if (raw != CONFIG_READ_ERROR) {
+                    sRemoveWatermarkEnabled = Boolean.valueOf(parseDefaultTrueFlag(raw));
+                }
+            }
+            if (sSkipDuplicateEnabled == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_skip_duplicate.txt", 16);
+                if (raw != CONFIG_READ_ERROR) {
+                    sSkipDuplicateEnabled = Boolean.valueOf("1".equals(raw) || "true".equalsIgnoreCase(raw));
+                }
+            }
+            if (sDisabledBadgeEnabled == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_disabled_badge.txt", 16);
+                if (raw != CONFIG_READ_ERROR) {
+                    sDisabledBadgeEnabled = Boolean.valueOf("1".equals(raw) || "true".equalsIgnoreCase(raw));
+                }
+            }
+            if (sLivePhotoMode == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_live_mode.txt", 32);
+                if (raw != CONFIG_READ_ERROR) {
+                    String mode = LIVE_MODE_MUX;
+                    if (raw != CONFIG_MISSING && !raw.isEmpty()) {
+                        String val = raw.toLowerCase();
+                        if (LIVE_MODE_IMAGE.equals(val)) mode = LIVE_MODE_IMAGE;
+                        else if (LIVE_MODE_VIDEO.equals(val)) mode = LIVE_MODE_VIDEO;
+                        else if (LIVE_MODE_BOTH.equals(val)) mode = LIVE_MODE_BOTH;
+                    }
+                    sLivePhotoMode = mode;
+                }
+            }
+            if (sPreferH265Video == null) {
+                String raw = readConfigFileFromDir(filesDir, "xhs_savefix_prefer_h265.txt", 16);
+                if (raw != CONFIG_READ_ERROR) {
+                    sPreferH265Video = Boolean.valueOf(parseDefaultTrueFlag(raw));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void writeFileAtomic(File target, String content, String logLabel) {
+        if (target == null || content == null) return;
+        byte[] data;
+        try {
+            data = content.getBytes("UTF-8");
+        } catch (Throwable t) {
+            return;
+        }
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            try { parent.mkdirs(); } catch (Throwable ignored) {}
+        }
+        File tmp = new File(parent, target.getName() + ".tmp");
+        java.io.FileOutputStream fos = null;
+        boolean tmpOk = false;
+        try {
+            fos = new java.io.FileOutputStream(tmp);
+            fos.write(data);
+            fos.flush();
+            tmpOk = true;
+        } catch (Throwable ignored) {
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
+        }
+        if (tmpOk && tmp.renameTo(target)) {
+            return;
+        }
+        try { tmp.delete(); } catch (Throwable ignored) {}
+        java.io.FileOutputStream direct = null;
+        try {
+            direct = new java.io.FileOutputStream(target);
+            direct.write(data);
+            direct.flush();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + logLabel + ": " + t);
+        } finally {
+            if (direct != null) {
+                try { direct.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void writeConfigFile(Context ctx, String fileName, String content, String logLabel) {
+        if (ctx == null) return;
+        File dir = ctx.getFilesDir();
+        if (dir == null) return;
+        writeFileAtomic(new File(dir, fileName), content, logLabel);
+    }
+
+    private static boolean parseDefaultTrueFlag(String raw) {
+        if (raw == CONFIG_MISSING || raw == CONFIG_READ_ERROR || raw.isEmpty()) return true;
+        if ("0".equals(raw) || "false".equalsIgnoreCase(raw)) return false;
+        return true;
+    }
+
     private static volatile String sSaveMode = null;
 
     static String getSaveMode(Context ctx) {
         String cached = sSaveMode;
         if (cached != null) return cached;
         if (ctx == null) return SAVE_MODE_ASK;
+        String raw = readConfigFile(ctx, "xhs_savefix_save_mode.txt", 32);
         String mode = SAVE_MODE_ASK;
-        java.io.FileInputStream fis = null;
-        try {
-            File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            if (f.exists()) {
-                byte[] b = new byte[32];
-                fis = new java.io.FileInputStream(f);
-                int n = fis.read(b);
-                if (n > 0) {
-                    String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
-                    if (SAVE_MODE_RAW.equals(val)) mode = SAVE_MODE_RAW;
-                    else if (SAVE_MODE_COMPRESSED.equals(val)) mode = SAVE_MODE_COMPRESSED;
-                }
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (fis != null) {
-                try { fis.close(); } catch (Throwable ignored) {}
-            }
+        if (raw != CONFIG_MISSING && raw != CONFIG_READ_ERROR && !raw.isEmpty()) {
+            String val = raw.toLowerCase();
+            if (SAVE_MODE_RAW.equals(val)) mode = SAVE_MODE_RAW;
+            else if (SAVE_MODE_COMPRESSED.equals(val)) mode = SAVE_MODE_COMPRESSED;
         }
-        sSaveMode = mode;
+        if (raw != CONFIG_READ_ERROR) {
+            sSaveMode = mode;
+        }
         return mode;
     }
 
@@ -109,19 +245,7 @@ public final class UpdatePrompt {
         if (SAVE_MODE_RAW.equalsIgnoreCase(mode)) norm = SAVE_MODE_RAW;
         else if (SAVE_MODE_COMPRESSED.equalsIgnoreCase(mode)) norm = SAVE_MODE_COMPRESSED;
         sSaveMode = norm;
-        if (ctx == null) return;
-        java.io.FileOutputStream fos = null;
-        try {
-            File f = new File(ctx.getFilesDir(), "xhs_savefix_save_mode.txt");
-            fos = new java.io.FileOutputStream(f);
-            fos.write(norm.getBytes("UTF-8"));
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "persist save mode failed: " + t);
-        } finally {
-            if (fos != null) {
-                try { fos.close(); } catch (Throwable ignored) {}
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_save_mode.txt", norm, "persist save mode failed");
     }
 
     private static String modeShortLabel(Context ctx) {
@@ -136,26 +260,10 @@ public final class UpdatePrompt {
     static boolean isRemoveWatermarkEnabled(Context ctx) {
         Boolean cached = sRemoveWatermarkEnabled;
         if (cached != null) return cached.booleanValue();
-        boolean val = true;
-        if (ctx != null) {
-            java.io.FileInputStream fis = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
-                if (f.exists()) {
-                    byte[] b = new byte[16];
-                    fis = new java.io.FileInputStream(f);
-                    int n = fis.read(b);
-                    if (n > 0) {
-                        String s = new String(b, 0, n, "UTF-8").trim();
-                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (fis != null) {
-                    try { fis.close(); } catch (Throwable ignored) {}
-                }
-            }
+        if (ctx == null) return true;
+        String raw = readConfigFile(ctx, "xhs_savefix_remove_watermark.txt", 16);
+        boolean val = parseDefaultTrueFlag(raw);
+        if (raw != CONFIG_READ_ERROR) {
             sRemoveWatermarkEnabled = Boolean.valueOf(val);
         }
         return val;
@@ -168,20 +276,8 @@ public final class UpdatePrompt {
 
     static void setRemoveWatermarkEnabled(Context ctx, boolean enabled) {
         sRemoveWatermarkEnabled = Boolean.valueOf(enabled);
-        if (ctx != null) {
-            java.io.FileOutputStream fos = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_remove_watermark.txt");
-                fos = new java.io.FileOutputStream(f);
-                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "persist remove watermark failed: " + t);
-            } finally {
-                if (fos != null) {
-                    try { fos.close(); } catch (Throwable ignored) {}
-                }
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_remove_watermark.txt", enabled ? "1" : "0",
+                "persist remove watermark failed");
     }
 
     private static volatile Boolean sSkipDuplicateEnabled = null;
@@ -189,26 +285,10 @@ public final class UpdatePrompt {
     static boolean isSkipDuplicateEnabled(Context ctx) {
         Boolean cached = sSkipDuplicateEnabled;
         if (cached != null) return cached.booleanValue();
-        boolean val = false;
-        if (ctx != null) {
-            java.io.FileInputStream fis = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
-                if (f.exists()) {
-                    byte[] b = new byte[16];
-                    fis = new java.io.FileInputStream(f);
-                    int n = fis.read(b);
-                    if (n > 0) {
-                        String s = new String(b, 0, n, "UTF-8").trim();
-                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (fis != null) {
-                    try { fis.close(); } catch (Throwable ignored) {}
-                }
-            }
+        if (ctx == null) return false;
+        String raw = readConfigFile(ctx, "xhs_savefix_skip_duplicate.txt", 16);
+        boolean val = "1".equals(raw) || "true".equalsIgnoreCase(raw);
+        if (raw != CONFIG_READ_ERROR) {
             sSkipDuplicateEnabled = Boolean.valueOf(val);
         }
         return val;
@@ -216,20 +296,8 @@ public final class UpdatePrompt {
 
     static void setSkipDuplicateEnabled(Context ctx, boolean enabled) {
         sSkipDuplicateEnabled = Boolean.valueOf(enabled);
-        if (ctx != null) {
-            java.io.FileOutputStream fos = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_skip_duplicate.txt");
-                fos = new java.io.FileOutputStream(f);
-                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "persist skip duplicate failed: " + t);
-            } finally {
-                if (fos != null) {
-                    try { fos.close(); } catch (Throwable ignored) {}
-                }
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_skip_duplicate.txt", enabled ? "1" : "0",
+                "persist skip duplicate failed");
     }
 
     private static volatile Boolean sDisabledBadgeEnabled = null;
@@ -237,26 +305,10 @@ public final class UpdatePrompt {
     static boolean isDisabledBadgeEnabled(Context ctx) {
         Boolean cached = sDisabledBadgeEnabled;
         if (cached != null) return cached.booleanValue();
-        boolean val = false;
-        if (ctx != null) {
-            java.io.FileInputStream fis = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
-                if (f.exists()) {
-                    byte[] b = new byte[16];
-                    fis = new java.io.FileInputStream(f);
-                    int n = fis.read(b);
-                    if (n > 0) {
-                        String s = new String(b, 0, n, "UTF-8").trim();
-                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (fis != null) {
-                    try { fis.close(); } catch (Throwable ignored) {}
-                }
-            }
+        if (ctx == null) return false;
+        String raw = readConfigFile(ctx, "xhs_savefix_disabled_badge.txt", 16);
+        boolean val = "1".equals(raw) || "true".equalsIgnoreCase(raw);
+        if (raw != CONFIG_READ_ERROR) {
             sDisabledBadgeEnabled = Boolean.valueOf(val);
         }
         return val;
@@ -269,20 +321,8 @@ public final class UpdatePrompt {
 
     static void setDisabledBadgeEnabled(Context ctx, boolean enabled) {
         sDisabledBadgeEnabled = Boolean.valueOf(enabled);
-        if (ctx != null) {
-            java.io.FileOutputStream fos = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_disabled_badge.txt");
-                fos = new java.io.FileOutputStream(f);
-                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "persist disabled badge failed: " + t);
-            } finally {
-                if (fos != null) {
-                    try { fos.close(); } catch (Throwable ignored) {}
-                }
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_disabled_badge.txt", enabled ? "1" : "0",
+                "persist disabled badge failed");
         XhsSaveFix.refreshActiveDisabledBadges();
     }
 
@@ -297,28 +337,17 @@ public final class UpdatePrompt {
         String cached = sLivePhotoMode;
         if (cached != null) return cached;
         if (ctx == null) return LIVE_MODE_MUX;
+        String raw = readConfigFile(ctx, "xhs_savefix_live_mode.txt", 32);
         String mode = LIVE_MODE_MUX;
-        java.io.FileInputStream fis = null;
-        try {
-            File f = new File(ctx.getFilesDir(), "xhs_savefix_live_mode.txt");
-            if (f.exists()) {
-                byte[] b = new byte[32];
-                fis = new java.io.FileInputStream(f);
-                int n = fis.read(b);
-                if (n > 0) {
-                    String val = new String(b, 0, n, "UTF-8").trim().toLowerCase();
-                    if (LIVE_MODE_IMAGE.equals(val)) mode = LIVE_MODE_IMAGE;
-                    else if (LIVE_MODE_VIDEO.equals(val)) mode = LIVE_MODE_VIDEO;
-                    else if (LIVE_MODE_BOTH.equals(val)) mode = LIVE_MODE_BOTH;
-                }
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (fis != null) {
-                try { fis.close(); } catch (Throwable ignored) {}
-            }
+        if (raw != CONFIG_MISSING && raw != CONFIG_READ_ERROR && !raw.isEmpty()) {
+            String val = raw.toLowerCase();
+            if (LIVE_MODE_IMAGE.equals(val)) mode = LIVE_MODE_IMAGE;
+            else if (LIVE_MODE_VIDEO.equals(val)) mode = LIVE_MODE_VIDEO;
+            else if (LIVE_MODE_BOTH.equals(val)) mode = LIVE_MODE_BOTH;
         }
-        sLivePhotoMode = mode;
+        if (raw != CONFIG_READ_ERROR) {
+            sLivePhotoMode = mode;
+        }
         return mode;
     }
 
@@ -333,19 +362,7 @@ public final class UpdatePrompt {
         else if (LIVE_MODE_VIDEO.equalsIgnoreCase(mode)) norm = LIVE_MODE_VIDEO;
         else if (LIVE_MODE_BOTH.equalsIgnoreCase(mode)) norm = LIVE_MODE_BOTH;
         sLivePhotoMode = norm;
-        if (ctx == null) return;
-        java.io.FileOutputStream fos = null;
-        try {
-            File f = new File(ctx.getFilesDir(), "xhs_savefix_live_mode.txt");
-            fos = new java.io.FileOutputStream(f);
-            fos.write(norm.getBytes("UTF-8"));
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "persist live photo mode failed: " + t);
-        } finally {
-            if (fos != null) {
-                try { fos.close(); } catch (Throwable ignored) {}
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_live_mode.txt", norm, "persist live photo mode failed");
     }
 
     static String liveModeShortLabel(Context ctx) {
@@ -361,26 +378,10 @@ public final class UpdatePrompt {
     static boolean isPreferH265VideoEnabled(Context ctx) {
         Boolean cached = sPreferH265Video;
         if (cached != null) return cached.booleanValue();
-        boolean val = true;
-        if (ctx != null) {
-            java.io.FileInputStream fis = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_prefer_h265.txt");
-                if (f.exists()) {
-                    byte[] b = new byte[16];
-                    fis = new java.io.FileInputStream(f);
-                    int n = fis.read(b);
-                    if (n > 0) {
-                        String s = new String(b, 0, n, "UTF-8").trim();
-                        val = "1".equals(s) || "true".equalsIgnoreCase(s);
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (fis != null) {
-                    try { fis.close(); } catch (Throwable ignored) {}
-                }
-            }
+        if (ctx == null) return true;
+        String raw = readConfigFile(ctx, "xhs_savefix_prefer_h265.txt", 16);
+        boolean val = parseDefaultTrueFlag(raw);
+        if (raw != CONFIG_READ_ERROR) {
             sPreferH265Video = Boolean.valueOf(val);
         }
         return val;
@@ -393,20 +394,8 @@ public final class UpdatePrompt {
 
     static void setPreferH265VideoEnabled(Context ctx, boolean enabled) {
         sPreferH265Video = Boolean.valueOf(enabled);
-        if (ctx != null) {
-            java.io.FileOutputStream fos = null;
-            try {
-                File f = new File(ctx.getFilesDir(), "xhs_savefix_prefer_h265.txt");
-                fos = new java.io.FileOutputStream(f);
-                fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "persist prefer h265 failed: " + t);
-            } finally {
-                if (fos != null) {
-                    try { fos.close(); } catch (Throwable ignored) {}
-                }
-            }
-        }
+        writeConfigFile(ctx, "xhs_savefix_prefer_h265.txt", enabled ? "1" : "0",
+                "persist prefer h265 failed");
     }
 
     /** 开源地址与官方电报群(面板里露出) */
@@ -450,6 +439,7 @@ public final class UpdatePrompt {
     public static void install(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam lpparam) {
         if (installed) return;
         installed = true;
+        preloadFromAppInfo(lpparam);
         final ClassLoader cl = lpparam.classLoader;
 
         try {
@@ -500,6 +490,9 @@ public final class UpdatePrompt {
                             isRemoveWatermarkEnabled(act);
                             isDisabledBadgeEnabled(act);
                             isSkipDuplicateEnabled(act);
+                            getSaveMode(act);
+                            getLivePhotoMode(act);
+                            isPreferH265VideoEnabled(act);
                             sSettingAct = new WeakReference<>(act);
                             sNativeInjected = false;
                             sInjectedBean = null;
@@ -868,6 +861,7 @@ public final class UpdatePrompt {
                 } catch (Throwable ignored) {}
                 sInjectedBean = new WeakReference<>(item);
                 sNativeInjected = true;
+                removeSettingsPill(act);
                 return;
             }
             String ts = item.toString();
@@ -890,6 +884,7 @@ public final class UpdatePrompt {
         newList.add(0, bean);
         sInjectedBean = new WeakReference<>(bean);
         sNativeInjected = true;
+        removeSettingsPill(act);
         XposedBridge.log(TAG + "native SettingNewBean injected at top of SettingActivityV2");
     }
 
@@ -1210,7 +1205,13 @@ public final class UpdatePrompt {
         root.addView(cancelCard, cLp);
 
         dialog.setView(root, 0, 0, 0, 0);
-        dialog.show();
+        if (!isActivityAlive(act)) return;
+        try {
+            dialog.show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "showLiveModePickerDialog show err: " + t);
+            return;
+        }
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
         try {
             android.view.Window w = dialog.getWindow();
@@ -1324,6 +1325,38 @@ public final class UpdatePrompt {
         }
     }
 
+    private static final int MAX_VERSION_JSON_BYTES = 64 * 1024;
+
+    private static boolean isActivityAlive(Activity act) {
+        return act != null && !act.isFinishing()
+                && (android.os.Build.VERSION.SDK_INT < 17 || !act.isDestroyed());
+    }
+
+    private static boolean matchesAllowedPrefix(String u, String prefix) {
+        if (prefix.endsWith("/")) {
+            return u.startsWith(prefix);
+        }
+        if (u.equals(prefix)) return true;
+        if (!u.startsWith(prefix)) return false;
+        char next = u.charAt(prefix.length());
+        return next == '/' || next == '?' || next == '#' || next == '@';
+    }
+
+    private static boolean isTrustedUpdateUrl(String u) {
+        if (u == null) return false;
+        String s = u.trim();
+        if (!s.startsWith("https://")) return false;
+        return matchesAllowedPrefix(s, REPO_URL)
+                || matchesAllowedPrefix(s, "https://ghproxy.net/https://github.com/haikow/xhs-savefix/")
+                || matchesAllowedPrefix(s, "https://github.com/Xposed-Modules-Repo/com.chekayo.xhssavefix")
+                || matchesAllowedPrefix(s, "https://t.me/xhssavefix")
+                || matchesAllowedPrefix(s, "https://raw.githubusercontent.com/haikow/xhs-savefix/")
+                || matchesAllowedPrefix(s, "https://cdn.jsdelivr.net/gh/haikow/xhs-savefix")
+                || matchesAllowedPrefix(s, "https://fastly.jsdelivr.net/gh/haikow/xhs-savefix")
+                || matchesAllowedPrefix(s, "https://ghproxy.net/https://raw.githubusercontent.com/haikow/xhs-savefix/")
+                || matchesAllowedPrefix(s, "https://gh-proxy.com/raw.githubusercontent.com/haikow/xhs-savefix/");
+    }
+
     private static Result parse(String json) {
         try {
             org.json.JSONObject o = new org.json.JSONObject(json);
@@ -1333,13 +1366,21 @@ public final class UpdatePrompt {
             if (da != null) {
                 for (int i = 0; i < da.length(); i++) {
                     String item = da.optString(i, "").trim();
-                    if (!item.isEmpty() && !dls.contains(item)) dls.add(item);
+                    if (!item.isEmpty() && isTrustedUpdateUrl(item) && !dls.contains(item)) {
+                        dls.add(item);
+                    }
                 }
             }
             if (!dls.isEmpty()) du = dls.get(0);
             if (du.isEmpty()) {
-                du = o.optString("download", "").trim();
-                if (!du.isEmpty()) dls.add(du);
+                String single = o.optString("download", "").trim();
+                if (!single.isEmpty() && isTrustedUpdateUrl(single)) {
+                    du = single;
+                    dls.add(du);
+                }
+            }
+            if (du.isEmpty()) {
+                du = REPO_URL + "/releases/latest";
             }
             return new Result(o.optInt("versionCode", 0), o.optString("versionName", ""),
                     o.optString("changelog", ""), du, dls);
@@ -1368,18 +1409,32 @@ public final class UpdatePrompt {
                     continue;
                 }
                 InputStream is = null;
-                byte[] bodyBytes;
+                byte[] bodyBytes = null;
+                boolean tooLarge = false;
                 try {
                     is = c.getInputStream();
                     ByteArrayOutputStream bo = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
+                    int totalRead = 0;
                     int n;
-                    while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-                    bodyBytes = bo.toByteArray();
+                    while ((n = is.read(buf)) > 0) {
+                        totalRead += n;
+                        if (totalRead > MAX_VERSION_JSON_BYTES) {
+                            tooLarge = true;
+                            break;
+                        }
+                        bo.write(buf, 0, n);
+                    }
+                    if (!tooLarge) {
+                        bodyBytes = bo.toByteArray();
+                    }
                 } finally {
                     if (is != null) {
                         try { is.close(); } catch (Throwable ignored) {}
                     }
+                }
+                if (tooLarge || bodyBytes == null) {
+                    continue;
                 }
                 String text = new String(bodyBytes, "UTF-8");
                 Result parsed = parse(text);
@@ -1452,7 +1507,7 @@ public final class UpdatePrompt {
                         latestJson = json;
                         lastCheckAt = System.currentTimeMillis();
                     }
-                    parsed = json == null ? (latestJson == null ? null : parse(latestJson)) : parse(json);
+                    parsed = json == null ? (force || latestJson == null ? null : parse(latestJson)) : parse(json);
                 } catch (Throwable ignored) {
                 } finally {
                     synchronized (PENDING_CBS) {
@@ -1615,9 +1670,7 @@ public final class UpdatePrompt {
         if (r == null || act == null) return;
         String fallbackUrl = (r.downloadUrl != null && !r.downloadUrl.isEmpty())
                 ? r.downloadUrl : (REPO_URL + "/releases/latest");
-        boolean dead = act.isFinishing()
-                || (android.os.Build.VERSION.SDK_INT >= 17 && act.isDestroyed());
-        if (r.downloads == null || r.downloads.size() <= 1 || dead) {
+        if (!isActivityAlive(act) || r.downloads == null || r.downloads.size() <= 1) {
             openUrl(act, fallbackUrl);
             return;
         }
@@ -1689,7 +1742,13 @@ public final class UpdatePrompt {
         cLp.rightMargin = padH;
         root.addView(cancelCard, cLp);
 
-        dialog.show();
+        try {
+            dialog.show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "openDownloadChoice show err: " + t);
+            openUrl(act, fallbackUrl);
+            return;
+        }
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
         try {
             android.view.Window w = dialog.getWindow();
@@ -1703,6 +1762,23 @@ public final class UpdatePrompt {
     }
 
     // ---------- 兜底悬浮入口（仅原生注入未命中时启用） ----------
+
+    private static void removeSettingsPill(final Activity act) {
+        if (act == null) return;
+        BatchSaveProgress.runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
+                    if (content == null) return;
+                    View pill = content.findViewById(PILL_ID);
+                    if (pill != null) {
+                        content.removeView(pill);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
 
     private static void addSettingsPill(final Activity act) {
         try {
@@ -1747,6 +1823,7 @@ public final class UpdatePrompt {
     // ---------- 原生风格分组底部抽屉面板 ----------
 
     private static void showPanel(final Activity act) {
+        if (!isActivityAlive(act)) return;
         final LocalVersion local = localVersion(act);
         final int padH = dp(act, 16);
         final LinearLayout root = BatchImagePicker.makeBottomSheetRoot(act, true);
@@ -2106,7 +2183,13 @@ public final class UpdatePrompt {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         BatchImagePicker.enableHalfExpand(root, act, 0.62f, 0.88f);
-        dialog.show();
+        if (!isActivityAlive(act)) return;
+        try {
+            dialog.show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "showPanel show err: " + t);
+            return;
+        }
         BatchImagePicker.applyBottomSheetWindow(dialog, act);
         runCheck(act, false, false, onUpdateResult);
     }
@@ -2293,31 +2376,33 @@ public final class UpdatePrompt {
     }
 
     private static int dismissed(Activity act) {
+        java.io.FileInputStream fis = null;
         try {
             byte[] b = new byte[32];
-            java.io.FileInputStream fis = new java.io.FileInputStream(ignoreFile(act));
+            fis = new java.io.FileInputStream(ignoreFile(act));
             int n = fis.read(b);
-            fis.close();
-            return n <= 0 ? 0 : Integer.parseInt(new String(b, 0, n).trim());
+            return n <= 0 ? 0 : Integer.parseInt(new String(b, 0, n, "UTF-8").trim());
         } catch (Throwable t) {
             return 0;
+        } finally {
+            if (fis != null) {
+                try { fis.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
     private static void setDismissed(Activity act, int vc) {
-        try {
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(ignoreFile(act));
-            fos.write(String.valueOf(vc).getBytes("UTF-8"));
-            fos.close();
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "persist dismissed failed: " + t);
-        }
+        writeFileAtomic(ignoreFile(act), String.valueOf(vc), "persist dismissed failed");
     }
 
     private static void openUrl(Context ctx, String url) {
         if (ctx == null) return;
         String target = (url == null || url.trim().isEmpty())
                 ? (REPO_URL + "/releases/latest") : url.trim();
+        if (!isTrustedUpdateUrl(target)) {
+            XposedBridge.log(TAG + "blocked untrusted update url: " + target);
+            target = REPO_URL + "/releases/latest";
+        }
         try {
             android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
                     android.net.Uri.parse(target));

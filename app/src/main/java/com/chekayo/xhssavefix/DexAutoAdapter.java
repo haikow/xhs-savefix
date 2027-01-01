@@ -89,6 +89,12 @@ final class DexAutoAdapter {
         final List<String> shareTargets = new ArrayList<String>(); // "cls:method"
         String svcRegistryCls = "";
 
+        boolean hasAnyHit() {
+            return notEmpty(rawImgCls) || notEmpty(vidBranchCls) || notEmpty(vidAlbumCls)
+                    || notEmpty(snackbarCls) || notEmpty(toastCls) || notEmpty(liveCls)
+                    || notEmpty(lpCls) || !shareTargets.isEmpty() || notEmpty(svcRegistryCls);
+        }
+
         boolean isComplete() {
             return notEmpty(rawImgCls) && notEmpty(rawImgMethod)
                     && notEmpty(vidBranchCls) && notEmpty(vidBranchMethod)
@@ -310,7 +316,8 @@ final class DexAutoAdapter {
             File f = new File(apkPaths.get(i));
             splitHash = splitHash * 31 + (int) (f.length() ^ (f.lastModified() >>> 16));
         }
-        return "v1_" + len + "_" + mt + "_" + apkPaths.size() + "_" + Integer.toHexString(splitHash);
+        return "v1_m" + UpdatePrompt.MODULE_VERSION_CODE + "_" + len + "_" + mt
+                + "_" + apkPaths.size() + "_" + Integer.toHexString(splitHash);
     }
 
     private static File resolveCacheFile(ApplicationInfo ai) {
@@ -406,13 +413,16 @@ final class DexAutoAdapter {
                 try {
                     Mapping m = scanApks(apkPaths, fp);
                     long elapsed = System.currentTimeMillis() - t0;
-                    if (m != null) {
+                    if (m != null && m.hasAnyHit()) {
                         publishResolved(m);
                         saveCachedMapping(cacheFile, m);
                         XposedBridge.log(TAG + "DexAutoAdapter: scanned " + apkPaths.size()
                                 + " apk(s) in " + elapsed + "ms fp=" + fp
                                 + " complete=" + m.isComplete() + " " + m.summary());
                         if (cb != null) cb.onResolved(m);
+                    } else {
+                        XposedBridge.log(TAG + "DexAutoAdapter: scanned " + apkPaths.size()
+                                + " apk(s) in " + elapsed + "ms fp=" + fp + " with zero hits, skip caching");
                     }
                 } catch (Throwable e) {
                     XposedBridge.log(TAG + "DexAutoAdapter: scan failed: " + e);
@@ -443,12 +453,16 @@ final class DexAutoAdapter {
                     if (!name.startsWith("classes") || !name.endsWith(".dex") || name.indexOf('/') >= 0) {
                         continue;
                     }
-                    long sz = ze.getSize();
-                    if (sz > MAX_DEX_BYTES) continue;
-                    byte[] data = readEntryBytes(zf, ze);
-                    if (data == null || data.length < 112) continue;
-                    if (data[0] != 'd' || data[1] != 'e' || data[2] != 'x' || data[3] != '\n') continue;
-                    bestSvcCount = scanSingleDex(data, m, bestSvcCount);
+                    try {
+                        long sz = ze.getSize();
+                        if (sz > MAX_DEX_BYTES) continue;
+                        byte[] data = readEntryBytes(zf, ze);
+                        if (data == null || data.length < 112) continue;
+                        if (data[0] != 'd' || data[1] != 'e' || data[2] != 'x' || data[3] != '\n') continue;
+                        bestSvcCount = scanSingleDex(data, m, bestSvcCount);
+                    } catch (Throwable dexErr) {
+                        XposedBridge.log(TAG + "DexAutoAdapter: skip bad dex " + name + " in " + path + ": " + dexErr);
+                    }
                 }
             } catch (Throwable t) {
                 XposedBridge.log(TAG + "DexAutoAdapter: read apk err (" + path + "): " + t);
@@ -915,12 +929,9 @@ final class DexAutoAdapter {
                     out.sbDismiss = tinyB;
                     out.sbShow = tinyA;
                 }
-            } else if (tinyA.compareTo(tinyB) <= 0) {
-                out.sbDismiss = tinyA;
-                out.sbShow = tinyB;
             } else {
-                out.sbDismiss = tinyB;
-                out.sbShow = tinyA;
+                XposedBridge.log(TAG + "DexAutoAdapter: ambiguous sbDismiss/sbShow ("
+                        + tinyA + "=" + tinyASz + ", " + tinyB + "=" + tinyBSz + "), leave unset");
             }
         }
     }
@@ -1025,7 +1036,7 @@ final class DexAutoAdapter {
                 }
             } else if (putFields != null && op == 0x5b && pc + 1 < insnsSize) {
                 putFields.add(Integer.valueOf(readUShort(data, base + (pc + 1) * 2)));
-            } else if (invokedMethods != null && (op == 0x6e || op == 0x74) && pc + 1 < insnsSize) {
+            } else if (invokedMethods != null && (op == 0x6e || op == 0x6f || op == 0x74 || op == 0x75) && pc + 1 < insnsSize) {
                 invokedMethods.add(Integer.valueOf(readUShort(data, base + (pc + 1) * 2)));
             }
             int step = OP_WIDTH[op];

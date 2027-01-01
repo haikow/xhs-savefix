@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -132,12 +133,7 @@ public final class LivePhotoMuxer {
             InputStream is = null;
             boolean abortConn = true;
             try {
-                conn = (HttpURLConnection) new URL(u).openConnection();
-                conn.setRequestMethod("GET");
-                conn.setInstanceFollowRedirects(true);
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(30000);
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                conn = openConnectionWithRedirect(u, 8000, 30000);
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     lastErr = new IOException("HTTP " + code + " for " + u);
@@ -256,6 +252,61 @@ public final class LivePhotoMuxer {
         }
     }
 
+    private static boolean isAllowedXhsCdnUrl(String url) {
+        if (url == null) return false;
+        String s = url.trim();
+        if (!s.startsWith("http://") && !s.startsWith("https://")) return false;
+        try {
+            String host = new java.net.URI(s).getHost();
+            if (host == null || host.isEmpty()) return false;
+            String h = host.toLowerCase(Locale.US);
+            return h.equals("xhscdn.com") || h.endsWith(".xhscdn.com")
+                    || h.equals("xiaohongshu.com") || h.endsWith(".xiaohongshu.com");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static HttpURLConnection openConnectionWithRedirect(String urlStr, int connectTimeoutMs,
+                                                        int readTimeoutMs) throws IOException {
+        String current = urlStr;
+        for (int hop = 0; hop <= 3; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            int code;
+            String loc;
+            try {
+                conn.setRequestMethod("GET");
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                code = conn.getResponseCode();
+                loc = (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        ? conn.getHeaderField("Location") : null;
+            } catch (IOException e) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+                throw e;
+            } catch (RuntimeException e) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+                throw e;
+            }
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+                if (loc == null || loc.trim().isEmpty() || hop >= 3) {
+                    throw new IOException("HTTP " + code + " redirect failed for " + current);
+                }
+                String next = new URL(new URL(current), loc.trim()).toString();
+                if (!isAllowedXhsCdnUrl(next)) {
+                    throw new IOException("redirect to disallowed host: " + next);
+                }
+                current = next;
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("too many redirects for " + urlStr);
+    }
+
     private static void addHttpUrl(Set<String> out, String u) {
         if (u == null) return;
         String s = u.trim();
@@ -286,26 +337,27 @@ public final class LivePhotoMuxer {
                 if (mediaObj != null) {
                     parseMediaJsonUrls(String.valueOf(mediaObj), ordered, preferHighest, preferH265);
                 }
-                if (ordered.isEmpty()) {
-                    try {
-                        Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
-                        if (vi != null) {
-                            String resolved = DexAutoAdapter.sResolvedViUrlGetter;
-                            String[] getters = (resolved != null && !resolved.isEmpty())
-                                    ? new String[]{resolved, "g0", "e0", "c0"}
-                                    : new String[]{"g0", "e0", "c0"};
-                            for (String gm : getters) {
-                                try {
-                                    Object u = XposedHelpers.callMethod(vi, gm);
-                                    if (u instanceof String) {
-                                        addHttpUrl(ordered, (String) u);
-                                        break;
-                                    }
-                                } catch (Throwable ignored) {}
-                            }
+                try {
+                    Object vi = XposedHelpers.callMethod(livePhoto, "b", "");
+                    if (vi != null) {
+                        String resolved = DexAutoAdapter.sResolvedViUrlGetter;
+                        String[] getters = (resolved != null && !resolved.isEmpty())
+                                ? new String[]{resolved, "g0", "e0", "c0"}
+                                : new String[]{"g0", "e0", "c0"};
+                        for (String gm : getters) {
+                            try {
+                                Object u = XposedHelpers.callMethod(vi, gm);
+                                if (u instanceof String) {
+                                    addHttpUrl(ordered, (String) u);
+                                    break;
+                                }
+                            } catch (Throwable ignored) {}
                         }
-                    } catch (Throwable ignored) {}
-                }
+                        if (vi instanceof String) {
+                            addHttpUrl(ordered, (String) vi);
+                        }
+                    }
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
 
@@ -951,8 +1003,9 @@ public final class LivePhotoMuxer {
     }
 
     private static void scanMediaFile(Context ctx, File file) {
+        if (ctx == null || file == null) return;
         try {
-            ctx.sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(file)));
+            MediaScannerConnection.scanFile(ctx, new String[]{file.getAbsolutePath()}, null, null);
         } catch (Throwable ignored) {}
     }
 

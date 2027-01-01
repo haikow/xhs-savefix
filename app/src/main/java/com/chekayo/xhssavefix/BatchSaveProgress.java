@@ -70,6 +70,7 @@ public final class BatchSaveProgress {
     private static boolean sShowingFinal = false;
     private static boolean sFinalSuccess = true;
     private static String sFinalText = "";
+    private static Context sFinalToastFallbackCtx = null;
     private static int sOverlapFailedCount = 0;
     private static Runnable sAutoHideTask = null;
 
@@ -125,6 +126,30 @@ public final class BatchSaveProgress {
         if (a == null || a.isFinishing()) return false;
         if (Build.VERSION.SDK_INT >= 17 && a.isDestroyed()) return false;
         return true;
+    }
+
+    private static boolean hasAttachableContent(Activity a) {
+        if (!isAlive(a)) return false;
+        try {
+            android.view.Window w = a.getWindow();
+            if (w == null || w.getDecorView() == null) return false;
+            return a.findViewById(android.R.id.content) instanceof ViewGroup;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void showToastFallback(final Context ctx, final String msg) {
+        if (ctx == null || msg == null || msg.isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.widget.Toast.makeText(appCtx, msg, android.widget.Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     private static void ensureLifecycleHook(Activity act) {
@@ -210,6 +235,7 @@ public final class BatchSaveProgress {
         boolean lastStatusIndet = false;
         long lastNotifyMs = 0L;
         volatile long lastActivityMs = 0L;
+        volatile long lastProgressUptimeMs = 0L;
 
         void setSavedMedia(android.net.Uri uri, String mime) {
             if (uri != null) {
@@ -226,6 +252,7 @@ public final class BatchSaveProgress {
             this.byteMode = byteMode;
             this.startMs = System.currentTimeMillis();
             this.lastActivityMs = this.startMs;
+            this.lastProgressUptimeMs = android.os.SystemClock.uptimeMillis();
             this.pillReady = !byteMode;
         }
 
@@ -233,6 +260,7 @@ public final class BatchSaveProgress {
             if (this.finished.get()) return;
             long now = System.currentTimeMillis();
             this.lastActivityMs = now;
+            this.lastProgressUptimeMs = android.os.SystemClock.uptimeMillis();
             this.customStatus = null;
             this.bytesDone = Math.max(0L, dl);
             this.bytesTotal = tot;
@@ -266,6 +294,7 @@ public final class BatchSaveProgress {
             if (this.finished.get()) return;
             long now = System.currentTimeMillis();
             this.lastActivityMs = now;
+            this.lastProgressUptimeMs = android.os.SystemClock.uptimeMillis();
             boolean first = (this.customStatus == null);
             boolean indet = (fraction < 0f);
             this.customStatus = status;
@@ -281,6 +310,7 @@ public final class BatchSaveProgress {
             if (this.finished.get()) return;
             long now = System.currentTimeMillis();
             this.lastActivityMs = now;
+            this.lastProgressUptimeMs = android.os.SystemClock.uptimeMillis();
             this.done = doneCount;
             this.ok = okCount;
             this.bytesDone = 0L;
@@ -406,6 +436,7 @@ public final class BatchSaveProgress {
                     sShowingFinal = true;
                     sFinalSuccess = success;
                     sFinalText = effectiveFinal;
+                    sFinalToastFallbackCtx = appCtx;
                     sPillHiddenByUser = false;
                     final Runnable hideTask = new Runnable() {
                         @Override
@@ -413,6 +444,7 @@ public final class BatchSaveProgress {
                             synchronized (STATE_LOCK) {
                                 if (!ACTIVE_SESSIONS.isEmpty()) return;
                                 sShowingFinal = false;
+                                sFinalToastFallbackCtx = null;
                                 sAutoHideTask = null;
                             }
                             Activity cur = getCurrentActivityOr(null);
@@ -492,20 +524,23 @@ public final class BatchSaveProgress {
                 sAutoHideTask = null;
             }
             sShowingFinal = false;
+            sFinalToastFallbackCtx = null;
             sPillHiddenByUser = false;
             ACTIVE_SESSIONS.add(s);
         }
         refreshPillOnMain();
         final long idleTimeoutMs = 25000L;
+        final long stalledTimeoutMs = 45000L;
         final Runnable watchdog = new Runnable() {
             @Override
             public void run() {
-                if (s.finished.get() || s.itemFraction >= 0f) return;
-                long elapsed = System.currentTimeMillis() - s.lastActivityMs;
-                if (elapsed >= idleTimeoutMs) {
+                if (s.finished.get()) return;
+                long timeoutMs = s.itemFraction >= 0f ? stalledTimeoutMs : idleTimeoutMs;
+                long elapsed = android.os.SystemClock.uptimeMillis() - s.lastProgressUptimeMs;
+                if (elapsed >= timeoutMs) {
                     s.cancelSilent();
                 } else {
-                    MAIN.postDelayed(this, Math.max(5000L, idleTimeoutMs - elapsed));
+                    MAIN.postDelayed(this, Math.max(5000L, timeoutMs - elapsed));
                 }
             }
         };
@@ -515,11 +550,17 @@ public final class BatchSaveProgress {
 
     static boolean showTransient(Activity optAct, boolean success, String msg) {
         Activity act = isAlive(optAct) ? optAct : getCurrentActivityOr(null);
-        if (act == null) return false;
+        if (!hasAttachableContent(act)) return false;
         ensureLifecycleHook(act);
         String display = (msg == null || msg.isEmpty())
                 ? (success ? "下载成功" : "下载失败\n请检查网络或权限后重试") : msg;
         boolean needRefresh = false;
+        boolean prevShowingFinal = false;
+        boolean prevFinalSuccess = true;
+        String prevFinalText = "";
+        Context prevFallbackCtx = null;
+        Runnable prevAutoHide = null;
+        Runnable hideTask = null;
         synchronized (STATE_LOCK) {
             if (!ACTIVE_SESSIONS.isEmpty()) {
                 boolean allNative = true;
@@ -542,20 +583,27 @@ public final class BatchSaveProgress {
                 }
             }
             if (!needRefresh) {
+                prevAutoHide = sAutoHideTask;
                 if (sAutoHideTask != null) {
                     MAIN.removeCallbacks(sAutoHideTask);
                     sAutoHideTask = null;
                 }
+                prevShowingFinal = sShowingFinal;
+                prevFinalSuccess = sFinalSuccess;
+                prevFinalText = sFinalText;
+                prevFallbackCtx = sFinalToastFallbackCtx;
                 sShowingFinal = true;
                 sFinalSuccess = success;
                 sFinalText = display;
+                sFinalToastFallbackCtx = null;
                 sPillHiddenByUser = false;
-                final Runnable hideTask = new Runnable() {
+                hideTask = new Runnable() {
                     @Override
                     public void run() {
                         synchronized (STATE_LOCK) {
                             if (!ACTIVE_SESSIONS.isEmpty()) return;
                             sShowingFinal = false;
+                            sFinalToastFallbackCtx = null;
                             sAutoHideTask = null;
                         }
                         Activity cur = getCurrentActivityOr(null);
@@ -565,6 +613,26 @@ public final class BatchSaveProgress {
                 sAutoHideTask = hideTask;
                 MAIN.postDelayed(hideTask, success ? 1900L : 2600L);
             }
+        }
+        if (!needRefresh && Looper.myLooper() == Looper.getMainLooper()) {
+            boolean attached = attachOrUpdatePill(act, false, success, false, success ? 1f : 0f, display);
+            if (!attached) {
+                synchronized (STATE_LOCK) {
+                    if (sAutoHideTask == hideTask) {
+                        MAIN.removeCallbacks(hideTask);
+                        sAutoHideTask = prevAutoHide;
+                        sShowingFinal = prevShowingFinal;
+                        sFinalSuccess = prevFinalSuccess;
+                        sFinalText = prevFinalText;
+                        sFinalToastFallbackCtx = prevFallbackCtx;
+                        if (prevShowingFinal && prevAutoHide != null) {
+                            MAIN.postDelayed(prevAutoHide, 1900L);
+                        }
+                    }
+                }
+                return false;
+            }
+            return true;
         }
         refreshPillOnMain();
         return true;
@@ -584,6 +652,7 @@ public final class BatchSaveProgress {
                 sAutoHideTask = null;
             }
             sShowingFinal = false;
+            sFinalToastFallbackCtx = null;
             sPillHiddenByUser = false;
             ACTIVE_SESSIONS.add(s);
         }
@@ -608,6 +677,7 @@ public final class BatchSaveProgress {
                 sAutoHideTask = null;
             }
             sShowingFinal = false;
+            sFinalToastFallbackCtx = null;
             sPillHiddenByUser = false;
             ACTIVE_SESSIONS.add(s);
         }
@@ -755,7 +825,17 @@ public final class BatchSaveProgress {
                 }
             }
             Activity cur = getCurrentActivityOr(null);
-            if (cur == null) return;
+            if (cur == null) {
+                if (!inProgress) {
+                    Context fbCtx;
+                    synchronized (STATE_LOCK) {
+                        fbCtx = sFinalToastFallbackCtx;
+                        sFinalToastFallbackCtx = null;
+                    }
+                    if (fbCtx != null) showToastFallback(fbCtx, text);
+                }
+                return;
+            }
             if (hidden) {
                 try {
                     ViewGroup content = (ViewGroup) cur.findViewById(android.R.id.content);
@@ -767,7 +847,15 @@ public final class BatchSaveProgress {
                 detachPillFrom(cur);
                 return;
             }
-            attachOrUpdatePill(cur, inProgress, success, indeterminate, progress, text);
+            boolean attached = attachOrUpdatePill(cur, inProgress, success, indeterminate, progress, text);
+            if (!attached && !inProgress) {
+                Context fbCtx;
+                synchronized (STATE_LOCK) {
+                    fbCtx = sFinalToastFallbackCtx;
+                    sFinalToastFallbackCtx = null;
+                }
+                if (fbCtx != null) showToastFallback(fbCtx, text);
+            }
         }
     };
 
@@ -776,13 +864,13 @@ public final class BatchSaveProgress {
         runOnMain(PILL_REFRESH_TASK);
     }
 
-    private static void attachOrUpdatePill(final Activity act, boolean inProgress,
-                                           boolean success, boolean indeterminate,
-                                           float progress, String text) {
-        if (!isAlive(act)) return;
+    private static boolean attachOrUpdatePill(final Activity act, boolean inProgress,
+                                              boolean success, boolean indeterminate,
+                                              float progress, String text) {
+        if (!hasAttachableContent(act)) return false;
         try {
             ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
-            if (content == null) return;
+            if (content == null) return false;
             boolean night = BatchImagePicker.isNightMode(act);
             boolean isError = !inProgress && !success;
             int bgColor = isError
@@ -1040,8 +1128,10 @@ public final class BatchSaveProgress {
             if (childCount > 0 && content.getChildAt(childCount - 1) != pill) {
                 pill.bringToFront();
             }
+            return true;
         } catch (Throwable t) {
             XposedBridge.log(TAG + "attachOrUpdatePill err: " + t);
+            return false;
         }
     }
 
